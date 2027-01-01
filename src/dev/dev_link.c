@@ -9,7 +9,7 @@
 #define GC_STD     __attribute__((stdcall))
 #define GC_DEV     (*(u32 *)0x192390u)
 #define GC_D(o)    (*(volatile u32 *)(GC_DEV + (o)))
-#define GC_RELEASE(p) ((*(u32 (GC_STD **)(u32))(*(u32 *)(p) + 8u))(p))
+#define GC_RELEASE(p) (((u32 (GC_STD *)(u32))0x1849D0u)(p))
 #define EXALLOC    dv_pool_alloc
 #define HALO_NET_UP     (*(volatile u8 *)0x2F93C4u)
 #define HALO_XNADDR_INA (*(volatile u32 *)0x2FA310u)

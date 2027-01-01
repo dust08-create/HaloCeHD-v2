@@ -132,8 +132,8 @@ func discoverV2Modules(root string, defines []string) ([]v2Module, error) {
 			if ov, ok := fileInt[rel]; ok {
 				ioFlag = ov
 			}
-			flat := strings.ReplaceAll(strings.TrimSuffix(rel, ".c"), "/", "_")
-			obj := "mod_" + name + "_" + flat + ".o"
+			flat := strings.ReplaceAll(strings.TrimSuffix(rel, ".c"), "/", "__")
+			obj := "mod_" + name + "__" + flat + ".o"
 			if isBoot {
 				obj = "__boot__" + name + "_" + flat + ".o"
 			}
