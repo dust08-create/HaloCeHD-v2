@@ -1,0 +1,6 @@
+# Every baseline file h7 lets exist (#757, S9; baselines.go). A baseline only shrinks; a baseline file that the merge
+# base does not have is created by the change, and is judged by THIS list as it stands at the merge base: the file must
+# be listed and have no more rows than its max. To allow a new baseline the PM or owner writes a row here in a change
+# of its own, with the decision or ticket that allows it; the creating change comes after it.
+# path	max rows at creation	the PM or owner line that allowed it
+tools/h7/data/stack_baseline.txt	0	asm stack cap; grandfathered at the S9 cut-over (#757), moved from tests/ (#1407)

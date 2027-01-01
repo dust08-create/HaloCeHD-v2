@@ -1,0 +1,189 @@
+package main
+
+import (
+	"cmp"
+	"slices"
+)
+
+// The console's game root and the dev root (#700, D-proc-216 / D-proc-218).
+//
+// Everything a dev build or xbx writes on the console lives under D:\h720dev\<folder>, each folder
+// with a cap and an oldest-first rotation. The game root keeps the stock install, the boot chain by
+// its fixed names and the folders other modules already own. xbx refuses to write anywhere else
+// (checkPutName) and its gc lists whatever else it finds there (classifyRoot).
+//
+// The caps below are the console's too: src/dev/devdir.c has the same numbers and
+// TestDevCapsMatchConsole fails when the two files disagree.
+
+// devRoot is the one dev folder in the game root.
+const devRoot = "h720dev"
+
+// devFloor is the free space the console keeps (xw.c XW_FLOOR, shotfs.c SS_FLOOR). The sweep drops
+// the oldest dev files when the volume is under it.
+const devFloor = 64 << 20
+
+// DevFolder is one owning folder under devRoot.
+type DevFolder struct {
+	Name    string
+	Entries int   // most entries (files, or folders for burst) kept after a sweep
+	Bytes   int64 // most bytes kept (0: no byte cap)
+	PutOK   bool  // `xbx put` may write here
+}
+
+var devFolders = []DevFolder{
+	{"scenes", 32, 0, true},      // console tl_scene_do (xbx scene save / load), xbx bundle replay
+	{"telem", 20, 0, false},      // console telem_file_tick (telemNNNN.bin, a capture the PC did not hear)
+	{"rec", 20, 0, true},         // console input recorder (recNNNN.inp); a played file may be put here
+	{"burst", 6, 0, false},       // console burst.c (NNNN\ folders of the AA frame burst)
+	{"boot", 4, 0, false},        // xbx install (default.new, default.rst: never rotated, #793 / #809), halo_hd.ini.old
+	{"xbx", 64, 256 << 20, true}, // xbx put (agent scratch, wiped at seat release)
+}
+
+func devFolder(name string) (DevFolder, bool) {
+	for _, f := range devFolders {
+		if f.Name == name {
+			return f, true
+		}
+	}
+	return DevFolder{}, false
+}
+
+// What the game root may hold (lower case). Anything else is a stray.
+var (
+	// the boot chain and its settings: fixed names the modchip, the boot guard and the ini loader open
+	rootBootNames = xfields("dev.xbe good.xbe test.xbe rescue.xbe halo_hd.ini")
+	// fixed names a build opens by itself before or without any folder logic, each bounded (why: see docs/modules/filesystem.md)
+	rootFixedNames = xss{"h720ini.bad", "replay.dwb"}
+	// the owner kept these two old mod images (D-proc-218)
+	rootOwnerKept = xss{"defaultv1.xbe", "defaultnewcavev2.xbe"}
+	// the stock install when the mirror (Halo 720p/) cannot be read
+	rootStock = xfields("default.xbe default.xbe_orig default_hdd_patched.xbe default.tbn fanart.jpg icon.png maps bink xdemos _resources")
+	// folders owned by other modules, each with its own cap (shotfs.c, dw_boot.c, core save)
+	rootOwned = xss{devRoot, "screenshots", "bugs", "crashes", "core", savesRoot}
+)
+
+// savesRoot is the player's saves folder in the game root (#778, D-arch-252): the game's whole U: and T: drives (src/sv.c).
+// It holds profiles and campaign saves nobody can rebuild, so xbx never deletes in it by itself: every delete goes through
+// Session.Rm, which refuses it unless the command gave the extra flag (rm --delete-saves).
+const savesRoot = "saves"
+
+// isSavesPath says whether the remote path n is, or is inside, a folder named saves anywhere under the game root (any part, any case): saves/UDATA, h720dev/xbx/saves/a,
+// and h720dev/../saves (the parts are looked at before any dot-dot is resolved, so it cannot hide).
+func isSavesPath(n string) bool {
+	return slices.ContainsFunc(xsplit(normRemote(n), "/"), func(p string) bool { return xeq(p, savesRoot) })
+}
+
+// errSavesProtected is the refusal of a delete in the saves folder.
+func errSavesProtected(n string) error {
+	return xef("%q is in the saves folder (%s/). It holds the player's saves and xbx does not delete in it; rm --delete-saves PATH does, on purpose", n, savesRoot)
+}
+
+// mirrorNames is the top level of the PC mirror of the stock install (Halo 720p/), lower case.
+func mirrorNames() xmb {
+	m := setOf(rootStock...)
+	if r, err := projectRoot(); err == nil {
+		if es, err := xrd(pjoin(r, "Halo 720p")); err == nil {
+			for _, e := range es {
+				m[xlow(e.Name())] = true
+			}
+		}
+	}
+	return m
+}
+
+var (
+	reLegacyScene = xre(`^scene_([A-Za-z0-9_-]{1,32})\.bin$`)
+	reLegacyTelem = xre(`^telem[0-9]{4}\.bin$`)
+	reLegacyRec   = xre(`^rec[0-9]{4}\.inp$`)
+)
+
+// Root classes.
+const (
+	clsStock  = "stock"  // in the mirror
+	clsBoot   = "boot"   // the boot chain and fixed-name files
+	clsOwned  = "owned"  // a folder with an owner and a cap
+	clsLegacy = "legacy" // an old dev writer's file: the sweep moves it into h720dev
+	clsStray  = "stray"  // anything else
+)
+
+// classifyRoot says what a game-root entry is. For a legacy file it also gives the new home.
+func classifyRoot(name string, dir bool, mirror xmb) (class, moveTo string) {
+	l := xlow(name)
+	switch {
+	case mirror[l]:
+		return clsStock, ""
+	case xhas(rootBootNames, l), xhas(rootFixedNames, l), xhas(rootOwnerKept, l):
+		return clsBoot, ""
+	case dir && xhas(rootOwned, l):
+		return clsOwned, ""
+	case !dir && reLegacyScene.MatchString(name):
+		return clsLegacy, devRoot + "/scenes/" + reLegacyScene.FindStringSubmatch(name)[1] + ".bin"
+	case !dir && reLegacyTelem.MatchString(name):
+		return clsLegacy, devRoot + "/telem/" + name
+	case !dir && reLegacyRec.MatchString(name):
+		return clsLegacy, devRoot + "/rec/" + name
+	case dir && l == "burst":
+		return clsLegacy, devRoot + "/burst"
+	case !dir && l == "halo_hd.ini.old":
+		return clsLegacy, devRoot + "/boot/halo_hd.ini.old"
+	}
+	return clsStray, ""
+}
+
+// checkPutName is the write guard of `xbx put`: a file goes to the game root only under a boot-chain
+// name (and replay.dwb, which dw_input.c opens by that name), everything else under
+// h720dev/<folder>/ where the folder takes puts.
+func checkPutName(remote string) (err error) {
+	defer catch(&err)
+	n := normRemote(remote)
+	l := xlow(n)
+	if !xcon(l, "/") {
+		if xhas(rootBootNames, l) || l == "replay.dwb" {
+			return nil
+		}
+		bail("%q would be a new file in the game root. The root keeps the stock install and the boot chain (%s); put your file under %s/xbx/ (agent scratch, wiped at seat release) or another owning folder", n, xjoin(rootBootNames, ", "), devRoot)
+	}
+	parts := xsplit(l, "/")
+	if parts[0] != devRoot {
+		bail("%q is outside %s/: xbx writes only under %s/<folder>/ (%s)", n, devRoot, devRoot, putFolders())
+	}
+	if len(parts) < 3 {
+		bail("%q: name a file inside one of %s/<folder>/ (%s)", n, devRoot, putFolders())
+	}
+	if f, ok := devFolder(parts[1]); !ok || !f.PutOK {
+		bail("%q: %s/%s takes no puts (%s)", n, devRoot, parts[1], putFolders())
+	}
+	return nil
+}
+
+func putFolders() string {
+	var l xss
+	for _, f := range devFolders {
+		if f.PutOK {
+			l = append(l, f.Name)
+		}
+	}
+	return "folders that take a put: " + xjoin(l, ", ")
+}
+
+// byAge sorts entries oldest first: by write time (an empty time first), then by name (the console's
+// numbered names sort in the order they were written).
+func byAge(es []LsEntry) {
+	slices.SortStableFunc(es, func(a, b LsEntry) int {
+		return xor(cmp.Compare(a.MTime, b.MTime), cmp.Compare(a.Path, b.Path))
+	})
+}
+
+// savesGuard refuses a delete or a rename that touches the saves folder (a rename moves over an existing target, so it can destroy a save too),
+// unless the command was given the extra flag.
+func (s *Session) savesGuard(paths ...string) error {
+	if s.AllowSaves {
+		return nil
+	}
+	for _, p := range paths {
+		if isSavesPath(p) {
+			return errSavesProtected(p)
+		}
+	}
+	return nil
+}

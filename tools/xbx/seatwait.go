@@ -1,0 +1,170 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+)
+
+// The seat queue: `seat take --wait N` leaves a file agent/seat.wait.<request-nanos>.<ticket>.<pid>
+// and touches it every poll. Names sort by request time, so the queue is FIFO. A waiter file
+// nobody touched for waitStale, or whose process is gone, is dead and is dropped. One entry per
+// ticket: a second take by the same ticket takes over the first entry (and its place in line).
+// While a waiter exists, only the head waiter may take a free or stale seat. A live holder keeps
+// the seat while it works (the lease follows its activity, seatlock.go).
+
+const seatWaitPrefix = "seat.wait."
+
+// seatWaitMax is the longest `seat take --wait`, in seconds: it must fit under an agent's tool
+// timeout. A longer ask is capped; repeat the command to keep your place.
+const seatWaitMax = 240
+
+var (
+	waitStale = 20 * xsec // an untouched waiter file is dead after this
+	waitPoll  = 2 * xsec
+	waitNote  = 30 * xsec // how often the waiting message repeats
+)
+
+type waiter struct {
+	Req    int64 // request time, unix nanoseconds
+	Ticket string
+	PID    int
+	Path   string
+}
+
+func (e seatEnv) waitGlob() string { return pjoin(e.Dir, seatWaitPrefix+"*") }
+
+func (e seatEnv) waitPath(req int64, ticket string, pid int) string {
+	return pjoin(e.Dir, xsp("%s%019d.%s.%d", seatWaitPrefix, req, ticket, pid))
+}
+
+func (e seatEnv) waiters() (out []waiter) {
+	names, _ := filepath.Glob(e.waitGlob())
+	for _, p := range names {
+		parts := xsplit(xtpre(xfb(p), seatWaitPrefix), ".")
+		if len(parts) != 3 {
+			continue
+		}
+		req, e1 := xpi(parts[0], 10, 64)
+		st, e2 := xst(p)
+		if e1 != nil || e2 != nil {
+			continue
+		}
+		if pid, _ := xatoi(parts[2]); xsince(st.ModTime()) > waitStale || (pid > 0 && !e.Alive(pid)) {
+			xrm(p)
+		} else {
+			out = append(out, waiter{req, parts[1], pid, p})
+		}
+	}
+	return
+}
+
+// enqueue puts ticket in the queue. A ticket that already waits keeps its place: its entry is
+// renamed to this process, so there is never more than one entry per ticket.
+func (e seatEnv) enqueue(ticket string) (_r0 waiter, err error) {
+	defer catch(&err)
+	tryOK(xmk(e.Dir, 0o755))
+	var mine []waiter
+	for _, w := range e.waiters() {
+		if w.Ticket == ticket {
+			mine = append(mine, w)
+		}
+	}
+	req := e.Now().UnixNano()
+	if len(mine) > 0 {
+		req = mine[0].Req // the oldest entry's place
+	}
+	p := e.waitPath(req, ticket, os.Getpid())
+	write := len(mine) == 0
+	if !write && mine[0].Path != p && xrn(mine[0].Path, p) != nil {
+		xrm(mine[0].Path)
+		write = true
+	}
+	if write {
+		tryOK(xwf(p, xbs(ticket+"\n"), 0o644))
+	}
+	for _, w := range mine[min(1, len(mine)):] {
+		xrm(w.Path) // duplicates left by earlier calls
+	}
+	return waiter{Req: req, Ticket: ticket, PID: os.Getpid(), Path: p}, nil
+}
+
+func touchWaiter(w waiter) {
+	now := xnow()
+	os.Chtimes(w.Path, now, now)
+}
+
+// position is the place of w in the queue (1 = first).
+func (e seatEnv) position(w waiter) int {
+	pos := 1
+	for _, o := range e.waiters() {
+		if o.Path == w.Path {
+			break
+		}
+		pos++
+	}
+	return pos
+}
+
+// TakeWait takes the seat, waiting up to wait for it in FIFO order. progress is called at start and
+// every waitNote with a one-line reason. res.Held or res.Queue set means the wait ran out; res.Pos
+// is then the place in the queue.
+func (e seatEnv) TakeWait(want Lock, book BookFunc, wait xdur, progress func(msg string)) (takeResult, error) {
+	w, err := e.enqueue(want.Ticket)
+	if err != nil {
+		return takeResult{}, err
+	}
+	defer func() { xrm(w.Path) }()
+	life := want.Expires - want.Taken
+	deadline := xnow().Add(wait)
+	var lastNote xtm
+	busy := 0
+	for {
+		touchWaiter(w)
+		cand := want
+		cand.Taken = e.Now().Unix()
+		cand.Expires = cand.Taken + life
+		res, err := e.takeAs(cand, book, w.Path)
+		if err != nil && isBusyErr(err) && busy < 20 && xnow().Before(deadline) {
+			// a persistent denial (ACL, not a passing handle) gives up after 20 polls and is reported
+			busy++
+			// the holder's release (or another waiter) has the file open this very moment: poll again (#860)
+			xslp(waitPoll)
+			continue
+		}
+		if err != nil || (res.Held == nil && res.Queue == nil) {
+			return res, err
+		}
+		if !xnow().Before(deadline) {
+			res.Pos = e.position(w)
+			return res, nil
+		}
+		if xsince(lastNote) >= waitNote {
+			lastNote = xnow()
+			progress(e.waitMsg(res, w))
+		}
+		xslp(waitPoll)
+	}
+}
+
+// ETA says how long the holder may still keep the seat: the time it has been idle and when the
+// lease runs out if it stays idle.
+func (e seatEnv) ETA(l *Lock) string {
+	idle := xdur(e.Now().Unix()-l.LastActive()) * xsec
+	left := xdur(l.Expires-e.Now().Unix()) * xsec
+	return xsp("holder idle %s, lease ends in %s if it stays idle (any command of the holder extends it)", idle.Round(xsec), left.Round(xsec))
+}
+
+func (e seatEnv) waitMsg(res takeResult, w waiter) string {
+	pos := e.position(w)
+	if res.Held != nil {
+		l := res.Held
+		return xsp("waiting for the console seat: held by %q for ticket %s; %s; you are number %d in the queue",
+			l.Holder, l.Ticket, e.ETA(l), pos)
+	}
+	return xsp("waiting for the console seat: ticket %s asked first; you are number %d in the queue", res.Queue.Ticket, pos)
+}
+
+// waitCap is the wait of `seat take --wait SECS`: SECS seconds, at most seatWaitMax.
+func waitCap(secs int) xdur {
+	return xdur(min(secs, seatWaitMax)) * xsec
+}

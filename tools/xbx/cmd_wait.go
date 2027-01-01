@@ -1,0 +1,193 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+// A wait condition: NAME OP VALUE. NAME is a status field (frame, map, presents, ...), or a
+// memory target with a width: cm_on:u8, 0x2e3594:u16, cm_n_on (u32).
+type cond struct {
+	Text   string
+	Name   string
+	Op     string
+	RHS    string
+	RHSVal uint64
+	// memory targets
+	Mem   bool
+	Spec  string
+	Width int
+}
+
+var condRe = xre(`^\s*([^=!<>\s]+)\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$`)
+
+func parseCond(s string) (_r0 cond, err error) {
+	defer catch(&err)
+	m := condRe.FindStringSubmatch(s)
+	if m == nil {
+		bail("condition %q: want NAME OP VALUE with OP one of == != >= <= > < (for example frame>=600 or map==b30)", s)
+	}
+	c := cond{Text: s, Name: m[1], Op: m[2], RHS: m[3]}
+	if _, _, _, ok := (StatusInfo{}).field(c.Name); ok {
+		if c.Name == "map" {
+			if c.Op != "==" && c.Op != "!=" {
+				bail("condition %q: map compares with == or != only", s)
+			}
+			return c, nil
+		}
+	} else {
+		c.Mem, c.Spec, c.Width = true, c.Name, 4
+		if i := strings.LastIndex(c.Name, ":"); i >= 0 {
+			w, ok := map[string]int{"u8": 1, "u16": 2, "u32": 4}[c.Name[i+1:]]
+			if !ok {
+				bail("condition %q: width %q: want u8, u16 or u32", s, c.Name[i+1:])
+			}
+			c.Spec, c.Width = c.Name[:i], w
+		}
+	}
+	v, err := xpu(c.RHS, 0, 32)
+	if err != nil {
+		bail("condition %q: %q is not a number", s, c.RHS)
+	}
+	c.RHSVal = v
+	return c, nil
+}
+
+func compare(op string, a, b uint64) bool {
+	return map[string]bool{"==": a == b, "!=": a != b, ">=": a >= b, "<=": a <= b, ">": a > b, "<": a < b}[op]
+}
+
+func (c cond) eval(st StatusInfo, mem uint32) (bool, string) {
+	if c.Mem {
+		return compare(c.Op, uint64(mem), c.RHSVal), strconv.FormatUint(uint64(mem), 10)
+	}
+	if n, str, isStr, _ := st.field(c.Name); isStr {
+		return (c.Op == "==") == (str == c.RHS), str
+	} else {
+		return compare(c.Op, uint64(n), c.RHSVal), strconv.FormatUint(uint64(n), 10)
+	}
+}
+
+func init() {
+	regR("wait", "wait until status fields or memory meet conditions", "xbx --ticket N wait [--timeout D] COND...", `
+Polls status fields or memory (SPEC[:u8|u16|u32] OP VALUE) at 20 Hz until all conditions hold or timeout.
+Example:
+  xbx --ticket 628 wait --timeout 30s presents>=200 map==a10
+
+Exit codes: 0 all held; 1 timeout; 2 refused; 3 console down.`, func(c *Ctx, pos xss) int {
+		if len(pos) == 0 {
+			return c.Refuse("no-condition", "give at least one condition, for example frame>=600 (see: xbx wait --help)")
+		}
+		var conds []cond
+		for _, p := range pos {
+			cd, err := parseCond(p)
+			mustROK("bad-condition", err)
+			conds = append(conds, cd)
+		}
+		return c.withSession(func(s *Session) int {
+			poll := must(s.Timings.Millis("wait_poll_ms"))
+			var specs xss
+			for _, cd := range conds {
+				if cd.Mem {
+					specs = append(specs, cd.Spec)
+				}
+			}
+			sym, rc := c.needSyms(s, specs...)
+			if rc != 0 {
+				return rc
+			}
+			var reqs []PeekReq
+			var memIdx []int
+			for i, cd := range conds {
+				if !cd.Mem {
+					continue
+				}
+				a, err := parseAddr(cd.Spec, sym)
+				mustROK("bad-condition", err)
+				reqs = append(reqs, PeekReq{Addr: a, Len: cd.Width})
+				memIdx = append(memIdx, i)
+			}
+			start := xnow()
+			end := start.Add(s.Timeout)
+			answered, silent := false, false
+			var vals xss
+			var holds []bool
+			for {
+				st, _, err := s.X.Status(end)
+				var pk []PeekRes
+				if err == nil && len(reqs) > 0 {
+					pk, err = s.X.Peek(reqs, end)
+				}
+				if err != nil {
+					if !xis(err, errTimeout) {
+						return c.FailErr(err)
+					}
+					silent = true
+					break
+				}
+				answered = true
+				all := true
+				vals, holds = vals[:0], holds[:0]
+				mem := map[int]uint32{}
+				unread := ""
+				for k, i := range memIdx {
+					if pk[k].Status != 0 {
+						unread = conds[i].Spec
+					}
+					mem[i], _ = leValue(pk[k].Data)
+				}
+				for i, cd := range conds {
+					ok, v := cd.eval(st, mem[i])
+					if unread != "" && cd.Mem && cd.Spec == unread {
+						ok, v = false, "unreadable"
+					}
+					vals, holds = append(vals, v), append(holds, ok)
+					all = all && ok
+				}
+				if all {
+					return c.waitDone(conds, vals, holds, xsince(start), true, s)
+				}
+				if xnow().Add(poll).After(end) {
+					break
+				}
+				xslp(poll)
+			}
+			if !answered {
+				return c.Down(s, "unicast "+s.Plan.Conf.ConsoleIP)
+			}
+			if silent {
+				c.Errorf("xbx: the console went silent before the timeout\n")
+			}
+			code := c.waitDone(conds, vals, holds, xsince(start), false, s)
+			if silent {
+				return ExitDown
+			}
+			return code
+		})
+	})
+}
+
+func (c *Ctx) waitDone(conds []cond, vals xss, holds []bool, took xdur, ok bool, s *Session) int {
+	var b xsb
+	var rows []M
+	for i, cd := range conds {
+		v, h := "", false
+		if i < len(vals) {
+			v, h = vals[i], holds[i]
+		}
+		xfp(&b, "%-24s now %-12s %v\n", cd.Text, v, map[bool]string{true: "holds", false: "does not hold"}[h])
+		rows = append(rows, M{"cond": cd.Text, "value": v, "holds": h})
+	}
+	c.Detail = xsp("took=%.2fs ok=%v", took.Seconds(), ok)
+	if ok {
+		xfp(&b, "all conditions held after %.2f s\n", took.Seconds())
+		return c.ok(M{"waited_s": took.Seconds(), "conditions": rows}, b.String())
+	}
+	xfp(&b, "timed out after %.1f s\n", took.Seconds())
+	if c.JSON {
+		c.Emit(M{"ok": false, "timed_out": true, "waited_s": took.Seconds(), "conditions": rows}, "")
+	} else {
+		c.Errorf("%s", b.String())
+	}
+	return ExitFailed
+}

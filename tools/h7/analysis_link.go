@@ -1,0 +1,448 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The analysis link (#752, S6 of #734; port of cmod::analysis, #116, and gc_analysis in git:archive/gate-pre-h7:gate/crates/build): the code of
+// one flavour compiled with -ffunction-sections -fdata-sections and with inlining and folding off, then linked with
+// --gc-sections --print-gc-sections to list what no root reaches. Never shipped. Roots are every C symbol whose name the
+// assembly mentions, bare or as OCC_<x> (the equates are invisible to ld): a global is a `-u x`, a local a KEEP of its
+// section in the script. The HAL archive is linked whole, so a function of a HAL object nothing calls is listed too. The
+// assembly is read for every flavour, so a symbol only another flavour's %if branch uses stays a root: the list can only
+// miss dead code, never name live code.
+//
+// The same objects hold the per-function byte hashes and the call edges (from the relocations). One run per
+// recipe flavour; the three checks that read it share the result of this process (analysisOf) and the disk cache
+// (%LOCALAPPDATA%/h7/analysis, keyed by the tree id of src/, the recipe, the tools and this program).
+
+// analysisNoFold are the compile flags that keep every function whole: no inlining and no IPA cloning, so a function the
+// compiler folded into its caller (or cloned as `.part.N`) keeps its own section and a call edge, and is not listed as
+// dead; -fno-ipa-icf because identical-code folding would merge two functions into one symbol; the interprocedural
+// reference, purity and mod/ref analyses are off too (with inlining off the compiler can see that a small callee writes
+// nothing and drop the code after the call: the objects hold every call the source has).
+var analysisNoFold = []string{
+	"-ffunction-sections", "-fdata-sections",
+	"-fno-ipa-reference", "-fno-ipa-pure-const", "-fno-ipa-modref", "-fno-inline", "-fno-inline-functions",
+	"-fno-inline-small-functions", "-fno-inline-functions-called-once", "-fno-partial-inlining", "-fno-ipa-sra",
+	"-fno-ipa-cp", "-fno-ipa-icf",
+}
+
+// analysisCall is a call edge of one translation unit: Caller calls Callee, both names of that unit's objects.
+type analysisCall struct{ TU, Caller, Callee string }
+
+// analysisRes is the result of one flavour's analysis link.
+type analysisRes struct {
+	Flavour string
+	GC      []string // sorted symbols whose sections the link discarded
+	Defs    []string // sorted symbols the flavour compiles (by name and by section name)
+	Hash    []string // sorted `hash bytes name` lines of the function sections
+	Calls   []analysisCall
+}
+
+// ---- nm and ld text ----
+
+// nmDef is one defined symbol of an object: name, global, input section.
+type nmDef struct {
+	Name    string
+	Global  bool
+	Section string
+}
+
+// definedSymbols parses `nm -f sysv` text (`name |value|class|type|size|line|section`): functions, objects and untyped
+// labels, not section or file symbols.
+func definedSymbols(nm string) []nmDef {
+	var out []nmDef
+	for _, l := range strings.Split(nm, "\n") {
+		f := strings.Split(l, "|")
+		if len(f) != 7 {
+			continue
+		}
+		for i := range f {
+			f[i] = strings.TrimSpace(f[i])
+		}
+		name, class, kind, section := f[0], f[2], f[3], f[6]
+		if name == "" || strings.HasPrefix(name, ".") || kind == "SECTION" || kind == "FILE" || section == "" || strings.HasPrefix(section, "*") {
+			continue
+		}
+		if c := class[:min(1, len(class))]; c != "" && strings.Contains("TDBRWVtdbrwv", c) {
+			out = append(out, nmDef{name, c[0] >= 'A' && c[0] <= 'Z', section})
+		}
+	}
+	return out
+}
+
+// gcCounts is how many discarded sections name each symbol (`ld --print-gc-sections` text).
+func gcCounts(ld string) map[string]int {
+	out := map[string]int{}
+	for _, l := range strings.Split(ld, "\n") {
+		_, r, ok := strings.Cut(l, "removing unused section '")
+		if !ok {
+			continue
+		}
+		s, _, ok := strings.Cut(r, "'")
+		if !ok {
+			continue
+		}
+		if n := sectionSymbol(s); n != "" {
+			out[n]++
+		}
+	}
+	return out
+}
+
+// cloneKept reports whether a compiler clone of x (`x.part.N`, `x.isra.N`, `x.constprop.N`, `x.cold`) is linked: the
+// wrapper x was discarded but the code is reached through its clone, so x is not dead (a safety net: the analysis
+// objects are built with cloning off, so this should not fire).
+func cloneKept(x string, compiled []string, gc map[string]bool) bool {
+	p := x + "."
+	i, _ := slices.BinarySearch(compiled, p)
+	for ; i < len(compiled) && strings.HasPrefix(compiled[i], p); i++ {
+		c := compiled[i]
+		r := c[len(p):]
+		if (strings.HasPrefix(r, "part.") || strings.HasPrefix(r, "isra.") || strings.HasPrefix(r, "constprop.") || r == "cold") && !gc[c] {
+			return true
+		}
+	}
+	return false
+}
+
+// asmRefs is every identifier the assembly under <root>/src mentions (*.asm, *.inc; comments cut at `;`; src/gen
+// skipped), plus x for each OCC_x: the roots of the link. A bare name counts because a macro argument reaches the symbol
+// through OCC_%N. An over-approximation by design: it can miss dead code, never name code the assembly reaches.
+func asmRefs(root string) (map[string]bool, error) {
+	out := map[string]bool{}
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			p := filepath.Join(dir, e.Name())
+			switch {
+			case e.IsDir():
+				if e.Name() != "gen" {
+					if err := walk(p); err != nil {
+						return err
+					}
+				}
+			case strings.HasSuffix(e.Name(), ".asm") || strings.HasSuffix(e.Name(), ".inc"):
+				b, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				for _, line := range strings.Split(string(b), "\n") {
+					code, _, _ := strings.Cut(line, ";")
+					for _, w := range strings.FieldsFunc(code, func(c rune) bool {
+						return !(c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')
+					}) {
+						out[w] = true
+						if x, ok := strings.CutPrefix(w, "OCC_"); ok && x != "" {
+							out[x] = true
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(filepath.Join(root, "src")); err != nil {
+		return nil, err
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "src", "recipe", "image.tsv")); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			code, _, _ := strings.Cut(line, "#")
+			for _, w := range strings.FieldsFunc(code, func(c rune) bool {
+				return !(c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')
+			}) {
+				out[w] = true
+				if x, ok := strings.CutPrefix(w, "OCC_"); ok && x != "" {
+					out[x] = true
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// ---- the link ----
+
+// analysisJob is one flavour to analyse.
+type analysisJob struct {
+	sp *spec
+}
+
+func (j analysisJob) run(ctx context.Context) (*analysisRes, error) {
+	sp := j.sp
+	r, tc := sp.r, sp.tc
+	gdir, err := os.MkdirTemp("", "h7-an-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(gdir)
+	gdir = filepath.ToSlash(gdir)
+	cflags := r.cflags(tc.cc, tc.copt, append(slices.Clone(analysisNoFold), "-DBOOT_VA=0x400000"), "")
+	jn := func(n string) string { return gdir + "/" + n }
+	occO := jn("occ.o")
+	occ := append([]string{tc.cc}, cflags...)
+	occ = append(occ, dashD(sp.defines)...)
+	occ = append(occ, "-I", gdir, "-c", sp.root+"/"+r.occSource(), "-o", occO)
+
+	layers := r.layerSources()
+	lib, feats, objs, err := compileLayers(ctx, r, tc, sp.root, gdir, cflags, sp.defines, false, analysisSem, occ)
+	if err != nil {
+		return nil, toolHint(err)
+	}
+	tus := map[string]string{occO: r.occSource()}
+	for i, s := range layers {
+		tus[objs[i]] = s.Path
+	}
+	nmArgs := append([]string{tc.prog("nm"), "-f", "sysv", "--defined-only", occO, lib}, feats...)
+	nm, err := runTool(ctx, "", nmArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defsyms := definedSymbols(nm)
+	refs, err := asmRefs(sp.root)
+	if err != nil {
+		return nil, err
+	}
+	globals, keep := map[string]bool{}, map[string]bool{}
+	for _, d := range defsyms {
+		if refs[d.Name] {
+			if d.Global {
+				globals[d.Name] = true
+			} else {
+				keep[d.Section] = true
+			}
+		}
+	}
+	var kept strings.Builder
+	for _, s := range sortedStrKeys(keep) {
+		xfp(&kept, "KEEP(*(%s)) ", s)
+	}
+	va := r.Image.Org + r.occOff(sp.defines)
+	script := xsp("SECTIONS { . = 0x%x; .all : { %s*(.text*) *(.rodata*) *(.data*) *(.bss*) *(COMMON) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }\n", va, kept.String())
+	if err := os.WriteFile(jn("occ.ld"), []byte(script), 0o644); err != nil {
+		return nil, err
+	}
+	// the -u list of a flavour is long: a response file keeps the command line under the Windows limit
+	rsp := []string{"-m", "elf_i386", "--gc-sections", "--print-gc-sections"}
+	for _, g := range sortedStrKeys(globals) {
+		rsp = append(rsp, "-u", g)
+	}
+	rsp = append(rsp, "-T", jn("occ.ld"), "-o", jn("occ.elf"), occO)
+	rsp = append(rsp, feats...)
+	rsp = append(rsp, "--whole-archive", lib, "--no-whole-archive")
+	if err := os.WriteFile(jn("link.rsp"), []byte(strings.Join(rsp, "\n")+"\n"), 0o644); err != nil {
+		return nil, err
+	}
+	so, se, err := runCmd(ctx, "", nil, tc.prog("ld"), "@"+jn("link.rsp"))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctxCause(ctx)
+		}
+		return nil, xef("analysis link of %s failed: %v: %s", sp.fl.Name, err, strings.TrimSpace(normNL(string(se))+normNL(string(so))))
+	}
+	ldText := normNL(string(se)) + "\n" + normNL(string(so))
+
+	compiledSet := map[string]bool{}
+	copies := map[string]int{}
+	for _, d := range defsyms {
+		compiledSet[d.Name] = true
+		if s := sectionSymbol(d.Section); s != "" {
+			compiledSet[s] = true
+			copies[s]++
+		}
+	}
+	compiled := sortedStrKeys(compiledSet)
+	// a name several objects define (a `static inline` helper of a header, compiled into each user with inlining off) is
+	// dead only when every copy was discarded: one live copy keeps the name out of the list
+	gcSet := map[string]bool{}
+	for s, n := range gcCounts(ldText) {
+		if n >= copies[s] {
+			gcSet[s] = true
+		}
+	}
+	var gc []string
+	for s := range gcSet {
+		if !cloneKept(s, compiled, gcSet) {
+			gc = append(gc, s)
+		}
+	}
+	slices.Sort(gc)
+
+	res := &analysisRes{Flavour: sp.fl.Name, GC: gc, Defs: compiled}
+	var hashes []string
+	objFiles := append([]string{occO}, objs...)
+	for _, of := range objFiles {
+		failObj := func(err error) (*analysisRes, error) { return nil, xef("%s: %v", tus[of], err) }
+		b, err := os.ReadFile(of)
+		if err != nil {
+			return nil, err
+		}
+		o, err := openElf(b)
+		if err != nil {
+			return failObj(err)
+		}
+		hs, err := o.fnHashes()
+		if err != nil {
+			return failObj(err)
+		}
+		for _, h := range hs {
+			hashes = append(hashes, h[0]+" "+h[1]+" "+h[2])
+		}
+		calls, _, err := o.callsAndFuncs()
+		if err != nil {
+			return failObj(err)
+		}
+		for _, c := range calls {
+			res.Calls = append(res.Calls, analysisCall{tus[of], c.Caller, c.Callee})
+		}
+	}
+	res.Hash = uniq(hashes)
+	return res, nil
+}
+
+// analysisSem bounds the compiler processes of all flavours at once.
+var analysisSem = make(chan struct{}, max(2, runtime.NumCPU()))
+
+// ---- the cache and the shared run ----
+
+const analysisKeep = 24
+
+func analysisCacheDir() string {
+	c := openCache()
+	if c == nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.dir), "analysis")
+}
+
+func (j analysisJob) key(treeID string, tv *toolVersions) string {
+	sp := j.sp
+	lines := []string{
+		"analysis v1", fmt.Sprint("h7 cache ", cacheVersion), "src " + treeID, "recipe " + sp.r.SHA,
+		"gcc " + tv.gcc, "ld " + tv.ld, "bins " + tv.bins,
+		"cc " + sp.tc.cc, "copt " + sp.tc.copt,
+		"flavour " + sp.fl.Name, "defines " + strings.Join(sp.defines, ","),
+	}
+	return sha256hex([]byte(strings.Join(lines, "\n")))[:32]
+}
+
+func analysisCacheGet(dir, key string) *analysisRes {
+	if dir == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, key+".json"))
+	if err != nil {
+		return nil
+	}
+	var r analysisRes
+	if json.Unmarshal(b, &r) != nil || r.Flavour == "" {
+		return nil
+	}
+	now := time.Now()
+	os.Chtimes(filepath.Join(dir, key+".json"), now, now)
+	return &r
+}
+
+func analysisCachePut(dir, key string, r *analysisRes) {
+	if dir == "" || os.MkdirAll(dir, 0o755) != nil {
+		return
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "put-*")
+	if err != nil {
+		return
+	}
+	_, werr := tmp.Write(b)
+	tmp.Close()
+	if werr != nil || os.Rename(tmp.Name(), filepath.Join(dir, key+".json")) != nil {
+		os.Remove(tmp.Name())
+		return
+	}
+	pruneOldest(dir, analysisKeep, func(e os.DirEntry, _ fs.FileInfo) bool { return strings.HasSuffix(e.Name(), ".json") }, os.Remove)
+}
+
+// analysisLink runs (or takes from the cache) the analysis link of every flavour of the recipe, in parallel.
+func analysisLink(ctx context.Context, root string, dirty bool) ([]*analysisRes, error) {
+	a := &buildArgs{root: root, dirty: dirty}
+	root, r, err := resolveRoot(a)
+	if err != nil {
+		return nil, err
+	}
+	specs, err := resolveFlavours(r, &buildArgs{root: root, dirty: dirty}, root, "an", nil)
+	if err != nil {
+		return nil, err
+	}
+	jobs := make([]analysisJob, len(specs))
+	for i, sp := range specs {
+		jobs[i] = analysisJob{sp}
+	}
+	g := jobs[0].sp.snapshot(ctx)
+	tv, err := jobs[0].sp.toolVersions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dir := ""
+	if g.why == "" && !g.untrackedSrc && g.treeID != "" {
+		dir = analysisCacheDir()
+	}
+	out := make([]*analysisRes, len(jobs))
+	errs := make([]error, len(jobs))
+	var wg sync.WaitGroup
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for i, j := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := j.key(g.treeID, tv)
+			if res := analysisCacheGet(dir, key); res != nil {
+				out[i] = res
+				return
+			}
+			res, err := j.run(cctx)
+			if err != nil {
+				errs[i] = xef("analysis %s: %w", j.sp.fl.Name, err)
+				cancel()
+				return
+			}
+			analysisCachePut(dir, key, res)
+			out[i] = res
+		}()
+	}
+	wg.Wait()
+	if err := firstError(ctx, errs); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// toolHint adds the fix to an error that says a tool was not found (a checkout outside the project folder has no
+// toolchain/bin above it).
+func toolHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	m := strings.ToLower(err.Error())
+	if strings.Contains(m, "executable file not found") || strings.Contains(m, "cannot find the file") || strings.Contains(m, "file does not exist") {
+		return xef("%w\nthe cross tools were not found: set H720_TOOLCHAIN=<project>/toolchain/bin (the folder holding i686-elf-gcc.exe)", err)
+	}
+	return err
+}

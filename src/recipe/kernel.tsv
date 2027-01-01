@@ -1,0 +1,10 @@
+# key	value
+# Clean split OXOS kernels (-watchdog 0 release, -watchdog 1 dev/playtest).
+size	222048
+sha256	2e5aa7c1780ada7b6d441a4f06b1006670a70aa8738823efed018f1b2b664d74
+dev_size	250720
+dev_sha256	6b11a85584a6f41a620b864fe471ea2b2811d77321e88cbeec41a31cff390186
+source	HaloCeHD-v2 oxos/ split kernels: -watchdog 0 (release, 40 kept pages) and -watchdog 1 (playtest/dev, 47 kept pages)
+tree	oxos/
+build	go run ./tools/oxosbuild kernel -src oxos -out DIR -probe1 1 -level2 1 -version 0.6.9 -stamp "Dec 13 2026 12:00:00"
+flags	-probe1 1 -level2 1 -watchdog 0|1

@@ -1,0 +1,347 @@
+package main
+
+import (
+	"errors"
+	"hash/crc32"
+	"io"
+	"os"
+	"sort"
+	"strings"
+)
+
+// The stream format of put and get (console side: xw.c). One stream serves a file and a bundle:
+//
+//	record = 16 B {'XLBF', u32 size, u16 nlen, u16 flags, u32 0} + name (nlen bytes, NUL padded to 4)
+//	         + data (size) + pad to 4 + u32 crc32 of the data
+//	END    = 16 B {'XLBE', u32 file count, 0, 0}
+//
+// Names are relative to the console's D:\ with '/' as separator. The console writes each file as
+// <name>.tmp, checks its crc and only then renames it over <name>, so a bad upload leaves the old
+// file where it was.
+
+const (
+	bundleMagicF = "XLBF"
+	bundleMagicE = "XLBE"
+	// What the console accepts as a name (xw_path): at most 110 bytes, parts of at most 42, none
+	// empty or starting with a dot, printable ASCII without : * ? " < > |
+	maxRemoteName  = 110
+	maxNamePart    = 42
+	maxStreamBytes = 0x7FFFF000
+)
+
+func checkRemoteName(n string) (err error) {
+	defer catch(&err)
+	if n == "" {
+		return errors.New("empty name")
+	}
+	if len(n) > maxRemoteName {
+		bail("%q is %d bytes, the console takes at most %d", n, len(n), maxRemoteName)
+	}
+	if xpre(n, "/") || xsuf(n, "/") || xcon(n, "//") {
+		bail("%q: no empty path part (use a/b/c, relative to the console's D:\\)", n)
+	}
+	for _, part := range xsplit(n, "/") {
+		if len(part) > maxNamePart {
+			bail("%q: the part %q is over %d bytes", n, part, maxNamePart)
+		}
+		if part[0] == '.' {
+			bail("%q: a part may not start with a dot", n)
+		}
+	}
+	for _, c := range xbs(n) {
+		if c < 0x20 || c > 0x7E || strings.IndexByte(`:*?"<>|\`, c) >= 0 {
+			bail("%q: character %q is not allowed on the console", n, c)
+		}
+	}
+	return
+}
+
+func normRemote(p string) string {
+	p = xtpre(xtpre(xrall(p, "\\", "/"), "D:/"), "d:/")
+	for xpre(p, "./") {
+		p = p[2:]
+	}
+	if p = strings.Trim(p, "/"); p == "." {
+		return ""
+	}
+	return p
+}
+
+func checkRemote(p string, allowEmpty bool) (string, error) {
+	n := normRemote(p)
+	if n == "" && allowEmpty {
+		return "", nil
+	}
+	return n, checkRemoteName(n)
+}
+
+// PutFile is one file of an upload.
+type PutFile struct {
+	Local  string
+	Remote string
+	Size   int64
+	CRC    uint32
+}
+
+// crcFile computes size and crc32 of a local file.
+func crcFile(path string) (int64, uint32, error) {
+	f, err := xopen(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	h := crc32.NewIEEE()
+	n, err := io.Copy(h, f)
+	return n, h.Sum32(), err
+}
+
+// bundleSrc is the stream of a set of files, readable at any offset (a lost block is sent again).
+type bundleSrc struct {
+	segs  []bseg
+	total int64
+	files []PutFile
+	// a read-ahead of the file under the cursor
+	cf    *os.File
+	cfIdx int
+	cbuf  xbs
+	coff  int64
+}
+
+type bseg struct {
+	off, n int64
+	mem    xbs // header / name / pad / crc bytes
+	file   int // index of the file whose data this is, if mem == nil
+}
+
+const bundleReadAhead = 256 << 10
+
+func pad4(n int) int { return (4 - n&3) & 3 }
+
+// newBundle lays out the stream; crc and size of each file must be filled in (crcFile).
+func newBundle(files []PutFile) (_r0 *bundleSrc, err error) {
+	defer catch(&err)
+	b := &bundleSrc{files: files, cfIdx: -1}
+	add := func(m xbs) {
+		if len(m) > 0 {
+			b.segs = append(b.segs, bseg{off: b.total, n: int64(len(m)), mem: m})
+			b.total += int64(len(m))
+		}
+	}
+	for i, f := range files {
+		tryOK(checkRemoteName(f.Remote))
+		if f.Size >= int64(maxStreamBytes) {
+			bail("%s is %d bytes: the console takes a stream of less than 2 GiB", f.Local, f.Size)
+		}
+		h := make(xbs, 16, 16+len(f.Remote)+3)
+		copy(h, bundleMagicF)
+		le.PutUint32(h[4:], uint32(f.Size))
+		le.PutUint16(h[8:], uint16(len(f.Remote)))
+		h = append(h, f.Remote...)
+		h = append(h, make(xbs, pad4(len(f.Remote)))...)
+		add(h)
+		if f.Size > 0 {
+			b.segs = append(b.segs, bseg{off: b.total, n: f.Size, file: i})
+			b.total += f.Size
+		}
+		crc := f.CRC
+		if faultCRC && i == 0 {
+			crc ^= 0x1 // --fault crc: the console must refuse this stream
+		}
+		add(appendU32(make(xbs, pad4(int(f.Size))), crc))
+	}
+	e := make(xbs, 16)
+	copy(e, bundleMagicE)
+	le.PutUint32(e[4:], uint32(len(files)))
+	add(e)
+	if b.total >= int64(maxStreamBytes) {
+		bail("the stream is %d bytes: the console takes less than 2 GiB per put", b.total)
+	}
+	return b, nil
+}
+
+func (b *bundleSrc) Close() {
+	if b.cf != nil {
+		b.cf.Close()
+		b.cf = nil
+	}
+}
+
+// ReadAt implements io.ReaderAt over the stream.
+func (b *bundleSrc) ReadAt(p xbs, off int64) (int, error) {
+	n := 0
+	for n < len(p) {
+		pos := off + int64(n)
+		if pos >= b.total {
+			return n, io.EOF
+		}
+		i := sort.Search(len(b.segs), func(i int) bool { return b.segs[i].off+b.segs[i].n > pos })
+		s := b.segs[i]
+		in := pos - s.off
+		take := int(min(int64(len(p)-n), s.n-in))
+		if s.mem != nil {
+			copy(p[n:], s.mem[in:in+int64(take)])
+		} else if err := b.readFile(s.file, in, p[n:n+take]); err != nil {
+			return n, err
+		}
+		n += take
+	}
+	return n, nil
+}
+
+func (b *bundleSrc) readFile(idx int, off int64, dst xbs) error {
+	for len(dst) > 0 {
+		if b.cfIdx != idx || off < b.coff || off >= b.coff+int64(len(b.cbuf)) {
+			if b.cfIdx != idx {
+				b.Close()
+				f, err := xopen(b.files[idx].Local)
+				if err != nil {
+					return err
+				}
+				b.cf, b.cfIdx = f, idx
+			}
+			want := min(int64(bundleReadAhead), b.files[idx].Size-off)
+			if int64(cap(b.cbuf)) < want {
+				b.cbuf = make(xbs, want)
+			}
+			b.cbuf = b.cbuf[:want]
+			if _, err := b.cf.ReadAt(b.cbuf, off); err != nil && !(xis(err, io.EOF) && int64(len(b.cbuf)) == want) {
+				return xef("%s: %w (changed while sending?)", b.files[idx].Local, err)
+			}
+			b.coff = off
+		}
+		k := copy(dst, b.cbuf[off-b.coff:])
+		dst, off = dst[k:], off+int64(k)
+	}
+	return nil
+}
+
+// ---- reading a stream (get)
+
+// bundleSink consumes the bytes of a get stream in order: it checks every record's crc and writes
+// each file under Root as <path>.xbxpart, renaming it over the final name once its crc holds.
+type bundleSink struct {
+	// Map turns a remote name into the local file path; nil refuses the record.
+	Map func(remote string) (string, bool)
+
+	phase   int // 0 header, 1 name, 2 data, 3 pad+crc, 4 end seen
+	need    int
+	buf     xbs
+	size    int64
+	nlen    int
+	name    string
+	local   string
+	f       *os.File
+	crc     uint32
+	left    int64
+	files   int
+	Bytes   int64
+	Written xss // local paths finished
+}
+
+func newBundleSink(m func(string) (string, bool)) *bundleSink {
+	s := &bundleSink{Map: m}
+	s.setPhase(0, 16)
+	return s
+}
+
+func (s *bundleSink) setPhase(ph, need int) {
+	s.phase, s.need = ph, need
+	s.buf = s.buf[:0]
+}
+
+// Abort drops a half written file.
+func (s *bundleSink) Abort() {
+	if s.f != nil {
+		name := s.f.Name()
+		s.f.Close()
+		xrm(name)
+		s.f = nil
+	}
+}
+
+// Done: the END record came and the file count matches.
+func (s *bundleSink) Done() bool { return s.phase == 4 }
+
+func (s *bundleSink) Write(p xbs) error {
+	for len(p) > 0 {
+		switch s.phase {
+		case 4:
+			return nil // the block's zero tail after END
+		case 2:
+			m := min(int64(len(p)), s.left)
+			if _, err := s.f.Write(p[:m]); err != nil {
+				return err
+			}
+			s.crc = crc32.Update(s.crc, crc32.IEEETable, p[:m])
+			s.left -= m
+			s.Bytes += m
+			p = p[m:]
+			if s.left == 0 {
+				s.setPhase(3, pad4(int(s.size))+4)
+			}
+		default:
+			m := min(len(p), s.need-len(s.buf))
+			s.buf = append(s.buf, p[:m]...)
+			p = p[m:]
+			if len(s.buf) < s.need {
+				continue
+			}
+			if err := s.step(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *bundleSink) step() (err error) {
+	defer catch(&err)
+	switch s.phase {
+	case 0:
+		switch string(s.buf[:4]) {
+		case bundleMagicE:
+			if int(le32(s.buf, 4)) != s.files {
+				return xef("the stream ends after %d files but says %d", s.files, le32(s.buf, 4))
+			}
+			s.phase = 4
+			return nil
+		case bundleMagicF:
+		default:
+			return xef("bad record magic %q in the stream", s.buf[:4])
+		}
+		s.size, s.nlen = int64(le32(s.buf, 4)), int(le16(s.buf, 8))
+		if s.nlen == 0 || s.nlen > 120 {
+			return xef("bad name length %d in the stream", s.nlen)
+		}
+		s.setPhase(1, (s.nlen+3)&^3)
+	case 1:
+		s.name = string(s.buf[:s.nlen])
+		local, ok := s.Map(s.name)
+		if !ok {
+			return xef("the console sent %q, which was not asked for", s.name)
+		}
+		tryOK(xmk(xpdir(local), 0o755))
+		f := try(os.Create(local + ".xbxpart"))
+		s.f, s.local, s.crc, s.left = f, local, 0, s.size
+		if s.size > 0 {
+			s.setPhase(2, 0)
+		} else {
+			s.setPhase(3, 4)
+		}
+	case 3:
+		if want := le32(s.buf, len(s.buf)-4); want != s.crc {
+			s.Abort()
+			return xef("crc of %s differs (console %08x, received %08x): file dropped", s.name, want, s.crc)
+		}
+		part, err := s.f.Name(), s.f.Close()
+		s.f = nil
+		if err != nil {
+			return err
+		}
+		tryOK(xrn(part, s.local))
+		s.Written = append(s.Written, s.local)
+		s.files++
+		s.setPhase(0, 16)
+	}
+	return nil
+}

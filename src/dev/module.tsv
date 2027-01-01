@@ -1,0 +1,12 @@
+# key	value
+when	TELEM
+int_only	1
+skip	dv_mem.c
+skip	fsx.c
+skip	crumb.c
+skip	ep_wd.c
+skip	rl.c
+skip	xl/xl.c
+skip	xl/xw.c
+skip	xl/xq.c
+skip	xl/xs.c

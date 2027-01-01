@@ -1,0 +1,94 @@
+package main
+
+// The screen id: which widget (menu page) is on top, read from the console's memory with peeks.
+// The UI keeps a list of open widgets at the cell screen_top_addr (RE ledger: widget_render_all
+// DAT_002e4000; q_is_string_equal 0xCEC30 compares the top widget's name with "the_main_menu" when
+// screen_active_addr is 1). The top widget's name pointer is at +4 of the widget.
+// The addresses are rows of data/timings.tsv, not Go code.
+
+// Addr reads an address key (a number, 0x hex allowed).
+func (t Timings) Addr(key string) (_r0 uint32, err error) {
+	defer catch(&err)
+	v := try(t.raw(key))
+	n, err := xpu(v, 0, 32)
+	if err != nil {
+		bail("data/timings.tsv key %q: %v", key, err)
+	}
+	return uint32(n), nil
+}
+
+// Screen is the answer of one screen read.
+type Screen struct {
+	ID     string `json:"id"`     // the top widget's name ("" = no widget list: a level, or not up yet)
+	Active bool   `json:"active"` // the widget system's flag
+	Top    uint32 `json:"top"`    // the pointer in the widget cell
+	Map    string `json:"map"`    // the console's map name (status)
+	Note   string `json:"note,omitempty"`
+}
+
+// stateNoMenu names the known bad state: the menu map up with no menu drawn (#225, #579).
+const stateNoMenu = "ui map, no menu widget"
+
+func (sc Screen) String() string {
+	if sc.ID == "" && sc.Map == "ui" {
+		return xsp("%s (map %q): relaunch with xbx launch, do not poke", stateNoMenu, sc.Map)
+	}
+	if sc.ID == "" {
+		return xsp("no menu widget (map %q)", sc.Map)
+	}
+	return xsp("%s (map %q)", sc.ID, sc.Map)
+}
+
+// Screen reads the id of the top widget with up to three peeks (the map name comes from status).
+func (s *Session) Screen() (sc Screen, err error) {
+	defer catch(&err)
+	topA, actA := try(s.Timings.Addr("screen_top_addr")), try(s.Timings.Addr("screen_active_addr"))
+	st, _ := try2(s.status())
+	sc.Map = st.Map
+	rememberLevel(st.Map)
+	tryOK(s.checkBoot(st.Boot, "the menu walk"))
+	r := try(s.X.Peek(xpr{{topA, 4}, {actA, 1}}, s.Soon()))
+	if r[0].Status != 0 || r[1].Status != 0 {
+		sc.Note = "the widget cells are not readable"
+		return
+	}
+	sc.Top, sc.Active = le32(r[0].Data, 0), r[1].Data[0] == 1
+	if sc.Top == 0 || !sc.Active {
+		return
+	}
+	d, ok := try2(s.peek1(sc.Top+4, 4))
+	if !ok || le32(d, 0) == 0 {
+		sc.Note = "the top widget has no name"
+		return
+	}
+	if d, ok = try2(s.peek1(le32(d, 0), 48)); !ok {
+		sc.Note = "the widget name is not readable"
+		return
+	}
+	sc.ID = cstr(d)
+	for _, ch := range sc.ID {
+		if ch < 0x20 || ch > 0x7e {
+			sc.Note, sc.ID = "the widget name is not text", ""
+			break
+		}
+	}
+	return
+}
+
+// WaitScreen polls the screen id until it is want (any non-empty screen when want is "*") or the wait is over.
+func (s *Session) WaitScreen(want string, wait, poll xdur) (Screen, bool, error) {
+	end := xnow().Add(wait)
+	for {
+		sc, err := s.Screen()
+		if err != nil {
+			return sc, false, err
+		}
+		if (want == "*" && sc.ID != "") || (want != "*" && sc.ID == want) {
+			return sc, true, nil
+		}
+		if !xnow().Before(end) {
+			return sc, false, nil
+		}
+		xslp(poll)
+	}
+}

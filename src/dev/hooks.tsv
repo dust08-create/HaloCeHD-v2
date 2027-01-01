@@ -1,0 +1,11 @@
+# key	value
+# XNet bypass security flag so dev console talks plain UDP to PC host (0x1B134C: JNE -> JMP)
+patch@TELEM	0x1B134C:75,07:eb,07
+# Virtual controller / pad injection hooks (pure-C naked trampolines in src/dev/dev_hooks.c)
+rel32@TELEM	0x0E3992:0x1D138D:tl_xin
+rel32@TELEM	0x0E376F:0x1D129F:tl_xgdc
+rel32@TELEM	0x0E37C2:0x1D130C:tl_xopen
+rel32@TELEM	0x0E37A5:0x1D1381:tl_xclose
+rel32@TELEM	0x0E3648:0x1D1381:tl_xclose
+rel32@TELEM	0x0E36F8:0x1D13FE:tl_xset
+rel32@TELEM	0x0E370C:0x1D13FE:tl_xset

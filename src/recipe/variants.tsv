@@ -1,0 +1,4 @@
+# name	switch	c_define	asm_define	tag_marker	requires	refuses	env	values	replaces
+owner-test	--owner-test	OWNERTEST	OWNERTEST	o	playtest	release	-	-	-
+dbg-stats	--dbg-stats	PFDBG,DBG_STATS	PFDBG	d	-	-	-	-	-
+det-ctr	--det-ctr	DETCTR	DETCTR	c	dev	release,playtest	-	-	-

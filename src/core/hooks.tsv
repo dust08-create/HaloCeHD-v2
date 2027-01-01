@@ -1,0 +1,4 @@
+# key	value
+# Cap stock XPhysicalAlloc (0x15674: xor edx,edx; or eax,-1) to lower 64 MB (0x03FFB000) on 128 MB consoles.
+patch	0x15674:33,d2,83,c8,ff:e9,00,00,00,00
+d32	0x15675:0x0:h7_phys_alloc_cap

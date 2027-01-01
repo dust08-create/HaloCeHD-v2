@@ -1,0 +1,4 @@
+# flavour	switch	implies	c_defines	asm_defines	occ_when	occ_prio	occ_off	cave_o2	cave_o3	tag_suffix
+release	-	-	-	-	-	0	0x00000	0x10000	0x10000	-
+playtest	--playtest	-	PLAYTEST	PLAYTEST	PLAYTEST	1	0x00000	0x18000	0x18000	p
+dev	--dev	playtest	TELEM,PLAYTEST,DEVBUILD	TELEM,PLAYTEST,DEVBUILD	TELEM	2	0x00000	0x40000	0x40000	dev

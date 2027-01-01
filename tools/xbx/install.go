@@ -1,0 +1,407 @@
+package main
+
+import (
+	"crypto/sha256"
+	"hash/crc32"
+	"path/filepath"
+)
+
+// xbx install (#793, D-proc-241; #809, D-proc-245): put a build in as the console's default.xbe, or restore stock.
+// Backups live on the laptop in builds/TAG.xbe (no default.bak / default.bak2 copies are kept on the console).
+//
+// Console names (all relative to D:\):
+//
+//	default.xbe                   the target. Only a rename onto it is allowed by the dev build's guard (xw.c xw_prot, mode 2).
+//	h720dev/boot/default.new      the staging copy of the new build (put writes default.new.tmp first, checks the crc, renames)
+//	h720dev/boot/default.rst      the staging copy of a stock restore (a copy of default.xbe_orig)
+//
+// default.xbe_orig, default_hdd_patched.xbe, defaultv1.xbe, the saves and halo_hd.ini are never written: the only reads are
+// hashes, and default.xbe_orig as the source of a copy for --stock.
+const (
+	instTarget = "default.xbe"
+	instOld    = "default.xbe.old" // what the console's rename-over leaves when it is cut in the middle (xw.c xw_rename_over)
+	instNew    = devRoot + "/boot/default.new"
+	instRst    = devRoot + "/boot/default.rst"
+	instStock  = "default.xbe_orig"
+)
+
+// instKept says whether a file under h720dev/boot is one install keeps across the sweep's rotation and its floor drops.
+func instKept(path string) bool {
+	p := xlow(normRemote(path))
+	return p == instNew || p == instRst
+}
+
+// instImage is a build to install: builds/TAG.xbe with its builds/TAG.json.
+type instImage struct {
+	Tag     string
+	Path    string
+	Size    int64
+	CRC     uint32
+	Flavour string
+	Dev     bool // the build has the xl link (xbx can reach it after the restart)
+}
+
+// instError is a failure with the exit class the command maps it to.
+type instError struct {
+	Code string // refusal code, or "" for a failure
+	Msg  string
+	Down bool // the console stopped answering
+	Err  error
+}
+
+func (e *instError) Error() string { return e.Msg }
+func (e *instError) Unwrap() error { return e.Err }
+
+func refuseInst(code, f string, a ...any) *instError {
+	return &instError{Code: code, Msg: xsp(f, a...)}
+}
+func failInst(f string, a ...any) *instError { return &instError{Msg: xsp(f, a...)} }
+
+// instBuildDirs are the folders a TAG is looked for in, in order: XBX_BUILDS, else the builds folder above the working directory
+// (a worktree's own, when the command runs inside it), then the project checkout's builds folder.
+func instBuildDirs() xss {
+	var out xss
+	if d, err := buildsDir(); err == nil {
+		out = append(out, d)
+	}
+	if r, err := projectRoot(); err == nil {
+		for _, repo := range (xss{"HaloCeHD-v2", "HaloCeHD"}) {
+			d := pjoin(r, repo, "builds")
+			if exists(d) && (len(out) == 0 || xcln(out[0]) != xcln(d)) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+func resolveInstall(arg string, allowDirty, release bool) (_ *instImage, err error) {
+	defer catch(&err)
+	ref := func(code, f string, a ...any) { panic(tryErr{refuseInst(code, f, a...)}) }
+	var xbe string
+	if xany(arg, `/\`) || xsuf(xlow(arg), ".xbe") {
+		xbe = arg
+		if _, e := xst(xbe); e != nil {
+			ref("bad-image", "no file %s", arg)
+		}
+	} else {
+		if !validTag.MatchString(arg) {
+			ref("bad-image", "tag %q: letters, digits, ., - and _ only", arg)
+		}
+		dirs := instBuildDirs()
+		for _, d := range dirs {
+			if p := pjoin(d, arg+".xbe"); exists(p) {
+				xbe = p
+				break
+			}
+		}
+		if xbe == "" {
+			ref("bad-image", "no builds/%s.xbe (looked in: %s); build it first, or give the path of the .xbe", arg, xjoin(dirs, ", "))
+		}
+	}
+	jp := xtsuf(xbe, filepath.Ext(xbe)) + ".json"
+	b, e := xrf(jp)
+	if e != nil {
+		ref("no-record", "no %s beside the image: only a build of the build tool is installed", xfb(jp))
+	}
+	var meta struct {
+		Tag    string
+		Dirty  bool
+		SHA256 string `json:"xbe_sha256"`
+		Flags  struct {
+			Dev     bool
+			Flavour string
+		}
+	}
+	if e = xju(b, &meta); e != nil {
+		ref("no-record", "%s: %v", xfb(jp), e)
+	}
+	img := &instImage{Tag: xor(meta.Tag, xtsuf(xfb(xbe), filepath.Ext(xbe))), Path: xbe, Flavour: meta.Flags.Flavour, Dev: meta.Flags.Dev || meta.Flags.Flavour == "dev"}
+	switch meta.Flags.Flavour {
+	case "dev", "playtest":
+	case "release":
+		if !release {
+			ref("release", "%s is a release build: after it xbx cannot reach the console any more (no xl link) and the way back is FTP. --release installs it anyway", img.Tag)
+		}
+	default:
+		ref("bad-flavour", "%s.json says flavour %q: only dev, playtest (and release with --release) builds are installed", img.Tag, meta.Flags.Flavour)
+	}
+	if meta.Dirty && !allowDirty {
+		ref("dirty", "%s.json says the tree was dirty: a scratch build is not installed (--allow-dirty overrides)", img.Tag)
+	}
+	raw, e := xrf(xbe)
+	if e != nil {
+		ref("bad-image", "%v", e)
+	}
+	if len(raw) < 1<<20 || string(raw[:4]) != "XBEH" {
+		ref("bad-image", "%s is not an xbe image (%d bytes)", xbe, len(raw))
+	}
+	if meta.SHA256 != "" && !xeq(xsp("%x", sha256.Sum256(raw)), meta.SHA256) {
+		ref("record-mismatch", "%s does not match its record %s (sha256 differs): the file changed after the build", xfb(xbe), xfb(jp))
+	}
+	img.Size, img.CRC = int64(len(raw)), crc32.ChecksumIEEE(raw)
+	return img, nil
+}
+
+type fileInfo struct {
+	OK   bool
+	CRC  uint32
+	Size uint32
+}
+
+func (f fileInfo) is(crc uint32, size int64) bool {
+	return f.same(fileInfo{true, crc, uint32(size)})
+}
+func (f fileInfo) same(o fileInfo) bool { return f.OK && o.OK && f.CRC == o.CRC && f.Size == o.Size }
+
+func (s *Session) info(path string) (fileInfo, error) {
+	crc, size, ok, err := s.HashIf(path, s.Soon())
+	return fileInfo{ok, crc, size}, err
+}
+
+// InstallStep is one line of the report.
+type InstallStep struct {
+	Step string `json:"step"`
+	Note string `json:"note,omitempty"`
+}
+
+// InstallResult is what install or restore did.
+type InstallResult struct {
+	State string        `json:"state"` // installed, already, restored
+	CRC   string        `json:"crc32"`
+	Size  int64         `json:"size"`
+	Steps []InstallStep `json:"steps"`
+}
+
+func (r *InstallResult) say(step, f string, a ...any) {
+	r.Steps = append(r.Steps, InstallStep{step, xsp(f, a...)})
+}
+
+// instMapErr turns a console failure into the one line that says where things stand.
+func instMapErr(err error, where string) *instError {
+	if err == nil {
+		return nil
+	}
+	e := &instError{Err: err, Msg: xsp("%s failed: %v", where, err)}
+	var je *JobError
+	if errorsIsDown(err) {
+		e.Down, e.Msg = true, xsp("the console stopped answering at %s; run the same command again: it looks at what is on the disk and finishes or repairs", where)
+	} else if xas(err, &je) {
+		switch je.Status {
+		case stProt:
+			if where == "the rename onto default.xbe" {
+				e.Msg = "the running dev build predates the install guard and refuses the rename onto default.xbe (protected name). Nothing changed. Put the new build to h720dev/xbx/NAME.xbe (xbx put), start it with xbx relaunch h720dev/xbx/NAME.xbe, then run xbx install from it"
+			}
+		case 0xC0F0004C:
+			e.Msg = "the rename was cut in the middle: default.xbe is MISSING for now (the old file is default.xbe.old, the new one is staged intact). Run the same command again: it finishes the rename"
+		case 0xC0000035, 0xC0000043, 0xC0000022:
+			e.Msg = xsp("default.xbe could not be replaced (%s): the file may be held open by the running game. Everything is as it was. Start the new build from h720dev/xbx (xbx put, xbx relaunch) and run install from that one", stText(je.Status))
+		}
+	}
+	return e
+}
+
+// stockInfo gives the checksum of the stock default.xbe: the console's own default.xbe_orig, else the PC mirror's copy.
+func (s *Session) stockInfo() fileInfo {
+	if fi, err := s.info(instStock); err == nil && fi.OK {
+		return fi
+	}
+	if r, err := projectRoot(); err == nil {
+		if size, crc, err := crcFile(pjoin(r, "Halo 720p", instStock)); err == nil {
+			return fileInfo{true, crc, uint32(size)}
+		}
+	}
+	return fileInfo{}
+}
+
+// swapIn renames the staged file over default.xbe and checks the result by hash.
+func (s *Session) swapIn(staged string, want fileInfo, res *InstallResult) *instError {
+	if err := s.Rename(staged, instTarget, s.Soon()); err != nil {
+		return instMapErr(err, "the rename onto default.xbe")
+	}
+	fi, err := s.info(instTarget)
+	if err != nil {
+		return instMapErr(err, "the check of default.xbe")
+	}
+	if !fi.same(want) {
+		return failInst("default.xbe does not match after the rename (crc %08x, %d bytes; wanted %08x, %d): run xbx install --restore --stock, or install again", fi.CRC, fi.Size, want.CRC, want.Size)
+	}
+	res.say("rename", "%s -> default.xbe, checked: crc %08x, %d bytes", staged, fi.CRC, fi.Size)
+	return nil
+}
+
+// beginInstall finishes any held put and hashes default.xbe.
+func (s *Session) beginInstall(res *InstallResult) (fileInfo, *instError) {
+	if r, err := s.ResumeHeld(); err != nil {
+		return fileInfo{}, instMapErr(err, "the held put")
+	} else if r != nil {
+		res.say("resume", "finished the interrupted put the console still held (%d bytes)", r.Total)
+	}
+	cur, err := s.info(instTarget)
+	if err != nil {
+		return fileInfo{}, instMapErr(err, "the hash of default.xbe")
+	}
+	return cur, nil
+}
+
+func stepNotifier(onStep func(string)) func(string, ...any) {
+	return func(f string, a ...any) {
+		if onStep != nil {
+			onStep(xsp(f, a...))
+		}
+	}
+}
+
+// Install runs the install. Every step is safe to run again after any stop: it starts by looking at what the disk holds.
+func (s *Session) Install(img *instImage, unproven bool, onStep func(string)) (*InstallResult, *instError) {
+	tag, crc, sz := img.Tag, img.CRC, img.Size
+	res := &InstallResult{CRC: crcKey(crc), Size: sz}
+	note := stepNotifier(onStep)
+	cur, ie := s.beginInstall(res)
+	if ie != nil {
+		return nil, ie
+	}
+	if unproven {
+		res.say("proof", "--unproven: the console runs %q, not %q: the build has never been started here", s.Hello.Tag, tag)
+	} else if e := s.provenRunning(img); e != nil {
+		return nil, e
+	} else {
+		res.say("proof", "the console runs build %q and draws frames", s.Hello.Tag)
+	}
+	if cur.is(crc, sz) {
+		res.State = "already"
+		res.say("check", "default.xbe is already %s (crc %08x): nothing to do", tag, crc)
+		return res, nil
+	}
+	if !cur.OK {
+		note("default.xbe is missing on the console: repairing")
+		res.say("repair", "default.xbe is missing: installing the new build over the gap (the old one may still be at default.xbe.old)")
+	}
+	// 1. upload beside the target, under the fixed staging name
+	stg, err := s.info(instNew)
+	if err != nil {
+		return nil, instMapErr(err, "the hash of the staging file")
+	}
+	if !stg.is(crc, sz) {
+		note("uploading %s (%d bytes) as %s", tag, sz, instNew)
+		if _, err := s.PutFiles([]PutFile{{Local: img.Path, Remote: instNew, Size: sz, CRC: crc}}, true); err != nil {
+			return nil, instMapErr(err, "the upload")
+		}
+		if stg, err = s.info(instNew); err != nil {
+			return nil, instMapErr(err, "the check of the staging file")
+		}
+		if !stg.is(crc, sz) {
+			return nil, failInst("the staging file %s does not match after the upload (crc %08x, %d bytes); default.xbe was not touched", instNew, stg.CRC, stg.Size)
+		}
+		res.say("upload", "%s: crc %08x, %d bytes, checked on the console", instNew, stg.CRC, stg.Size)
+	} else {
+		res.say("upload", "%s is already this build: not sent again", instNew)
+	}
+	// 2. the swap: one rename of the checked staging file over default.xbe
+	note("renaming %s over default.xbe", instNew)
+	if e := s.swapIn(instNew, stg, res); e != nil {
+		return nil, e
+	}
+	res.State = "installed"
+	return res, nil
+}
+
+// Restore puts the console's default.xbe_orig back as default.xbe through the staging name default.rst.
+func (s *Session) Restore(stock, prev bool, onStep func(string)) (*InstallResult, *instError) {
+	res := &InstallResult{}
+	note := stepNotifier(onStep)
+	if prev || !stock {
+		return nil, refuseInst("no-backup", "console backups (default.bak/default.bak2) are no longer kept; backups live on the laptop in builds/ (use xbx install TAG, or xbx install --restore --stock to restore default.xbe_orig)")
+	}
+	cur, ie := s.beginInstall(res)
+	if ie != nil {
+		return nil, ie
+	}
+	want, err := s.info(instStock)
+	if err != nil {
+		return nil, instMapErr(err, "the hash of "+instStock)
+	}
+	if !want.OK {
+		return nil, refuseInst("no-stock", "the console has no %s to restore from", instStock)
+	}
+	res.CRC, res.Size = crcKey(want.CRC), int64(want.Size)
+	if cur.same(want) {
+		res.State = "already"
+		res.say("check", "default.xbe already is %s (crc %08x): nothing to do", instStock, want.CRC)
+		return res, nil
+	}
+	if !cur.OK {
+		res.say("repair", "default.xbe is missing: restoring it from %s", instStock)
+	}
+	note("copying %s to %s", instStock, instRst)
+	crc, size, err := s.Copy(instStock, instRst, s.Soon())
+	if err != nil {
+		return nil, instMapErr(err, "the copy to the staging file")
+	}
+	if crc != want.CRC || size != want.Size {
+		return nil, failInst("the staged copy does not match %s (crc %08x, %d bytes; wanted %08x, %d): default.xbe was not touched", instStock, crc, size, want.CRC, want.Size)
+	}
+	res.say("stage", "%s copied to %s, checked: crc %08x, %d bytes", instStock, instRst, crc, size)
+	note("renaming %s over default.xbe", instRst)
+	if e := s.swapIn(instRst, want, res); e != nil {
+		return nil, e
+	}
+	res.State = "restored"
+	return res, nil
+}
+
+// knownBuilds names the local builds with this size and crc (the build tool's images), plus "stock" when it is the stock file.
+func (s *Session) knownBuilds(fi fileInfo) string {
+	if !fi.OK {
+		return "missing"
+	}
+	if fi.same(s.stockInfo()) {
+		return "the stock game (default.xbe_orig)"
+	}
+	var tags xss
+	for _, d := range instBuildDirs() {
+		es, _ := xrd(d)
+		for _, e := range es {
+			if n := e.Name(); xsuf(n, ".xbe") {
+				p := xfj(d, n)
+				if st, err := xst(p); err == nil && st.Size() == int64(fi.Size) {
+					if _, crc, err := crcFile(p); err == nil && crc == fi.CRC {
+						tags = append(tags, xtsuf(n, ".xbe"))
+					}
+				}
+			}
+		}
+		if len(tags) > 0 {
+			return "build " + xjoin(tags, " or ")
+		}
+	}
+	return "no local build matches"
+}
+
+// provenRunning is the rule of #793 review item 3: xbx install TAG installs only the build the console is running right now, so a
+// build that never started cannot become default.xbe. The check: the hello's build tag is the record's tag (tags are never reused, so
+// the tag names one build) AND the Present counter advances over 0.3 s (it draws frames, not a hung boot). It does NOT compare the
+// image bytes: the hello carries no image crc. The two commands that fix a refusal are in the message.
+func (s *Session) provenRunning(img *instImage) *instError {
+	t := img.Tag
+	fix := xsp("start it first: xbx put %s h720dev/xbx/%s.xbe, then xbx relaunch h720dev/xbx/%s.xbe --tag %s, then run xbx install %s again (--unproven overrides: a build that never started can leave the console unbootable)", xts(img.Path), t, t, t, t)
+	if s.Hello.Tag != t {
+		return refuseInst("not-running", "the console runs build %q, not %q: install only puts in the build that is running now; %s", s.Hello.Tag, t, fix)
+	}
+	a, _, err := s.status()
+	if err != nil {
+		return instMapErr(err, "the status read")
+	}
+	xslp(installProofGap) // var: tests shorten it
+	b, _, err := s.status()
+	if err != nil {
+		return instMapErr(err, "the status read")
+	}
+	if b.Presents == a.Presents {
+		return refuseInst("not-running", "the console reports build %q but its Present counter is not advancing (%d): it is not drawing frames; %s", t, a.Presents, fix)
+	}
+	return nil
+}
+
+// installProofGap is the time between the two status reads that prove the running build draws frames.
+var installProofGap = 300 * xms

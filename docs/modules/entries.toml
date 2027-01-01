@@ -1,0 +1,4 @@
+core = ["h7_entry", "h7_xbe_entry", "h7_boot_main", "ks_first", "kern_boot"]
+boot = ["boot_main"]
+playtest = ["h7_present_hook", "h7_pt_boot", "wd_beat"]
+dev = ["h7_dev_boot", "h7_dev_on_present", "tl_xin", "tl_xgdc", "tl_xopen", "tl_xclose", "tl_xset"]
