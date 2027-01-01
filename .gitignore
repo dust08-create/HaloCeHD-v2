@@ -1,0 +1,40 @@
+# Build outputs and local scratch
+builds/
+gen/
+.tmp/
+*.o
+*.elf
+*.bin
+*.xbe
+*.map
+*.sym
+*.d
+*.exe
+
+# Stock game assets, BIOS/kernel dumps, and local console data (never commit)
+base/
+dumps/
+*.rom
+*.eeprom
+*.key
+*.pem
+
+# Screenshots, captures, and media (never commit to public repo)
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.tga
+*.mp4
+*.webm
+*.mkv
+
+# Local environment & IDE state
+.env
+.env.*
+.vscode/
+.idea/
+*.swp
+*.bak
+Thumbs.db
+.DS_Store
