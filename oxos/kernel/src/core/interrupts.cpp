@@ -10,7 +10,6 @@
 #include <io/io.h>
 #include <memory/memory.h>
 #include <hardware/usb/pad_reports.h>
-#include <debugger/debug_port.h>
 namespace xk::core {
 
 constexpr ULONG SWI_APC = 1u << APC_LEVEL, SWI_DISPATCH = 1u << DISPATCH_LEVEL;
@@ -258,8 +257,6 @@ extern "C" void KiDispatchHardwareInterrupt(ULONG irq) {
         }
     }
 #endif
-    if (irq == 0)
-        debugger::PollBreakIn((PULONG)__builtin_frame_address(0) + 3 + 9); // the interrupted eip, cs, eflags
     KIRQL level = hardware::chipset::GetIrqLevel(irq);
     KiPcr.Irql = level;
     hardware::chipset::SetIrqlMask(level);

@@ -1,7 +1,6 @@
 // IDE hard disk: identification, partition devices, DMA transfers, IOCTLs (spec/stock/04 §2, §4, §5), 48-bit addressing for disks over 128 GiB
 // (spec/oxos_internal/04_lba48.md).
 #include <storage/storage.h>
-#include <user_interface/user_interface.h>
 #include <diagnostics/diagnostics.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
@@ -1403,7 +1402,7 @@ static void IdentifyDisk() {
         H720Stats.StartErr = err;
         XK_SERIAL("disk: start attempt %u failed, step %u, status %#x\n", (unsigned)H720Stats.StartTries, (unsigned)err, (unsigned)H720Stats.StartStatus);
         if (!UdmaStartRetry(H720Stats.StartTries))
-            user_interface::ShowFatalError(err);
+            core::FatalErrorHalt(err);
     }
     CopyIdentifyString(&id[27], 20, DiskModel, &HalDiskModelNumber);
     CopyIdentifyString(&id[10], 10, DiskSerial, &HalDiskSerialNumber);
@@ -1416,7 +1415,7 @@ static void IdentifyDisk() {
             DiskLengthInSectors = n;
     }
     if (DiskLengthInSectors < 0xEE8AB0)
-        user_interface::ShowFatalError((DiskLastStatus = inb(IDE_ALT_STATUS), 9));
+        core::FatalErrorHalt((DiskLastStatus = inb(IDE_ALT_STATUS), 9));
     DiskSecurityWord = id[128];
     XK_SERIAL("disk: %.40s, %lu sectors%s, security %#x, status %#x\n", DiskModel, (ULONG)DiskLengthInSectors, DiskSupportsLba48 ? " (LBA48)" : "",
               DiskSecurityWord, DiskLastStatus);

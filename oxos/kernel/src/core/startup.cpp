@@ -11,11 +11,7 @@
 #include <storage/storage.h>
 #include <runtime/runtime.h>
 #include <hardware/chipset/serial.h>
-#if XK_GDB
-#include <debugger/gdb_stub.h>
-#endif
 #include <titles/titles.h>
-#include <boot_splash/boot_splash.h>
 #include <filesystems/filesystems.h>
 #include <hardware/ide/disk_stats.h>
 #if XK_BOOT_SELFTEST
@@ -36,6 +32,7 @@ volatile ULONG BootStage;
 
 // Same version as the reference kernel so titles that test it behave identically.
 XBAPI XBOX_KRNL_VERSION XboxKrnlVersion = {1, 0, 4627, 1};
+const char KernelVersionText[16] = "OXOS-H7";
 
 // --- Start-up (spec/stock/01 §2, spec/stock/02)
 
@@ -81,9 +78,6 @@ extern "C" void KiSystemStartup(ULONG, const UCHAR *, ULONG handOverRecord) {
     diagnostics::BootStep(diagnostics::STEP_PROCESSOR);
     KiBootStep("processor");
     InitializeProcessor();
-#if XK_GDB
-    debugger::InitGdbStub(quick); // after the IDT: a cold boot can wait for gdb here (GDB_WAIT=1)
-#endif
 
     // As the reference (KfLowerIrql(1) at 0x8001C838, before its executive init): the start-up runs at APC_LEVEL, and with interrupts enabled from the PIC
     // set-up on, so the clock, timers and DPCs run while the drivers start. (The PIC is not set up yet: only the IRQL value changes here;
@@ -98,7 +92,6 @@ extern "C" void KiSystemStartup(ULONG, const UCHAR *, ULONG handOverRecord) {
     diagnostics::BootStep(diagnostics::STEP_LED);
 
     diagnostics::TakeBootLoaderRecords(quick);
-    boot_splash::TakeSplashRecord(quick); // boot/bl.cpp's splash record at 0x2380, before the memory manager
     diagnostics::BootStep(diagnostics::STEP_MEMORY);
     KiBootStep("memory manager");
     memory::InitMemoryManager(quick);
@@ -151,10 +144,6 @@ extern "C" void KiSystemStartup(ULONG, const UCHAR *, ULONG handOverRecord) {
         hardware::video::ResetQuickRebootVideo();
         diagnostics::BootStep(diagnostics::STEP_SMC);
     }
-    // The splash before the IDE set-up: a hard disk or DVD drive can take seconds to spin up after power-on, and the drive waits run at this
-    // thread's IRQL, so the splash shows meanwhile (spec/oxos_internal/00).
-    if (!quick)
-        boot_splash::StartSplash();
     diagnostics::BootStep(diagnostics::STEP_IDE);
     KiBootStep("IDE");
     hardware::ide::InitIdeChannel();
@@ -190,9 +179,6 @@ extern "C" void KiSystemStartup(ULONG, const UCHAR *, ULONG handOverRecord) {
 #endif
 #if XK_DEBUG_SERIAL
     StartHangDumps(); // serial builds: the hang dump's own thread (interrupts.cpp)
-#endif
-#if XK_GDB
-    debugger::StartGdbLauncher(); // GDB=1 builds: gdb's vRun and `monitor launch`
 #endif
     KiBootStep("title launcher");
     titles::StartTitleLauncher();

@@ -1,6 +1,5 @@
 // IDE DVD drive (ATAPI, device 1): \Device\CdRom0, READ via bus-master DMA, packet IOCTLs (spec/stock/04 §3).
 #include <storage/storage.h>
-#include <user_interface/user_interface.h>
 #include <diagnostics/diagnostics.h>
 #include <arch/arch.h>
 #include <runtime/runtime.h>
@@ -827,7 +826,7 @@ void InitDvdDrive() {
     NTSTATUS created = io::CreateDevice(&DvdDriverObject, 0, "\\Device\\CdRom0", FILE_DEVICE_CD_ROM, &dev);
     NTSTATUS linked = NT_SUCCESS(created) ? io::CreateLink("\\??\\CdRom0:", "\\Device\\CdRom0") : created;
     if (!NT_SUCCESS(created) || !NT_SUCCESS(linked))
-        user_interface::ShowFatalError(0x10E5F);
+        core::FatalErrorHalt(0x10E5F);
     dev->Flags |= 0x44;
     dev->AlignmentRequirement = 1;
     dev->SectorSize = 0x800;

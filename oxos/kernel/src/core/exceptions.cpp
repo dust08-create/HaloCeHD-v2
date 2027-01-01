@@ -5,7 +5,6 @@
 #include <hardware/chipset/chipset.h>
 #include <arch/arch.h>
 #include <runtime/runtime.h>
-#include <debugger/debug_port.h>
 
 namespace xk::core {
 
@@ -181,9 +180,7 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
         __asm__ volatile("mov %%cr2, %0" : "=r"(faultCr2));
     auto handler = TrapHandler;
     if ((Frame->Vector == 14 || Frame->Vector == 1) && handler && handler(reinterpret_cast<OXOS_TRAP_FRAME *>(Frame), TrapContext))
-        return; // an extension's (spec/oxos_internal/50 §4.1): a page fault on a page it took away, the single step after it
-    if (debugger::HandleTrap(Frame))
-        return; // the debugger's: a breakpoint, a single step, a break-in, a fault in its own memory access
+        return; // trap handler took it
     // A page fault in the S-list pop's read of an entry another thread popped and freed meanwhile: the pop starts over (spec/stock/14, "Page faults").
     if (Frame->Vector == 14 && KiRestartSListPop(Frame->Eip, Frame->EFlags & 0x200))
         return;
@@ -293,11 +290,6 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
 #endif
     DispatchDepth = DispatchDepth - 1;
     if (!handled) {
-        // A debugger stops at the faulting instruction first; it resumes there (with what gdb changed), or the bug check follows when gdb detached.
-        if (debugger::StopOnUnhandledException(Frame)) {
-            cli();
-            return;
-        }
         XK_SERIAL("*** unhandled exception %#lx at %#lx (vector %lu, error %#lx, address %#lx)\n", record.ExceptionCode, Frame->Eip, vector, Frame->ErrorCode,
                   record.ExceptionInformation[1]);
         XK_SERIAL("    eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx efl %08lx\n", Frame->Eax, Frame->Ebx, Frame->Ecx,

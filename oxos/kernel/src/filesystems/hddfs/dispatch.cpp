@@ -4,8 +4,7 @@
 #include <hardware/ide/ide.h>
 #include <hardware/ide/disk_stats.h>
 #include <filesystems/hddfs/read_plan.h>
-#define OXOS_SDK_IN_KERNEL // oxos_sdk.h without oxos_kernel.h: the kernel has its own types
-#include <oxos_sdk.h>
+#include <core/core.h>
 
 namespace xk::filesystems {
 

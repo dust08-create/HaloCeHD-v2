@@ -6,7 +6,6 @@
 #include <diagnostics/diagnostics.h>
 #include <core/core.h>
 #include <titles/titles.h>
-#include <extensions/extensions.h>
 #include <filesystems/filesystems.h>
 
 namespace xk::hardware::chipset {
@@ -491,10 +490,8 @@ XBAPI void NTAPI HalReturnToFirmware(ULONG Routine) {
         diagnostics::H720H7Rb[0] = WD_RB_MAGIC;
     }
 #endif
-    // The kernel extensions' exit event, their threads' end and Unload (spec/oxos_internal/34 §4.3).
     diagnostics::BootMarksResume();
     diagnostics::BootStep(diagnostics::STEP_SHUT_BEGIN);
-    extensions::TitleExiting();
     diagnostics::BootStep(diagnostics::STEP_SHUT_EXT);
     titles::SuspendTitleThreadsForShutdown();
     diagnostics::BootStep(diagnostics::STEP_SHUT_SUSPENDED);

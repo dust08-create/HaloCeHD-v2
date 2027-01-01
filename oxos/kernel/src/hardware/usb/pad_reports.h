@@ -2,9 +2,7 @@
 // at their interrupts, before the title's own USB interrupt routine, for every title however it was built. Resident (unlike the rest of src/hardware/usb/,
 // which is boot-only).
 #pragma once
-#include <runtime/types.h>
-#define OXOS_SDK_IN_KERNEL // oxos_sdk.h without oxos_kernel.h: the kernel has its own types
-#include <oxos_sdk.h>
+#include <core/core.h>
 
 namespace xk::hardware::usb {
 

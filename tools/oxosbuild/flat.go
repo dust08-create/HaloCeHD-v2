@@ -132,18 +132,21 @@ func flatKernel(kernel, modules []byte, flashCopy uint32) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := parsePE("kernel modules", modules)
-	if err != nil {
-		return nil, err
-	}
-	if m.imageBase() != modulesBase {
-		return nil, fmt.Errorf("kernel modules image base %#x, want %#x", m.imageBase(), modulesBase)
-	}
-	if m.sizeOfImage() > modulesMaxBytes {
-		return nil, fmt.Errorf("kernel modules image %#x bytes, limit %#x", m.sizeOfImage(), modulesMaxBytes)
-	}
-	if m.entryRVA() >= m.sizeOfImage() {
-		return nil, errors.New("kernel modules entry point outside the image")
+	var m *pe
+	if len(modules) > 0 {
+		m, err = parsePE("kernel modules", modules)
+		if err != nil {
+			return nil, err
+		}
+		if m.imageBase() != modulesBase {
+			return nil, fmt.Errorf("kernel modules image base %#x, want %#x", m.imageBase(), modulesBase)
+		}
+		if m.sizeOfImage() > modulesMaxBytes {
+			return nil, fmt.Errorf("kernel modules image %#x bytes, limit %#x", m.sizeOfImage(), modulesMaxBytes)
+		}
+		if m.entryRVA() >= m.sizeOfImage() {
+			return nil, errors.New("kernel modules entry point outside the image")
+		}
 	}
 	var data *peSection
 	for i := range k.sections {
@@ -164,12 +167,17 @@ func flatKernel(kernel, modules []byte, flashCopy uint32) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kernel: %w", err)
 	}
-	mimg, err := m.mapImage(false)
-	if err != nil {
-		return nil, fmt.Errorf("kernel modules: %w", err)
+	var mimg []byte
+	var hdrRVA uint32
+	total := alignUp(k.sizeOfImage(), flatAlign)
+	if m != nil {
+		mimg, err = m.mapImage(false)
+		if err != nil {
+			return nil, fmt.Errorf("kernel modules: %w", err)
+		}
+		hdrRVA = alignUp(k.sizeOfImage(), flatAlign)
+		total = alignUp(hdrRVA+20+m.sizeOfImage(), flatAlign)
 	}
-	hdrRVA := alignUp(k.sizeOfImage(), flatAlign)
-	total := alignUp(hdrRVA+20+m.sizeOfImage(), flatAlign)
 	out := make([]byte, total)
 	copy(out, kimg)
 
@@ -188,13 +196,15 @@ func flatKernel(kernel, modules []byte, flashCopy uint32) ([]byte, error) {
 		le.PutUint32(out[s.hdr+16:], max(alignUp(s.vsize, flatAlign), s.rawsz))
 		le.PutUint32(out[s.hdr+20:], s.va)
 	}
-	// The modules, behind their 20-byte header (kernel_modules.h XK_KERNEL_MODULES_HEADER).
-	le.PutUint32(out[hdrRVA:], modulesMagic)
-	le.PutUint32(out[hdrRVA+4:], k.timeDateStamp())
-	le.PutUint32(out[hdrRVA+8:], modulesBase)
-	le.PutUint32(out[hdrRVA+12:], m.sizeOfImage())
-	le.PutUint32(out[hdrRVA+16:], m.entryRVA())
-	copy(out[hdrRVA+20:], mimg)
+	if m != nil {
+		// The modules, behind their 20-byte header (kernel_modules.h XK_KERNEL_MODULES_HEADER).
+		le.PutUint32(out[hdrRVA:], modulesMagic)
+		le.PutUint32(out[hdrRVA+4:], k.timeDateStamp())
+		le.PutUint32(out[hdrRVA+8:], modulesBase)
+		le.PutUint32(out[hdrRVA+12:], m.sizeOfImage())
+		le.PutUint32(out[hdrRVA+16:], m.entryRVA())
+		copy(out[hdrRVA+20:], mimg)
+	}
 
 	// DOS header words 0x28..0x3B: the .data copy for quick reboots, and the modules header's RVA.
 	le.PutUint32(out[dosFieldBSS:], data.vsize-data.rawsz)

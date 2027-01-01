@@ -1,13 +1,7 @@
 // XBE loader and title launch (spec/stock/05 §2-4).
 #include <titles/titles.h>
-#include <toasts/toasts.h>
 #include <diagnostics/diagnostics.h>
-#include <user_interface/user_interface.h>
 #include <io/io.h>
-#include <extensions/extensions.h>
-#include <kernel_modules/kernel_modules.h>
-#include <ini_file/launch_redirect_ini.h>
-#include <ini_file/title_patcher_ini.h>
 #include <core/core.h>
 #include <core/scheduler.h> // TitleMainThread (serial builds)
 #include <runtime/runtime.h>
@@ -19,14 +13,7 @@
 #include <storage/storage.h>
 #include <memory/memory.h>
 #include <crypto/crypto.h>
-#include <boot_splash/boot_splash.h>
 #include <filesystems/filesystems.h>
-#include <gamepad/gamepad.h>
-#include <webserver/webserver.h>
-#if XK_BOOT_SELFTEST
-#include <kernel_self_tests.h> // tests/kernel_self_tests (SELFTEST=1 builds only)
-#endif
-#include <debugger/debug_port.h>
 
 // The exported launch state (titles see these names): outside the namespace.
 OBJECT_STRING XeImageFileName;
@@ -45,7 +32,6 @@ constexpr ULONG XBE_INIT_LIMIT_64_MB = 4; // header +0x124 (init flags): the tit
 constexpr ULONG UPPER_CONTIGUOUS_TITLE_ID_STOCK = 0x4D530004, UPPER_CONTIGUOUS_TITLE_ID_H720 = 0x48373230;
 constexpr NTSTATUS STATUS_INVALID_IMAGE_FORMAT = (NTSTATUS)0xC000007B, STATUS_ORDINAL_NOT_FOUND = (NTSTATUS)0xC0000138,
                    STATUS_REGION_MISMATCH = (NTSTATUS)0xC0050001, STATUS_MEDIA_MISMATCH = (NTSTATUS)0xC0050002;
-constexpr NTSTATUS STATUS_REPARSE = 0x00000104; // LoadImage: an extension starts another XBE in its place
 
 
 static ULONG XbeField(ULONG offset) {
@@ -124,46 +110,8 @@ char *ReadOXOSFile(PCSZ Path, ULONG MaxSize, ULONG Tag, ULONG *Got, NTSTATUS *St
 // --- Title patches from C:\OXOS\oxos_title_patches.ini (spec/oxos_internal/25 §3): read once per title load, written into
 // each section whenever it is read from the image (at load for preloaded sections, later through XeLoadSection).
 
-static PUCHAR PatchRecords; // this title's records (the title patcher module), or null
-static ULONG PatchFileSize;
-
-// This title's records, built by the title patcher module (kernel/modules/title_patcher.cpp); without the kernel modules, none.
-static void LoadPatches(ULONG TitleId, ULONG Version, const XBE_SECTION_HEADER *Sections, ULONG Count) {
-    if (PatchRecords) {
-        ExFreePool(PatchRecords);
-        PatchRecords = nullptr;
-        PatchFileSize = 0;
-    }
-    if (kernel_modules::Modules)
-        kernel_modules::Modules->BuildTitlePatches(TitleId, Version, Sections, Count, &PatchRecords, &PatchFileSize);
-}
-
-// A patch is written only where its current bytes are: so never into another build of the title, nor into a launcher that carries the title's identity
-// (spec/oxos_internal/25 §3.2). The patches checked against a section's `match =` bytes go first: another patch of the section may change those bytes (a
-// section's first patch can sit at its match address).
-static void ApplyPatches(const XBE_SECTION_HEADER *s) {
-    for (ULONG pass = 0; pass < 2; pass++) {
-        for (ULONG at = 0; at < PatchFileSize;) {
-            auto r = (INI_PATCH_RECORD *)(PatchRecords + at);
-            at += oxos::ini_file::PatchRecordSize(r);
-            if (r->Kind != INI_PATCH_BYTES || !r->Check != (pass == 1) || r->Address < s->VirtualAddress ||
-                r->Address - s->VirtualAddress + oxos::ini_file::PatchSpan(r) > s->VirtualSize)
-                continue;
-            auto target = (PUCHAR)r->Address;
-            auto check = (PUCHAR)(r->Check ? r->Check : r->Address);
-            // Already there first: a patch checked against another place must not be written twice (its match bytes may still be there when an earlier patch of
-            // the section has not changed them).
-            if (memcmp(target, oxos::ini_file::PatchData(r), r->Length) == 0) {
-                XK_SERIAL("patches: %#lx: already there\n", r->Address);
-            } else if (memcmp(check, oxos::ini_file::PatchOriginal(r), r->OriginalLength) == 0) {
-                memcpy(target, oxos::ini_file::PatchData(r), r->Length);
-                XK_SERIAL("patches: %#lx: %u bytes written\n", r->Address, r->Length);
-            } else {
-                XK_SERIAL("patches: %#lx: the %s bytes differ: not written\n", r->Address, r->Check ? "match" : "current");
-            }
-        }
-    }
-}
+static void LoadPatches(ULONG, ULONG, const XBE_SECTION_HEADER *, ULONG) {}
+static void ApplyPatches(const XBE_SECTION_HEADER *) {}
 
 // --- Sections (refcounted; neighbouring sections share their head/tail pages)
 
@@ -261,8 +209,7 @@ static NTSTATUS ResolveKernelThunks(PULONG thunk) {
             status = STATUS_ORDINAL_NOT_FOUND; // keep going so the list of missing ordinals is complete
             continue;
         }
-        // An extension's hook in the export's place (spec/oxos_internal/34 §7.1).
-        *thunk = extensions::ResolveTitleImport(ordinal, target);
+        *thunk = target;
 #if XK_TRACE_IMPORTS
         *thunk = XkTraceWrap((USHORT)ordinal, *thunk);
 #endif
@@ -478,16 +425,9 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
 // Path's title-loading event (spec/oxos_internal/34 §7.2), then Path. Target (INI_REDIRECT_MAX_PATH + 1 bytes), for a launch an extension may redirect: when
 // one names an XBE there (oxos_title_redirect), Path is not loaded and the result is STATUS_REPARSE.
 NTSTATUS LoadImage(PCSZ Path, BOOLEAN Dashboard, char *Target) {
-    // Level 2's partition is forgotten before anything else runs, the title-loading event of the extensions included; LoadImageFile decides it again for the
-    // image once it loaded (a failed load, a redirect and a reparse leave it 0).
     hardware::ide::SetGamePartition(nullptr);
     if (Target)
         Target[0] = 0;
-    extensions::TitleLoading(Path, Dashboard, Target, INI_REDIRECT_MAX_PATH + 1);
-    if (Target && Target[0]) {
-        XK_SERIAL("load %s: an extension starts %s in its place\n", Path, Target);
-        return STATUS_REPARSE;
-    }
     memory::QueueKeptPagesLast(); // the title's pages from above 0x61000 first, as on the stock kernel
     NTSTATUS status = LoadImageFile(Path, Dashboard);
     XK_SERIAL("load %s: %#lx\n", Path, status);
@@ -508,8 +448,6 @@ volatile ULONG DashboardLaunchData[3]; // diagnostics: {type, reason, code} as l
 // kernel/modules/dashboard_resolver.cpp; not in safe mode, nor without the kernel modules), then the Xbox dashboard, C:\xboxdash.xbe, as the stock kernel
 // starts it.
 constexpr char STOCK_DASHBOARD[] = "\\Device\\Harddisk0\\Partition2\\xboxdash.xbe";
-// Safe mode's dashboard (B held at power-on): the OXOS Boot Manager, before the Xbox dashboard (spec/oxos_internal/54 §12.2).
-constexpr char BOOT_MANAGER[] = "\\Device\\Harddisk0\\Partition2\\OXOS\\apps\\oxos_boot_manager.xbe";
 
 // The launch data page's layout (one 4 KB page; the fields the kernel reads).
 struct LAUNCH_DATA_PAGE {
@@ -546,9 +484,7 @@ __attribute__((noinline)) static void LaunchDashboard() {
         }
     }
 #endif
-    if (extensions::SafeMode && NT_SUCCESS(LoadImage(BOOT_MANAGER, TRUE)))
-        return;
-    if ((kernel_modules::Modules && kernel_modules::Modules->LoadListedDashboard(false)) || NT_SUCCESS(LoadImage(STOCK_DASHBOARD, TRUE)))
+    if (NT_SUCCESS(LoadImage(STOCK_DASHBOARD, TRUE)))
         return;
     if (!KiQuickRebootFlag) {
         auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
@@ -557,21 +493,13 @@ __attribute__((noinline)) static void LaunchDashboard() {
             code += ldp->DashboardReason;
         else if (TitleDiscAuthenticated)
             code = 20;
-        // The error's screen until X is pressed, then the File Manager (spec/oxos_internal/32 §1); the fatal error without a network card.
-        user_interface::NoDashboardError(code);
-        if (ServeFileManager())
-            return;
-        user_interface::ShowFatalError(code);
+        core::FatalErrorHalt(code);
     }
     HalReturnToFirmware(4);
 }
 
-// Whether a dashboard is on the disk: one oxos_settings.ini lists (not in safe mode, nor without the kernel modules), or C:\xboxdash.xbe. Every launch
-// checks it first, so a title never starts on a console it could not return from (spec/oxos_internal/19 §5).
 static bool IsDashboardOnDisk() {
-    if (extensions::SafeMode && io::PathExists(BOOT_MANAGER))
-        return true;
-    return (kernel_modules::Modules && kernel_modules::Modules->LoadListedDashboard(true)) || io::PathExists(STOCK_DASHBOARD);
+    return io::PathExists(STOCK_DASHBOARD);
 }
 
 // Made where PrepareToEnterTitle would move it before the next title: made at the top of memory (MmAllocateContiguousMemory), it sat there, persisted, from
@@ -616,38 +544,14 @@ static bool ShowPlainDashboardError(NTSTATUS s) {
            s == (NTSTATUS)0xC00000A3 || s == (NTSTATUS)0xC000014F;
 }
 
-// The length of Path's folder: up to its last '\'.
-static ULONG PathFolderLength(PCSZ Path) {
-    ULONG folder = 0;
-    for (ULONG i = 0; Path[i]; i++) {
-        if (Path[i] == '\\')
-            folder = i;
-    }
-    return folder;
-}
-
-// Loads Path with \??\D: linked to its first FolderLength characters, the folder it is started from (none when 0); the link is removed again when the image
-// does not load. Redirectable (a launch through the launch data page, or the disc started without one): an extension may start another XBE in its place
-// (spec/oxos_internal/34 §7.2), which is then loaded as a launch redirect's target is (spec/oxos_internal/33 §3: its own folder as D:), and Path as asked
-// when it does not load.
-static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool Redirectable = false) {
+static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool = false) {
     char folder[256];
     bool linked = false;
     if (FolderLength && FolderLength < sizeof(folder)) {
         strlcpy(folder, Path, FolderLength + 1);
         linked = NT_SUCCESS(io::CreateLink("\\??\\D:", folder));
     }
-    char target[INI_REDIRECT_MAX_PATH + 1];
-    NTSTATUS status = LoadImage(Path, FALSE, Redirectable ? target : nullptr);
-    if (status == STATUS_REPARSE) {
-        if (linked)
-            io::DeleteLink("\\??\\D:");
-        status = LoadFromFolder(target, PathFolderLength(target));
-        if (NT_SUCCESS(status))
-            return status;
-        XK_SERIAL("load: the extension's target did not load (%#lx); starting %s\n", status, Path);
-        return LoadFromFolder(Path, FolderLength);
-    }
+    NTSTATUS status = LoadImage(Path, FALSE, nullptr);
     if (!NT_SUCCESS(status) && linked)
         io::DeleteLink("\\??\\D:");
 #if H720_PROBE1 && H720_WATCHDOG
@@ -657,50 +561,9 @@ static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool Redirectable 
     return status;
 }
 
-// --- Launch redirects from C:\OXOS\oxos_settings.ini's [launch_redirect] (spec/oxos_internal/33)
-
-// Starts the redirect file's target in place of Path (the launch page's image, a device path) when a section names it (the launch redirect module,
-// kernel/modules/launch_redirect.cpp): true once the target is loaded. False when there is no file, no section for Path or no kernel modules, or the target
-// does not load (the caller then starts Path as asked, §4).
-static bool RedirectLaunch(PCSZ Path) {
-    char target[INI_REDIRECT_MAX_PATH + 1];
-    if (!kernel_modules::Modules || !kernel_modules::Modules->FindLaunchRedirect(Path, target, sizeof(target)))
-        return false;
-    NTSTATUS status = LoadFromFolder(target, PathFolderLength(target));
-    if (NT_SUCCESS(status))
-        return true;
-    XK_SERIAL("redirect: target did not load (%#lx); starting %s\n", status, Path);
-    return false;
-}
-
-// --- The boot video (spec/oxos_internal/38 §2): its player, C:\OXOS\apps\oxos_boot_video.xbe, runs in place of the title; when it quick-reboots, the title
-// is chosen as it would have been without it. The player leaves the launch data page as it found it. oxos_settings.ini's [boot_video] is read at the cold
-// boot only, by the kernel settings module (ReadColdBootSwitches); its two switches are kept for the quick reboots.
-
-constexpr char BOOT_VIDEO_PLAYER[] = "\\Device\\Harddisk0\\Partition2\\OXOS\\apps\\oxos_boot_video.xbe";
-
-// [boot_video]'s switches (XK_BOOT_VIDEO_*), read at the cold boot by the kernel settings module; 0 in safe mode. They survive quick reboots.
-XK_PERSIST volatile ULONG BootVideoSwitches;
-
-// What the player runs in place of; it survives the player's quick reboot.
-enum BOOT_VIDEO_PLACE : ULONG {
-    BOOT_VIDEO_NONE = 0,         // the player is not running
-    BOOT_VIDEO_COLD_BOOT = 1,    // the cold boot's title: the dashboard (boot flag 0x08) or the disc, else the dashboard
-    BOOT_VIDEO_QUICK_REBOOT = 2, // a quick reboot's: the disc or the dashboard, as the launch data page says
-    BOOT_VIDEO_TITLE = 3,        // the cold boot's LaunchTitle(reason): the disc, else the dashboard, with the first-boot reason in bits 8 and up
-};
+static bool RedirectLaunch(PCSZ) { return false; }
+enum BOOT_VIDEO_PLACE : ULONG { BOOT_VIDEO_NONE = 0, BOOT_VIDEO_COLD_BOOT = 1, BOOT_VIDEO_QUICK_REBOOT = 2, BOOT_VIDEO_TITLE = 3 };
 XK_PERSIST volatile ULONG BootVideoPlace;
-
-// Loads the player (its folder as D:) in place of the title; true once it is loaded.
-static bool LoadBootVideoPlayer(ULONG Place) {
-    NTSTATUS status = LoadFromFolder(BOOT_VIDEO_PLAYER, PathFolderLength(BOOT_VIDEO_PLAYER));
-    XK_SERIAL("boot video: player %#lx\n", status);
-    if (!NT_SUCCESS(status))
-        return false;
-    BootVideoPlace = Place;
-    TitleLaunched = 5;
-    return true;
-}
 
 #if H720_PROBE1 && H720_WATCHDOG
 // Flush a sealed 1536 B H7PK packet directly to <game_folder>\h720dev\crash\CRASH.BIN right before
@@ -845,14 +708,6 @@ static void LaunchTitle(ULONG Reason) {
 }
 
 // Whether the launch data page asks for a title: a launch path not yet tried (a return to the dashboard asks for none).
-static bool IsTitleAsked() {
-    auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
-    return ldp && ldp->LaunchPath[0] && !(ldp->Flags & 1);
-}
-
-// A quick reboot's title. After the cold boot's boot video, the title that cold boot chose: the dashboard for boot flag 0x08, else the disc or the dashboard
-// (as without launch data). Else, with boot_video_always = yes, the player first, unless a title asked for a title (a launch path not yet tried). Else what
-// the launch data page asks for.
 static void LaunchAfterQuickReboot() {
     ULONG place = BootVideoPlace;
     BootVideoPlace = BOOT_VIDEO_NONE;
@@ -865,14 +720,8 @@ static void LaunchAfterQuickReboot() {
         return LaunchDashboard();
     }
     auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
-    bool titleAsked = IsTitleAsked();
-    // A title that ends with a quick reboot asking for nothing (no launch data page, or the one it was started with: how nxdk titles exit) has ended: a disc
-    // image is unmounted, so the dashboard follows instead of the image's title again (spec/oxos_internal/16 §5). A return to the dashboard keeps it, and so
-    // does an image that title mounted itself: an attach XBE mounts one and quick-reboots so that the disc, now the image, starts.
     if (place == BOOT_VIDEO_NONE && (!ldp || (ldp->Flags & 1)) && !storage::HasVirtualDiscFromLastTitle())
         storage::UnmountVirtualDiscs();
-    if (place == BOOT_VIDEO_NONE && (BootVideoSwitches & XK_BOOT_VIDEO_ALWAYS) && !titleAsked && LoadBootVideoPlayer(BOOT_VIDEO_QUICK_REBOOT))
-        return;
     LaunchTitle(0);
 }
 
@@ -919,7 +768,11 @@ static void MoveLaunchDataPageLow() {
 // §2), the saved display moves below 16 MB, and the launch data page is low (spec/stock/28).
 static void PrepareToEnterTitle() {
     diagnostics::BootStep(diagnostics::STEP_PREPARE);
-    boot_splash::EndSplash(BootVideoPlace != BOOT_VIDEO_NONE);
+    {
+        ULONG_PTR start, end;
+        hardware::video::VideoTablesInUse(&start, &end);
+        memory::FreeBootPages(start, end);
+    }
     memory::ReclaimUnusedXkfPages(storage::DiskHasEXFATLayout != 0, storage::IsDvdImageMounted(), !TitleOnHardDisk && !TitleIsDashboard, TitleIsDashboard != 0);
     storage::ForgetVirtualDiscMounters(); // images mounted until now are not this title's
     hardware::video::MoveSavedDisplay();
@@ -1094,20 +947,7 @@ static ULONG CheckFirstBoot() {
     return reason;
 }
 
-// The OXOS File Manager (spec/oxos_internal/31) until a browser launches an XBE that loads: true then. False when the network card cannot be used.
-bool ServeFileManager() {
-    char path[260];
-    for (NTSTATUS last = STATUS_SUCCESS; webserver::Start(last, path, sizeof(path));) {
-        last = LoadImage(path, FALSE);
-        if (NT_SUCCESS(last)) {
-            webserver::Stop();
-            TitleLaunched = 4;
-            return true;
-        }
-    }
-    XK_SERIAL("filemanager: no network card\n");
-    return false;
-}
+bool ServeFileManager() { return false; }
 
 // Boot flag 0x40 (the tray was opened during boot, spec/stock/05 §3): wait while the tray is closing or settling, then the disc if one is in, otherwise the
 // dashboard. Deviation (spec/oxos_internal/08 §2): no wait without a DVD drive (its tray state stays 0, so the reference's wait would never end), and at most
@@ -1134,109 +974,32 @@ static void WaitForTray() {
     }
 }
 
-// The switches of oxos_settings.ini read at the cold boot (the kernel settings module), for this cold boot and its quick reboots: the boot video's
-// ([boot_video], spec/oxos_internal/38 §1) and whether toasts, and the video mode's, are off ([toasts], spec/oxos_internal/36 §2). None in safe mode or
-// without the kernel modules.
-static void ReadColdBootSwitches() {
-    ULONG switches = !extensions::SafeMode && kernel_modules::Modules ? kernel_modules::Modules->ReadColdBootSwitches() : 0;
-    BootVideoSwitches = switches & (XK_BOOT_VIDEO_ENABLED | XK_BOOT_VIDEO_ALWAYS);
-    toasts::ToastsOff = (switches & XK_TOASTS_OFF) != 0;
-    toasts::VideoModeToastOff = (switches & XK_VIDEO_MODE_TOAST_OFF) != 0;
-    filesystems::ExfatShownAsFatx = (switches & XK_EXFAT_AS_FATX) != 0;
-}
-
-// LaunchTitle(Reason), after the boot video when [boot_video] turns it on (user, 2026-11-17: "if enabled, play the boot video always"): the player's
-// quick reboot then makes this launch (LaunchAfterQuickReboot, BOOT_VIDEO_TITLE).
-static void LaunchTitleAfterBootVideo(ULONG Reason) {
-    if ((BootVideoSwitches & XK_BOOT_VIDEO_ENABLED) && LoadBootVideoPlayer(BOOT_VIDEO_TITLE | Reason << 8))
-        return;
-    LaunchTitle(Reason);
-}
-
-// Cold boot with X pressed during the splash (spec/oxos_internal/32): the File Manager instead of a title. Never in a kernel from disk: the flashed kernel
-// that handed it the console checked X and B (spec/oxos_internal/54 §3).
-static bool WantsFileManager() {
-    if (KernelFromDiskFlags & KERNEL_FROM_DISK_BUTTONS_CHECKED)
-        return false;
-    boot_splash::WaitForSplash();
-    return gamepad::XButtonPressed != 0;
-}
-
-// The launch a sound recovery's power cycle interrupted (spec/oxos_internal/46 §3), as LaunchAfterQuickReboot would have made it, without the boot video:
-// the launch data page and the disc images are back (the sound recovery module).
-static void LaunchAfterSoundRecovery() {
-    auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
-    if ((!ldp || (ldp->Flags & 1)) && !storage::HasVirtualDiscFromLastTitle())
-        storage::UnmountVirtualDiscs();
-    LaunchTitle(0);
-}
-
 void LaunchAtColdBoot() {
-    // The game a version 2 hand-over record names (D-arch-272): taken once and wiped, so that nothing of it is left for any later launch.
     char game[256];
     TakeHandOverGame(game);
-    if (hardware::chipset::BootFlags & 0x20) // the previous boot ended in a fatal error (scratch 2)
-        user_interface::ShowFatalError(21);
-#if !H720_PROBE1 // the probe kernel writes nothing by itself: no power-cycle count, no C:\\OXOS, no cache file, no boot record
-    hardware::ide::CountDiskPowerCycle();
-    diagnostics::CreateOXOSFolders(); // C:\OXOS and its log, extensions and cache folders exist from every boot on (spec/oxos_internal/34 §3, 35)
-    kernel_modules::WriteKernelModulesCache(); // for the quick reboots (spec/oxos_internal/43)
-#endif
-    filesystems::ReadCachePartitions(); // an exFAT disk: X/Y/Z's formats from before a power-off (spec/oxos_internal/05 §3)
-    // Kernel From Disk (spec/oxos_internal/54 §3): the image [kernel_from_disk] names is read, checked and unpacked while the splash shows.
-    ReadColdBootSwitches();
-    UCHAR *prepared = PrepareKernelFromDisk();
-    bool fileManager = WantsFileManager();
-    // B held during the splash: no extensions until the next cold boot (spec/oxos_internal/34 §3.3).
-    extensions::SafeMode = !(KernelFromDiskFlags & KERNEL_FROM_DISK_BUTTONS_CHECKED) && gamepad::BButtonPressed != 0;
-    // Neither X nor B held: the disk kernel gets the console (the boot record first); else this kernel keeps it.
-    bool handOver = prepared && !fileManager && !extensions::SafeMode;
-    WriteBootRecord(handOver ? prepared : nullptr);
-    if (handOver)
-        BootPreparedKernel(prepared);
-    if (prepared)
-        DiscardPreparedKernel(prepared);
-    // X: the File Manager (spec/oxos_internal/32); when the network card cannot be used, the title is chosen as usual.
-    if (fileManager && ServeFileManager())
-        return;
-    if (extensions::SafeMode)
-        ReadColdBootSwitches(); // again: safe mode reads none
-    // The game the hand-over record names, straight away: no boot video, no first-boot check, no dashboard. D: is its folder, as after any start from the hard
-    // disk. X held (the File Manager above) skips it. A game that does not load shows why and power cycles (#893).
-    bool extensionsLoaded = false;
-    if (game[0] && !fileManager) {
-        extensions::LoadExtensions();
-        extensionsLoaded = true;
-        ULONG folder = HandOverGameFolder(game); // "root;rest" (the launch's form, #893): D: is root, else the game's own folder
+    if (hardware::chipset::BootFlags & 0x20)
+        core::FatalErrorHalt(21);
+    filesystems::ReadCachePartitions();
+    if (game[0]) {
+        ULONG folder = HandOverGameFolder(game);
         NTSTATUS status = LoadFromFolder(game, folder, true);
         XK_SERIAL("launch: hand-over game %s: %#lx\n", game, status);
         if (NT_SUCCESS(status)) {
             TitleLaunched = 3;
             return;
         }
-        // The game the loader named does not load: the reason on the screen, once, then a power cycle (a normal start follows; nothing is started from here).
-        user_interface::ShowGameNotLoaded(status, game);
+        core::FatalErrorHalt(21);
     }
-    // No dashboard on the disk: the No Dashboard Found screen before anything starts, boot video and disc included, with X for the File Manager. A title
-    // delivered by netboot still runs: it may be what puts a dashboard on the disk (spec/oxos_internal/19 §5).
     if (!HasNetbootTitle() && !IsDashboardOnDisk()) {
         XK_SERIAL("launch: no dashboard on the disk\n");
-        user_interface::NoDashboardError(13);
-        if (ServeFileManager())
-            return;
-        user_interface::ShowFatalError(13);
+        core::FatalErrorHalt(13);
     }
-    if (!extensionsLoaded)
-        extensions::LoadExtensions();
-    if (kernel_modules::Modules && kernel_modules::Modules->RestoreSoundRecoveryLaunch())
-        return LaunchAfterSoundRecovery();
     ULONG reason = CheckFirstBoot();
     if ((hardware::chipset::BootFlags & 4) || (ConsoleGameRegion & 0x80000000))
-        return LaunchTitleAfterBootVideo(0);
+        return LaunchTitle(0);
     LaunchReason = reason;
     if (LaunchReason)
-        return LaunchTitleAfterBootVideo(LaunchReason);
-    // A title delivered by netboot runs instead of the dashboard the boot flags would choose (spec/oxos_internal/09_netboot.md §7).
+        return LaunchTitle(LaunchReason);
     if (LaunchNetbootTitle()) {
         TitleLaunched = 1;
         return;
@@ -1246,10 +1009,7 @@ void LaunchAtColdBoot() {
         return LaunchDashboardWithReason(5, 0);
     if (hardware::chipset::BootFlags & 0x40)
         return WaitForTray();
-    // The boot video's player first, when oxos_settings.ini asks for it (its quick reboot then starts this title, LaunchAfterQuickReboot).
     BootVideoPlace = BOOT_VIDEO_NONE;
-    if ((BootVideoSwitches & XK_BOOT_VIDEO_ENABLED) && LoadBootVideoPlayer(BOOT_VIDEO_COLD_BOOT))
-        return;
     if (hardware::chipset::BootFlags & 0x08)
         return LaunchDashboard();
     LaunchTitle(0);
@@ -1259,30 +1019,13 @@ void LaunchAtColdBoot() {
 #pragma const_seg()
 
 static void NTAPI TitleThread(PVOID, PVOID) {
-#if XK_BOOT_SELFTEST
-    while (!KiQuickRebootFlag && !KiTestDvdDone) {
-        core::SleepMilliseconds(20);
-    }
-#endif
     diagnostics::BootStep(diagnostics::STEP_TITLE_THREAD);
     storage::RestoreVirtualDiscMounts();
-    // The kernel modules for this launch (spec/oxos_internal/43): the extension loader, the settings, launch redirects, the dashboards and title patches.
-    kernel_modules::LoadKernelModules();
     diagnostics::BootStep(diagnostics::STEP_MODULES);
     if (KiQuickRebootFlag) {
-        MoveLaunchDataPageLow(); // the page the last title made, before anything of this launch sees it
-        // A codec the last title left frozen: the console is powered off and on and this launch made again after it (spec/oxos_internal/46 §3), unless that
-        // happened just before (then a toast says why there is no sound).
+        MoveLaunchDataPageLow();
         diagnostics::BootStep(diagnostics::STEP_EXTENSIONS);
-        bool soundFrozen = kernel_modules::Modules && kernel_modules::Modules->CheckSoundAtQuickReboot();
-        extensions::LoadExtensions();
-        if (soundFrozen)
-            toasts::QueueKernelToast("Audio Codec Frozen\nPower off and on to restore sound", 10);
-        // The dashboard gone since the cold boot: a plain restart, whose cold boot shows No Dashboard Found (that screen is boot-only code; spec 19 §5). In
-        // safe mode a title runs without one: one the launch data asks for (what the File Manager started), or the disc image the last title mounted (the
-        // game an ISO launcher starts next).
-        bool titleNext = IsTitleAsked() || storage::HasVirtualDiscFromLastTitle();
-        if (!IsDashboardOnDisk() && !(extensions::SafeMode && titleNext)) {
+        if (!IsDashboardOnDisk()) {
             XK_SERIAL("launch: no dashboard on the disk: restarting\n");
             HalReturnToFirmware(1);
         }
@@ -1293,21 +1036,18 @@ static void NTAPI TitleThread(PVOID, PVOID) {
         LaunchAtColdBoot();
     }
     diagnostics::BootStep(diagnostics::STEP_LAUNCHED);
-    extensions::TitleLoaded();
-    kernel_modules::UnloadKernelModules();
     filesystems::HDDFSRememberTitleFolder();
     PrepareToEnterTitle();
     hardware::chipset::SetBootLed(0x0F); // solid green: the title (dashboard or game) is starting
     diagnostics::BootMarksDone();
 #if XK_DEBUG_SERIAL
     memory::CountUnmovablePagesForTitle(AvGetSavedDataAddress());
-    core::TitleMainThread = KeGetCurrentThread(); // the hang detector counts it among the title threads (core/interrupts.cpp)
+    core::TitleMainThread = KeGetCurrentThread();
 #endif
 #if H720_PROBE1 && H720_WATCHDOG
     diagnostics::WdArmForTitle(); // default-ON before title entry: closes early-boot blind window (#763)
 #endif
-    debugger::TitleLoaded(XeImageFileName.Buffer); // breakpoints gdb set in the title before it was here go in now
-    CallTitleEntry(); // exactly `call [0x00010128]`, which trainer loaders hook (spec/oxos_internal/23)
+    CallTitleEntry(); // exactly `call [0x00010128]`
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

@@ -2,10 +2,9 @@
 // (spec/stock/05 §6); OXOS's bug check does not.
 #include <core/core.h>
 #include <diagnostics/diagnostics.h>
-#include <user_interface/user_interface.h>
 #include <arch/arch.h>
 #include <titles/titles.h>
-#include <debugger/debug_port.h>
+#include <hardware/chipset/chipset.h>
 
 XBAPI ULONG KiBugCheckData[5] = {}; // exported: code and the four parameters
 
@@ -33,7 +32,6 @@ XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, UL
     else
         diagnostics::SaveBugCheckLastWords(BugCheckCode, P1, (ULONG)__builtin_return_address(0));
     XK_SERIAL("*** bug check %#lx (%#lx, %#lx, %#lx, %#lx)\n", BugCheckCode, P1, P2, P3, P4);
-    debugger::StopOnBugCheck(BugCheckCode); // a debugger stops here, in the bug check's caller's stack, before the screen
 #if XK_TRACE_IMPORTS
     // Trace builds: the title's last kernel calls (ordinal, return value, caller, arguments), oldest first.
     XK_SERIAL("    trace ring %p, %lu calls\n", (void *)XkTraceRing, XkTraceCount);
@@ -76,13 +74,24 @@ XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, UL
         }
     }
 #endif
-#ifndef XK_HOST_TEST
-    {
-        const ULONG_PTR parameters[4] = {P1, P2, P3, P4};
-        user_interface::ShowBugCheck(BugCheckCode, parameters);
+    HalWriteSMBusValue(0x20, 0x08, FALSE, 0xE1);
+    HalWriteSMBusValue(0x20, 0x07, FALSE, 1);
+    for (;;) {
+        cli(); // cli-bounded: terminal bugcheck halt
+        halt();
     }
-#endif
-    debugger::WaitAfterBugCheck(); // a debugger can attach and look; without one the processor halts
+}
+
+void ShowBugCheckStatus(const char *, const char *) {}
+
+[[noreturn]] void FatalErrorHalt(ULONG Code) {
+    LastBugCheckCode = Code;
+    HalWriteSMBusValue(0x20, 0x08, FALSE, 0xE1);
+    HalWriteSMBusValue(0x20, 0x07, FALSE, 1);
+    for (;;) {
+        cli(); // cli-bounded: terminal fatal error halt
+        halt();
+    }
 }
 
 XBAPI void NTAPI KeBugCheck(ULONG BugCheckCode) {

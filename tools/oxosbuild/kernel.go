@@ -161,8 +161,8 @@ func buildKernel(cfg kernelConfig) error {
 	}
 
 	// Sources, in make's order (each wildcard pattern sorted, patterns in turn).
-	var cxx []string
-	for _, p := range []string{"src/*/*.cpp", "src/*/*/*.cpp", "../shared/graphics/*.cpp", "../shared/network/*.cpp"} {
+	var cxx, csrcs []string
+	for _, p := range []string{"src/*/*.cpp", "src/*/*/*.cpp"} {
 		for _, f := range b.glob(p) {
 			if f == "src/titles/title_tracer.cpp" || f == "src/runtime/c_library_extensions.cpp" {
 				continue
@@ -170,39 +170,24 @@ func buildKernel(cfg kernelConfig) error {
 			cxx = append(cxx, f)
 		}
 	}
+	for _, p := range []string{"src/*/*.c", "src/*/*/*.c"} {
+		csrcs = append(csrcs, b.glob(p)...)
+	}
 	var asm []string
 	for _, f := range b.glob("src/*/*.S") {
 		if f != "src/arch/trace.S" {
 			asm = append(asm, f)
 		}
 	}
-	mmCSrcs := b.glob("modules/mm_v2/*.c")
 	objOf := func(f string) (string, error) {
 		switch {
 		case strings.HasPrefix(f, "src/"):
 			return B + "/" + strings.TrimSuffix(strings.TrimPrefix(f, "src/"), filepath.Ext(f)) + ".obj", nil
-		case strings.HasPrefix(f, "../shared/"):
-			return B + "/shared/" + strings.TrimSuffix(strings.TrimPrefix(f, "../shared/"), ".cpp") + ".obj", nil
-		case strings.HasPrefix(f, "modules/"):
-			return B + "/modules/" + strings.TrimSuffix(strings.TrimPrefix(f, "modules/"), filepath.Ext(f)) + ".obj", nil
 		}
 		return "", fmt.Errorf("object of %s", f)
 	}
-	fast := []string{"src/crypto/crypto.cpp", "src/runtime/memory.cpp", "../shared/graphics/vector_renderer.cpp"}
-	if b.Bespoke != "1" {
-		fast = append(fast, "src/storage/virtual_disc.cpp")
-	}
-	for _, f := range cxx {
-		if strings.HasPrefix(f, "src/boot_splash/") {
-			fast = append(fast, f)
-		}
-	}
+	fast := []string{"src/crypto/crypto.cpp", "src/crypto/crypto.c", "src/runtime/memory.cpp", "src/runtime/memory.c", "src/storage/virtual_disc.cpp", "src/storage/virtual_disc.c"}
 	var modSrcs []string
-	if b.Bespoke == "1" {
-		modSrcs = []string{"modules/kernel_modules.cpp"}
-	} else {
-		modSrcs = append(b.glob("modules/*.cpp"), b.glob("../shared/ini_file/*.cpp")...)
-	}
 
 	type job struct {
 		name string
@@ -236,15 +221,27 @@ func buildKernel(cfg kernelConfig) error {
 			return err
 		}
 	}
-	for _, f := range mmCSrcs {
-		fl := cflagsMM
-		if strings.HasSuffix(f, "/oxos_mm_v2_zram.c") {
-			fl = cflagsMMP3
+	cflagsC := slices.Concat(target, []string{"-std=c11",
+		"-DXK_BOOT_SELFTEST=0", "-DXK_RETAIL_MEDIA_POLICY=0", "-DXK_TRACE_IMPORTS=0", "-DXK_DEBUG_SERIAL=0", "-DXK_STATEDUMP=0", "-DXK_REBOOT_TEST=0",
+		"-DXK_GDB=0", "-DXK_GDB_WAIT=0", "-I" + B + "/generated", "-I" + ROOT + "/shared",
+		"-DXK_NETBOOT_IP=192,168,1,222", "-DH720_PROBE1=" + b.Probe1, "-DH720_START_LEVEL2=" + b.Level2}, common)
+	if b.Stamp != "" {
+		cflagsC = append(cflagsC, `-DXK_BUILD_DATE="`+b.Stamp[:11]+`"`, `-DXK_BUILD_TIME="`+b.Stamp[12:]+`"`)
+	}
+	for _, f := range csrcs {
+		var ex []string
+		if f == "src/core/processor.c" {
+			ex = append(ex, "-I"+B)
 		}
-		if err := add(CC, fl, f, true); err != nil {
+		if slices.Contains(fast, f) {
+			ex = append(ex, "-O2")
+		}
+		if err := add(CC, cflagsC, f, true, ex...); err != nil {
 			return err
 		}
 	}
+	_ = cflagsMM
+	_ = cflagsMMP3
 	for _, f := range asm {
 		if err := add(CC, asflags, f, false); err != nil {
 			return err
@@ -277,10 +274,10 @@ func buildKernel(cfg kernelConfig) error {
 	if firstErr != nil {
 		return firstErr
 	}
-	fmt.Printf("compiled %d kernel+module sources, %d asm\n", len(cxx)+len(modSrcs), len(asm))
+	fmt.Printf("compiled %d kernel sources (%d C, %d C++), %d asm\n", len(csrcs)+len(cxx), len(csrcs), len(cxx), len(asm))
 
 	var objs []string
-	for _, f := range append(append(append([]string{}, cxx...), mmCSrcs...), asm...) {
+	for _, f := range append(append(append([]string{}, csrcs...), cxx...), asm...) {
 		o, _ := objOf(f)
 		objs = append(objs, o)
 	}
@@ -339,28 +336,12 @@ func buildKernel(cfg kernelConfig) error {
 	}
 	fmt.Println("kernel linked")
 
-	// Kernel modules.
-	var modObjs []string
-	for _, f := range modSrcs {
-		o, _ := objOf(f)
-		modObjs = append(modObjs, o)
-	}
-	ml := modulesLink{Dir: b.kdir, Kernel: filepath.Join(out, "oxoskrnl.exe"), Map: filepath.Join(out, "oxoskrnl.map"), Out: B + "/kernel_modules.exe",
-		Base: modulesBase, Linker: LD, CC: CC, Objcopy: OBJCOPY, Nm: NM, Objects: modObjs}
-	if err := ml.run(); err != nil {
-		return err
-	}
-
-	// The flat kernel.
+	// The flat kernel (zero kernel_modules.exe bloat).
 	k, err := os.ReadFile(filepath.Join(out, "oxoskrnl.exe"))
 	if err != nil {
 		return err
 	}
-	m, err := os.ReadFile(filepath.Join(out, "kernel_modules.exe"))
-	if err != nil {
-		return err
-	}
-	flat, err := flatKernel(k, m, defaultFlashCopy)
+	flat, err := flatKernel(k, nil, defaultFlashCopy)
 	if err != nil {
 		return err
 	}

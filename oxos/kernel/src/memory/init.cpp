@@ -6,9 +6,7 @@
 #include <runtime/runtime.h>
 #include <hardware/chipset/chipset.h>
 #include <titles/titles.h>
-#include <boot_splash/boot_splash.h>
-#define OXOS_SDK_IN_KERNEL // oxos_sdk.h without oxos_kernel.h: the kernel has its own types
-#include <oxos_sdk.h> // OXOS_KEPT_MEMORY_HIGHEST
+#include <core/core.h>
 #include <filesystems/filesystems.h>
 #include <memory/xkf_reclaim.h>
 
@@ -832,7 +830,7 @@ void InitMemoryManager(bool QuickReboot) {
     auto allocatable = [&](ULONG pfn) {
         bool low = (pfn >= 1 && pfn < MM_LOW_RESERVED_PFN) || (pfn >= imageEndPfn && pfn <= MM_HIGHEST_CONTIGUOUS_PFN);
         bool upper = pfn >= pageTablesEndPfn && !IsTraceRingPage(pfn);
-        return (low || upper || BootPageFreed(pfn) || XkfPageFreed(pfn)) && !titles::IsNetbootTitlePage(pfn) && !boot_splash::IsSplashPage(pfn);
+        return (low || upper || BootPageFreed(pfn) || XkfPageFreed(pfn)) && !titles::IsNetbootTitlePage(pfn);
     };
     //    On a quick reboot this array is also the live page table for 0x80000000 (the kernel re-enters on its own page directory), so each entry is written
     //    once with its final value: clearing the kernel's own entries first, even briefly, unmaps the code and stack running this loop as soon as a cached
@@ -847,7 +845,7 @@ void InitMemoryManager(bool QuickReboot) {
             pte = (pfn << PAGE_SHIFT) | rw | PTE_PWT | PTE_PCD;
         } else if (!allocatable(pfn)) {
             // Held (contiguous usage): a netbooted title's files and the splash copy until used, the tracer's ring.
-            if (titles::IsNetbootTitlePage(pfn) || boot_splash::IsSplashPage(pfn) || IsTraceRingPage(pfn))
+            if (titles::IsNetbootTitlePage(pfn) || IsTraceRingPage(pfn))
                 pte = (pfn << PAGE_SHIFT) | rw;
             if (pfn < imageEndPfn) // the kernel image (.text read-only) and the reserved low pages
                 pte = ((pfn << PAGE_SHIFT) | rw | PTE_PERSIST) & ((pfn >= 0x10 && pfn < textEndPfn) ? ~PTE_WRITE : ~0u);

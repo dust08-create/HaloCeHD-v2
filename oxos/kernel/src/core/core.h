@@ -500,10 +500,31 @@ SCHAR FloorRealBase(PKTHREAD Thread); // the base priority the thread really has
 } // namespace xk::core
 extern "C" void KiThreadReturned(); // a system thread's routine returned instead of terminating the thread
 
-struct OXOS_TRAP_FRAME; // oxos_sdk.h: the same layout as KTRAP_FRAME_XK
+#define OXOS_KEPT_MEMORY_HIGHEST 0x00060FFF
+
+typedef struct OXOS_SECTOR_RUN {
+    ULONGLONG FirstSector;
+    ULONG Sectors;
+} OXOS_SECTOR_RUN;
+
+typedef struct OXOS_PAD_STATE {
+    ULONG Port;
+    ULONG Buttons;
+    UCHAR Analog[8];
+    SHORT ThumbLX, ThumbLY, ThumbRX, ThumbRY;
+} OXOS_PAD_STATE;
+
+typedef struct OXOS_TRAP_FRAME {
+    ULONG Edi, Esi, Ebp, EspIgnored, Ebx, Edx, Ecx, Eax;
+    ULONG Vector, ErrorCode;
+    ULONG Eip, SegCs, EFlags;
+} OXOS_TRAP_FRAME;
 
 // Entered from the interrupt and exception stubs (arch).
 namespace xk::core {
+extern const char KernelVersionText[16];
+void ShowBugCheckStatus(const char *Line1, const char *Line2);
+[[noreturn]] void FatalErrorHalt(ULONG Code);
 // The frame KiTrapCommon (arch/interrupt_stubs.S) builds for KiDispatchTrap: pushal, the vector and error code, then the CPU's frame.
 struct KTRAP_FRAME_XK {
     ULONG Edi, Esi, Ebp, EspIgnored, Ebx, Edx, Ecx, Eax;
