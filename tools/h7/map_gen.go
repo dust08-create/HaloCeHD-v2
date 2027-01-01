@@ -1,0 +1,688 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// The code map of one build (#753, slice S8 of #734, owner D-proc-232 Q3): what `h7 map` writes into the git-ignored
+// builds/codemap/<tag>/. The map is derived, never committed: the source of the build's own commit (the map matches the
+// xbe that runs), the build's symbols (.nm for the C part, .map for the asm labels) and the hand-written inputs
+// docs/modules/modules.json, docs/modules/entries.toml and docs/codemap/descriptions.tsv. A missing description is a
+// draft row in DRAFT_DESCRIPTIONS.tsv and a count on the entry page; it never blocks.
+//
+// Files: index.md (the entry page: open this one), modules/<module>.md (one page per module), SYMBOLS.tsv, CALLS.tsv,
+// DRAFT_DESCRIPTIONS.tsv, map.json (machine-readable header, read by xbx).
+
+const (
+	mapModulesJSON = "docs/modules/modules.json"
+	mapEntriesTOML = "docs/modules/entries.toml"
+	mapDescTSV     = "docs/codemap/descriptions.tsv"
+	mapEntryName   = "index.md"
+	mapMaxSize     = 0x10000 // a symbol's size is the distance to the next one; a longer gap is not a size
+)
+
+var mapTagRe = sxRe(`^[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
+
+// mapReq says what to map.
+type mapReq struct {
+	Root     string // the checkout (absolute, slashes)
+	Tag      string
+	Nm, Map  string // the build's artifacts (either may be empty)
+	JSON     string // the build manifest (commit, flavour), may be empty
+	From     string // where the artifacts came from, for the entry page
+	WorkTree bool   // read the source from the working tree, not from the build's commit
+	Out      string // the output directory (default Root/builds/codemap/Tag)
+}
+
+type mapResult struct {
+	Dir, Entry             string
+	Syms, Calls, Modules   int
+	Missing, Bound, NmOnly int
+	Notes                  sxStrs
+	Source                 string
+	Elapsed                time.Duration
+}
+
+// mapManifest is the part of the build's .json the map reads.
+type mapManifest struct {
+	Tag      string `json:"tag"`
+	Commit   string `json:"commit"`
+	Describe string `json:"describe"`
+	Dirty    bool   `json:"dirty"`
+	Flags    struct {
+		Flavour string `json:"flavour"`
+		Opt     string `json:"opt"`
+	} `json:"flags"`
+	Built    string `json:"built_utc"`
+	CaveUsed int    `json:"cave_used"`
+	CaveSize int    `json:"cave_size"`
+}
+
+// mapFindArtifacts locates the artifacts of a tag: builds/<tag>.* of the checkout, else the owner's FTP build
+// agent/ftp/default.* when its manifest names the tag (walking up from the checkout to the project folder).
+func mapFindArtifacts(root, tag string) (req mapReq, err error) {
+	scan := func(prefix, from string) bool {
+		req = mapReq{Root: root, Tag: tag, From: from}
+		for _, c := range []struct {
+			ext string
+			dst *string
+		}{{".nm", &req.Nm}, {".map", &req.Map}, {".json", &req.JSON}} {
+			if p := prefix + c.ext; fileExists(p) {
+				*c.dst = filepath.ToSlash(p)
+			}
+		}
+		return req.Nm != "" || req.Map != ""
+	}
+	if scan(fp(root, "builds", tag), "builds/"+tag+".*") {
+		return req, nil
+	}
+	if dir := mapFTPDir(root); dir != "" && mapFTPTag(root) == tag && scan(fp(dir, "default"), "agent/ftp/default.* (the owner's FTP build)") {
+		return req, nil
+	}
+	return req, ef("no builds/%s.nm or .map in %s, and agent/ftp/default.* is not that tag: build it with h7 build %s", tag, root, tag)
+}
+
+// mapFTPDir is the agent/ftp folder of the project, found by walking up from the checkout; "" when there is none.
+func mapFTPDir(root string) string {
+	for dir := root; ; dir = filepath.Dir(dir) {
+		if p := fp(dir, "agent", "ftp"); dirExists(p) {
+			return p
+		}
+		if filepath.Dir(dir) == dir {
+			return ""
+		}
+	}
+}
+
+// mapFTPTag is the tag of the owner's FTP build, "" when there is none.
+func mapFTPTag(root string) string {
+	var m mapManifest
+	if dir := mapFTPDir(root); dir != "" {
+		if raw, err := os.ReadFile(fp(dir, "default.json")); err == nil {
+			_ = json.Unmarshal(raw, &m)
+		}
+	}
+	return m.Tag
+}
+
+// ---- reading the build's symbols ----
+
+type mapAddr struct {
+	name string
+	addr uint32
+	typ  byte // nm letter; 'L' for an asm label of the NASM map
+}
+
+func (a mapAddr) isText() bool { return a.typ == 'T' || a.typ == 't' || a.typ == 'L' }
+
+// mapParseNm reads `nm` lines: "003d2000 t slw_nop".
+func mapParseNm(text string) (out mapAddrs) {
+	for line := range strings.SplitSeq(text, "\n") {
+		if f := strings.Fields(line); len(f) == 3 && len(f[1]) == 1 {
+			if a, err := strconv.ParseUint(f[0], 16, 32); err == nil {
+				out = append(out, mapAddr{f[2], uint32(a), f[1][0]})
+			}
+		}
+	}
+	return
+}
+
+// mapParseNasm reads the section rows of the NASM map ("Real Virtual Name"): the asm labels with their virtual
+// address. A local label (name.sub) is not a symbol of its own; the equates of "No Section" are not addresses.
+func mapParseNasm(text string) (out mapAddrs) {
+	for _, l := range newFacts(nil, "", "", text).Map.Labels {
+		if !sxContains(l.Name, ".") {
+			out = append(out, mapAddr{l.Name, uint32(l.VA), 'L'})
+		}
+	}
+	return
+}
+
+// ---- hand-written inputs ----
+
+type mapDesc struct{ Owner, Agent string }
+
+// mapParseDesc reads descriptions.tsv (id, kind, owner_text, agent_text).
+func mapParseDesc(text string) mapDescs {
+	out := mapDescs{}
+	for i, line := range strings.Split(text, "\n") {
+		if f := strings.SplitN(strings.TrimRight(line, "\r"), "\t", 4); i > 0 && len(f) >= 3 {
+			if _, dup := out[f[0]]; !dup {
+				out[f[0]] = mapDesc{f[2], append(f, "")[3]}
+			}
+		}
+	}
+	return out
+}
+
+// ---- reading the source ----
+
+// mapSourceFromGit reads src/ and the hand-written inputs of a commit.
+func mapSourceFromGit(ctx context.Context, root, commit string) (sxStrMap, error) {
+	return gitFiles(ctx, root, commit, func(p string) bool {
+		return hp(p, "src/") && !hasComponent(p, "gen") || p == mapModulesJSON || p == mapEntriesTOML || p == mapDescTSV
+	}, "src", "docs/modules", mapDescTSV)
+}
+
+// gitFiles reads the files of rev under paths that keep accepts (newlines normalised) with one ls-tree and one cat-file --batch.
+func gitFiles(ctx context.Context, root, rev string, keep func(string) bool, paths ...string) (sxStrMap, error) {
+	ls, err := gitIn(ctx, root, append(sxStrs{"ls-tree", "-r", "-z", "--name-only", rev, "--"}, paths...)...)
+	if err != nil {
+		return nil, err
+	}
+	var want sxStrs
+	var in bytes.Buffer
+	for _, p := range splitNul(ls) {
+		if keep(p) {
+			want = append(want, p)
+			in.WriteString(rev + ":" + p + "\n")
+		}
+	}
+	so, se, err := runCmd(ctx, root, in.Bytes(), "git", "cat-file", "--batch")
+	if err != nil {
+		return nil, ef("git cat-file --batch: %v: %s", err, trimS(se))
+	}
+	bodies, err := parseBatch(so, want)
+	if err != nil {
+		return nil, err
+	}
+	files := make(sxStrMap, len(want))
+	for i, p := range want {
+		files[p] = normNL(string(bodies[i]))
+	}
+	return files, nil
+}
+
+// mapSourceFromDisk reads the same set from the working tree.
+func mapSourceFromDisk(root string) (sxStrMap, error) {
+	files := sxStrMap{}
+	add := func(rel string) {
+		if b, err := os.ReadFile(fp(root, filepath.FromSlash(rel))); err == nil {
+			files[rel] = normNL(string(b))
+		}
+	}
+	err := filepath.WalkDir(fp(root, "src"), func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if d.Name() == "gen" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		add(rel)
+		return nil
+	})
+	for _, p := range [3]string{mapModulesJSON, mapEntriesTOML, mapDescTSV} {
+		if err == nil {
+			add(p)
+		}
+	}
+	return files, err
+}
+
+// ---- the map ----
+
+type mapSym struct {
+	*sxSym
+	Module    string
+	AddrText  string // "0x003c9e80", several joined by "|" when the name is not unique in the build, "" when unbound
+	Bytes     int
+	Desc      mapDesc
+	Described bool
+}
+
+func (s *mapSym) bytesText() string {
+	if s.Bytes > 0 {
+		return strconv.Itoa(s.Bytes)
+	}
+	return ""
+}
+
+func mapDescribed(descs mapDescs, id string) (mapDesc, bool) {
+	d, ok := descs[id]
+	return d, ok && strings.TrimSpace(d.Owner) != ""
+}
+
+func mapModOf(file string, mods sxMods) string { return sxOr(sxOwner(file, mods), "(unowned)") }
+
+// mapSizes indexes the build's symbols by name and gives a text symbol's size: the distance to the next one.
+func mapSizes(addrs mapAddrs) (sxAddrMap, func(uint32) int) {
+	byName := sxAddrMap{}
+	var text []uint32
+	for _, a := range addrs {
+		byName[a.name] = append(byName[a.name], a)
+		if a.isText() {
+			text = append(text, a.addr)
+		}
+	}
+	slices.Sort(text)
+	return byName, func(a uint32) int {
+		i, _ := slices.BinarySearch(text, a+1)
+		if i == len(text) || text[i]-a > mapMaxSize {
+			return 0
+		}
+		return int(text[i] - a)
+	}
+}
+
+// generateMap writes the map of one build and returns what it wrote.
+func generateMap(ctx context.Context, rq mapReq) (*mapResult, error) {
+	t0 := time.Now()
+	if !mapTagRe.MatchString(rq.Tag) {
+		return nil, ef("tag %q: only letters, digits, '.', '_' and '-' are allowed", rq.Tag)
+	}
+	res := &mapResult{}
+	var man mapManifest
+	if rq.JSON != "" {
+		if raw, err := os.ReadFile(rq.JSON); err == nil {
+			_ = json.Unmarshal(raw, &man)
+		}
+	}
+	if man.Tag != "" && man.Tag != rq.Tag {
+		return nil, ef("the manifest %s is of build %q, not %q: refusing to mix the symbols of two builds", rq.JSON, man.Tag, rq.Tag)
+	}
+	var files sxStrMap
+	var err error
+	if rq.WorkTree || man.Commit == "" {
+		files, err = mapSourceFromDisk(rq.Root)
+		res.Source = "the working tree of " + rq.Root
+		if man.Commit == "" {
+			res.Notes = append(res.Notes, "the build manifest names no commit: the source is the working tree, which may differ from the xbe")
+		}
+	} else {
+		short := man.Commit[:min(12, len(man.Commit))]
+		res.Source = "commit " + short
+		if files, err = mapSourceFromGit(ctx, rq.Root, man.Commit); err != nil {
+			first, _, _ := sxCut(err.Error(), "\n")
+			res.Notes = append(res.Notes, xsp("commit %s is not in this repository (%v): the source is the working tree, which may differ from the xbe", short, first))
+			files, err = mapSourceFromDisk(rq.Root)
+			res.Source = "the working tree of " + rq.Root + " (not the build's commit)"
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if man.Dirty && !rq.WorkTree {
+		res.Notes = append(res.Notes, "the build was made from a dirty tree: the source above is its commit, without the uncommitted changes")
+	}
+	mods, err := sxParseModules(files[mapModulesJSON])
+	if err != nil {
+		return nil, ef("%s: %v", mapModulesJSON, err)
+	}
+	entries, err := parseEntries(files[mapEntriesTOML])
+	if err != nil {
+		return nil, err
+	}
+	descs := mapParseDesc(files[mapDescTSV])
+	ix := sxBuild(files)
+
+	// symbols of the build
+	var addrs mapAddrs
+	for _, f := range []struct {
+		p  string
+		fn func(string) mapAddrs
+	}{{rq.Nm, mapParseNm}, {rq.Map, mapParseNasm}} {
+		if f.p != "" {
+			raw, err := os.ReadFile(f.p)
+			if err != nil {
+				return nil, err
+			}
+			addrs = append(addrs, f.fn(string(raw))...)
+		}
+	}
+	bindAddrs := func(list mapAddrs, textOnly bool) (uint32, string) {
+		var cands []uint32
+		for _, a := range list {
+			if !textOnly || a.isText() {
+				cands = append(cands, a.addr)
+			}
+		}
+		if len(cands) == 0 {
+			return 0, ""
+		}
+		slices.Sort(cands)
+		parts := make(sxStrs, len(cands))
+		for i, c := range cands {
+			parts[i] = xsp("0x%08x", c)
+		}
+		return cands[0], sxJoin(parts, "|")
+	}
+	byName, sizeOf := mapSizes(addrs)
+	syms := make([]*mapSym, len(ix.Syms))
+	used := sxSet{}
+	for i, s := range ix.Syms {
+		ms := &mapSym{sxSym: s, Module: mapModOf(s.File, mods)}
+		ms.Desc, ms.Described = mapDescribed(descs, "function:"+s.File+":"+s.Name)
+		if first, text := bindAddrs(byName[s.Name], true); text != "" {
+			used[s.Name] = true
+			ms.Bytes, ms.AddrText = sizeOf(first), text
+			res.Bound++
+		}
+		syms[i] = ms
+	}
+	res.Syms = len(syms)
+	// a data cell is bound by name too (the linked C module is one text blob: nm marks most data `t`)
+	gaddr := make(sxStrs, len(ix.Globals))
+	for i, g := range ix.Globals {
+		if _, text := bindAddrs(byName[g.Name], false); text != "" {
+			used[g.Name] = true
+			gaddr[i] = text
+		}
+	}
+	seenNm := sxSet{}
+	for _, a := range addrs {
+		if !used[a.name] && !sxContains(a.name, ".") && !seenNm[a.name] {
+			seenNm[a.name] = true
+			res.NmOnly++
+		}
+	}
+
+	// call edges by symbol key
+	type edge struct{ from, to *mapSym }
+	var edges []edge
+	for _, c := range ix.Calls {
+		if fi, ok := ix.ByKey[c[0]]; ok {
+			if ti, ok := ix.ByKey[c[1]]; ok {
+				edges = append(edges, edge{syms[fi], syms[ti]})
+			}
+		}
+	}
+	res.Calls = len(edges)
+
+	// modules
+	type modInfo struct {
+		name                   string
+		files                  sxStrs
+		funcs, labels, globals int
+		bytes                  int
+		out, in                sxIntMap // module -> calls
+		outSyms                []edge
+		offEntry               int
+		knobs                  sxKnobs
+	}
+	var order sxStrs
+	mi := map[string]*modInfo{}
+	get := func(n string) *modInfo {
+		if m, ok := mi[n]; ok {
+			return m
+		}
+		m := &modInfo{name: n, out: sxIntMap{}, in: sxIntMap{}}
+		mi[n] = m
+		order = append(order, n)
+		return m
+	}
+	for _, m := range mods {
+		get(m.Name)
+	}
+	for _, f := range ix.FileNames {
+		m := get(mapModOf(f, mods))
+		m.files = append(m.files, f)
+	}
+	for _, s := range syms {
+		m := get(s.Module)
+		if s.Kind == "label" {
+			m.labels++
+		} else {
+			m.funcs++
+		}
+		m.bytes += s.Bytes
+	}
+	for _, g := range ix.Globals {
+		get(mapModOf(g.File, mods)).globals++
+	}
+	for _, e := range edges {
+		if e.from.Module == e.to.Module {
+			continue
+		}
+		a, b := get(e.from.Module), get(e.to.Module)
+		a.out[e.to.Module]++
+		b.in[e.from.Module]++
+		a.outSyms = append(a.outSyms, e)
+		if !slices.Contains(entries[e.to.Module], e.to.Name) {
+			a.offEntry++
+		}
+	}
+	for _, k := range sxControls(ix, mods) {
+		m := get(k.Module)
+		m.knobs = append(m.knobs, k)
+	}
+	res.Modules = len(order)
+
+	// drafts: every symbol, file and module without an owner text
+	var drafts sxStrs
+	draft := func(id, kind, owner, agent string) {
+		drafts = append(drafts, sxJoin(sxStrs{id, kind, mapCell(owner), mapCell(agent)}, "\t"))
+	}
+	for _, m := range mods {
+		if _, ok := mapDescribed(descs, "module:"+m.Name); !ok {
+			draft("module:"+m.Name, "module", "", "")
+		}
+	}
+	for _, f := range ix.FileNames {
+		if _, ok := mapDescribed(descs, "file:"+f); !ok {
+			purpose := ""
+			ls := pySplitLines(ix.Files[f])
+			for _, l := range ls[:min(8, len(ls))] {
+				if s := strings.Trim(pyStrip(l), " ;/*#\""); utf8.RuneCountInString(s) > 8 {
+					purpose = sxHead(s, 180)
+					break
+				}
+			}
+			draft("file:"+f, "file", purpose, "")
+		}
+	}
+	seenID := sxSet{}
+	for _, s := range syms {
+		if id := "function:" + s.File + ":" + s.Name; !seenID[id] {
+			seenID[id] = true
+			if !s.Described {
+				draft(id, "function", s.Summary, s.Signature)
+			}
+		}
+	}
+	res.Missing = len(drafts)
+
+	// ---- write ----
+	out := sxOr(rq.Out, fp(rq.Root, "builds", "codemap", rq.Tag))
+	res.Dir = filepath.ToSlash(out)
+	res.Entry = res.Dir + "/" + mapEntryName
+	tmp := out + ".tmp"
+	_ = os.RemoveAll(tmp)
+	if err := os.MkdirAll(fp(tmp, "modules"), 0o755); err != nil {
+		return nil, err
+	}
+	var werr error
+	write := func(rel, body string) {
+		if werr == nil {
+			werr = os.WriteFile(fp(tmp, filepath.FromSlash(rel)), []byte(body), 0o644)
+		}
+	}
+
+	// SYMBOLS.tsv
+	pf := fmt.Fprintf
+	var sb strings.Builder
+	sb.WriteString("name\tkind\tmodule\tfile\tline\taddr\tbytes\texported\tdescription\n")
+	for _, s := range syms {
+		kind := "func"
+		if s.Kind == "label" {
+			kind = "asm"
+		}
+		pf(&sb, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%v\t%s\n", s.Name, kind, s.Module, s.File, s.Line, s.AddrText, s.bytesText(), s.Exported, mapCell(mapDescText(s)))
+	}
+	for gi, g := range ix.Globals {
+		pf(&sb, "%s\tdata\t%s\t%s\t%d\t%s\t\t%v\t%s\n", g.Name, mapModOf(g.File, mods), g.File, g.Line, gaddr[gi], !g.IsStatic && !g.Local, mapCell(g.Summary))
+	}
+	write("SYMBOLS.tsv", sb.String())
+	// CALLS.tsv
+	sb.Reset()
+	sb.WriteString("caller\tcallee\tcaller_module\tcallee_module\tcaller_file\tcallee_file\tcallee_addr\n")
+	for _, e := range edges {
+		pf(&sb, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e.from.Name, e.to.Name, e.from.Module, e.to.Module, e.from.File, e.to.File, e.to.AddrText)
+	}
+	write("CALLS.tsv", sb.String())
+	// DRAFT_DESCRIPTIONS.tsv
+	slices.Sort(drafts)
+	write("DRAFT_DESCRIPTIONS.tsv", "id\tkind\towner_text\tagent_text\n"+sxJoin(drafts, "\n")+map[bool]string{true: "\n", false: ""}[len(drafts) > 0])
+
+	// module pages
+	byModule := map[string][]*mapSym{}
+	for _, s := range syms {
+		byModule[s.Module] = append(byModule[s.Module], s)
+	}
+	for _, name := range order {
+		m := mi[name]
+		var b strings.Builder
+		ws := b.WriteString
+		pf(&b, "# Module %s\n\n", name)
+		if d, ok := mapDescribed(descs, "module:"+name); ok {
+			pf(&b, "%s\n\n", d.Owner)
+			if strings.TrimSpace(d.Agent) != "" {
+				pf(&b, "Technical: %s\n\n", d.Agent)
+			}
+		} else {
+			ws("(no module description yet: a draft row is in DRAFT_DESCRIPTIONS.tsv)\n\n")
+		}
+		pf(&b, "Build %s. %d files, %d C functions, %d asm labels, %d data cells, about %d bytes of code in this build. [Back to the index](../index.md)\n\n",
+			rq.Tag, len(m.files), m.funcs, m.labels, m.globals, m.bytes)
+		if es := entries[name]; len(es) > 0 {
+			pf(&b, "Entry points (other modules may call these): %s\n\n", mapCodeList(es))
+		}
+		ws("## Calls into other modules\n\n")
+		if len(m.out) == 0 {
+			ws("None.\n\n")
+		} else {
+			pf(&b, "%d call edges, %d of them into a symbol that is not an entry point of the callee.\n\n", len(m.outSyms), m.offEntry)
+			ws("| module | calls | called by this module |\n|---|---|---|\n")
+			for _, o := range sortedStrKeys(m.out) {
+				var names sxStrs
+				for _, e := range m.outSyms {
+					if e.to.Module == o && !slices.Contains(names, e.to.Name) {
+						names = append(names, e.to.Name)
+					}
+				}
+				slices.Sort(names)
+				more := ""
+				if len(names) > 12 {
+					more = xsp(" and %d more", len(names)-12)
+					names = names[:12]
+				}
+				pf(&b, "| [%s](%s.md) | %d | %s%s |\n", o, o, m.out[o], mapCodeList(names), more)
+			}
+			ws("\n")
+		}
+		ws("## Called by other modules\n\n")
+		if len(m.in) == 0 {
+			ws("None.\n\n")
+		} else {
+			ws("| module | calls |\n|---|---|\n")
+			for _, o := range sortedStrKeys(m.in) {
+				pf(&b, "| [%s](%s.md) | %d |\n", o, o, m.in[o])
+			}
+			ws("\n")
+		}
+		if len(m.knobs) > 0 {
+			ws("## Knobs\n\n| knob | value | where | gate |\n|---|---|---|---|\n")
+			for _, k := range m.knobs {
+				pf(&b, "| `%s` | %s | %s:%d | %s |\n", k.Name, mapMD(k.Value), k.File, k.Line, mapMD(sxHead(k.Gates, 100)))
+			}
+			ws("\n")
+		}
+		ws("## Files\n\n")
+		for _, f := range m.files {
+			d := descs["file:"+f]
+			pf(&b, "- `%s` %s\n", f, mapMD(d.Owner))
+		}
+		ws("\n## Functions\n\nAddress and bytes are from the build's symbols; bytes is the distance to the next symbol. A symbol with no address is not in this build (compiled out, or inlined).\n\n")
+		ws("| symbol | address | bytes | where | what it does |\n|---|---|---|---|---|\n")
+		list := byModule[name]
+		slices.SortStableFunc(list, func(a, b *mapSym) int { return sxOr(cmp.Compare(a.File, b.File), cmp.Compare(a.Line, b.Line)) })
+		for _, s := range list {
+			pf(&b, "| `%s` | %s | %s | %s:%d | %s |\n", s.Name, sxOr(s.AddrText, "-"), s.bytesText(), s.File, s.Line, mapMD(mapDescText(s)))
+		}
+		write("modules/"+name+".md", b.String())
+	}
+
+	// index.md
+	var b strings.Builder
+	ws := b.WriteString
+	pf(&b, "# Code map of build %s\n\n", rq.Tag)
+	flav := sxOr(man.Flags.Flavour, "?")
+	pf(&b, "- Build: `%s`, %s flavour, optimization %s, commit `%s`%s, built %s\n", rq.Tag, flav, sxOr(man.Flags.Opt, "-"), sxOr(man.Describe, "-"), map[bool]string{true: " (dirty)", false: ""}[man.Dirty], sxOr(man.Built, "-"))
+	if man.CaveSize > 0 {
+		pf(&b, "- Cave: %d of %d bytes used\n", man.CaveUsed, man.CaveSize)
+	}
+	pf(&b, "- Source read from: %s\n- Symbols from: %s\n", res.Source, rq.From)
+	pf(&b, "- Counts: %d symbols (%d with an address in this build), %d call edges, %d modules; %d build symbols have no source definition\n",
+		res.Syms, res.Bound, res.Calls, res.Modules, res.NmOnly)
+	for _, n := range res.Notes {
+		pf(&b, "- NOTE: %s\n", n)
+	}
+	ws("\nThis folder is generated by `h7 map` for this build and is never committed. To read the map of the build the console runs: `xbx codemap`.\n\n")
+	ws("## Modules\n\nOne page per module: what it does, who calls it, its knobs, every function with its address.\n\n")
+	ws("| module | what it is | files | functions | asm labels | bytes | calls out | called by |\n|---|---|---|---|---|---|---|---|\n")
+	for _, name := range order {
+		m := mi[name]
+		what, inCalls := sxHead(descs["module:"+name].Owner, 140), 0
+		for _, v := range m.in {
+			inCalls += v
+		}
+		pf(&b, "| [%s](modules/%s.md) | %s | %d | %d | %d | %d | %d | %d |\n", name, name, mapMD(what), len(m.files), m.funcs, m.labels, m.bytes, len(m.outSyms), inCalls)
+	}
+	ws("\n## Tables\n\n- `SYMBOLS.tsv`: every function, asm label and data cell with its module, file:line, address and bytes\n- `CALLS.tsv`: every call edge with both modules\n")
+	pf(&b, "- `DRAFT_DESCRIPTIONS.tsv`: %d symbols, files or modules have no description yet; the rows are drafts to copy into docs/codemap/descriptions.tsv (they never block a build)\n", res.Missing)
+	ws("- `map.json`: this header for tools\n")
+	write(mapEntryName, b.String())
+	hdr, _ := json.MarshalIndent(map[string]any{
+		"tag": rq.Tag, "commit": man.Commit, "dirty": man.Dirty, "flavour": flav, "source": res.Source, "symbols_from": rq.From,
+		"entry": res.Entry, "symbols": res.Syms, "bound": res.Bound, "calls": res.Calls, "modules": res.Modules, "missing_descriptions": res.Missing,
+		"notes": res.Notes, "generated_utc": time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+	}, "", "  ")
+	write("map.json", string(hdr)+"\n")
+	if werr == nil {
+		if werr = os.RemoveAll(out); werr == nil {
+			werr = os.Rename(tmp, out)
+		}
+	}
+	res.Elapsed = time.Since(t0)
+	return res, werr
+}
+
+// mapCell makes text safe for a TSV cell.
+func mapCell(s string) string {
+	return mapRep(s, "\t", " ")
+}
+
+// mapMD makes text safe for a markdown table cell.
+func mapMD(s string) string {
+	return mapRep(s, "|", "\\|")
+}
+
+func mapCodeList(names sxStrs) string { return "`" + sxJoin(names, "`, `") + "`" }
+
+// mapDescText is the owner text of a symbol, else its source comment (marked as a draft).
+func mapDescText(s *mapSym) string {
+	if s.Described {
+		return s.Desc.Owner
+	}
+	if s.Summary != "" {
+		return "(draft) " + s.Summary
+	}
+	return "(no description)"
+}
+
+func mapRep(s, a, b string) string { return strings.NewReplacer(a, b, "\r", " ", "\n", " ").Replace(s) }

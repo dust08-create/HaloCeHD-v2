@@ -1,0 +1,168 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"os"
+	"slices"
+
+	"sync"
+	"sync/atomic"
+)
+
+func init() {
+	regS("ram", "capture console memory to a file", "xbx --ticket N ram [--out FILE] ADDR LEN", `
+Captures LEN bytes of console memory from ADDR to a file via pipelined peeks.
+Example:
+  xbx --ticket 630 ram --out dump.bin 0x10000 0x10000
+
+Exit codes: 0 captured; 1 holes/failed; 2 refused; 3 console down.`, func(fs xfs) xrun {
+		out := fs.String("out", "", "output file")
+		return func(c *Ctx, pos xss) int {
+			if len(pos) != 2 {
+				return c.use("want ADDR LEN (see: xbx ram --help)")
+			}
+			addr, err := xpu(pos[0], 0, 32)
+			if err != nil {
+				return c.Refuse("bad-addr", xsp("ADDR %q: want a 32-bit number", pos[0]))
+			}
+			n, err := parseSize(pos[1])
+			if err != nil || n == 0 || addr+n > 1<<32 {
+				return c.Refuse("bad-len", xsp("LEN %q: want 1 byte up to the end of the 32-bit address space (K and M suffixes allowed)", pos[1]))
+			}
+			file := *out
+			if file == "" {
+				file = ramDefaultFile(xsp("ram_%08x_%x.bin", addr, n))
+			}
+			return c.withSession(func(s *Session) int {
+				f, err := os.Create(file)
+				mustROK("bad-file", err)
+				defer f.Close()
+				rep := mustS(s.X.capture(uint32(addr), int(n), s.Bulk, f, s.Timeout))
+				code := ExitOK
+				if len(rep.Holes) > 0 {
+					code = ExitFailed
+				}
+				sec := rep.Dur.Seconds()
+				mbps := float64(n) / sec / 1e6
+				text := xsp("captured %d bytes from %#x to %s in %.2f s = %.2f MB/s (%d datagrams re-sent)\n", n, addr, file, sec, mbps, rep.Resent)
+				var hs []M
+				for _, h := range rep.Holes {
+					text += xsp("hole: %#x..%#x is not readable on the console (zero bytes in the file)\n", h.Lo, h.Hi)
+					hs = append(hs, M{"lo": h.Lo, "hi": h.Hi})
+				}
+				c.Detail = xsp("%d bytes %.2fMB/s holes=%d", n, mbps, len(rep.Holes))
+				c.Emit(M{"ok": code == ExitOK, "file": file, "bytes": n, "seconds": sec, "mb_per_s": mbps, "resent": rep.Resent, "holes": hs}, text)
+				return code
+			})
+		}
+	})
+}
+
+// parseSize reads 123, 0x1000, 64K, 16M.
+func parseSize(s string) (uint64, error) {
+	mul := uint64(1)
+	if l := len(s); l > 1 {
+		switch s[l-1] {
+		case 'k', 'K':
+			mul, s = 1<<10, s[:l-1]
+		case 'm', 'M':
+			mul, s = 1<<20, s[:l-1]
+		}
+	}
+	v, err := xpu(s, 0, 32)
+	return v * mul, err
+}
+
+// CaptureReport is what a ram capture found.
+type CaptureReport struct {
+	Dur    xdur
+	Resent int64
+	Holes  []Range
+}
+
+// capture reads [addr, addr+n) with up to cfg.RamInfl peeks of cfg.RamPiece bytes in flight and
+// writes the bytes at their offsets into w. A piece the console cannot read is retried page by
+// page; the pages that still fail are holes (zero bytes).
+func (x *XL) capture(addr uint32, n int, cfg bulkCfg, w *os.File, per xdur) (*CaptureReport, error) {
+	t0, resent0 := xnow(), x.Resent.Load()
+	var next atomic.Int64
+	var mu sync.Mutex
+	var holes []Range
+	var firstErr error
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	fail := func(err error) {
+		mu.Lock()
+		firstErr = xor(firstErr, err)
+		mu.Unlock()
+		cancel()
+	}
+	readWrite := func(a uint32, off, l int) (bool, bool) {
+		d, ok, err := x.peek1(a, l, xnow().Add(per))
+		if err == nil && ok {
+			_, err = w.WriteAt(d, int64(off))
+		}
+		if err != nil {
+			fail(err)
+			return false, true
+		}
+		return ok, false
+	}
+	for range cfg.RamInfl {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				off := int(next.Add(int64(cfg.RamPiece))) - cfg.RamPiece
+				if off >= n {
+					return
+				}
+				l := min(cfg.RamPiece, n-off)
+				if ok, stop := readWrite(addr+uint32(off), off, l); stop {
+					return
+				} else if ok {
+					continue
+				}
+				for p := off; p < off+l; {
+					a := addr + uint32(p)
+					e := min(off+l, p+(0x1000-int(a&0xFFF)))
+					if ok, stop := readWrite(a, p, e-p); stop {
+						return
+					} else if !ok {
+						mu.Lock()
+						holes = append(holes, Range{a, a + uint32(e-p)})
+						mu.Unlock()
+					}
+					p = e
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil && !xis(err, context.Canceled) {
+		return nil, err
+	}
+	if err := w.Truncate(int64(n)); err != nil {
+		return nil, err
+	}
+	return &CaptureReport{xsince(t0), x.Resent.Load() - resent0, mergeHoles(holes)}, nil
+}
+
+// mergeHoles sorts the holes and joins touching ones.
+func mergeHoles(h []Range) []Range {
+	slices.SortFunc(h, func(a, b Range) int { return cmp.Compare(a.Lo, b.Lo) })
+	var out []Range
+	for _, r := range h {
+		if k := len(out) - 1; k >= 0 && out[k].Hi == r.Lo {
+			out[k].Hi = r.Hi
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out
+}

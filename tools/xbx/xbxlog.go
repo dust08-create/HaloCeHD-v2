@@ -1,0 +1,113 @@
+package main
+
+import (
+	"bufio"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// agent/xbx.log.tsv: append-only, one short line per command:
+//   time <TAB> ticket <TAB> command <TAB> exit <TAB> wall_ms <TAB> detail
+// The folder is under OneDrive, which has stalled writes: each attempt runs in a
+// goroutine with a timeout and the append is retried.
+
+const logName = "xbx.log.tsv"
+
+type logEntry struct {
+	Time   string `json:"time"`
+	Ticket string `json:"ticket"`
+	Cmd    string `json:"cmd"`
+	Exit   int    `json:"exit"`
+	WallMS int64  `json:"wall_ms"`
+	Detail string `json:"detail"`
+}
+
+func clean(s string) string {
+	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
+}
+
+func (e logEntry) line() string {
+	return xjoin(xss{e.Time, clean(e.Ticket), clean(e.Cmd), strconv.Itoa(e.Exit), strconv.FormatInt(e.WallMS, 10), clean(e.Detail)}, "\t") + "\n"
+}
+
+func parseLogLine(line string) (logEntry, bool) {
+	f := xsplit(xtrr(line, "\r\n"), "\t")
+	if len(f) < 5 {
+		return logEntry{}, false
+	}
+	exit, e1 := xatoi(f[3])
+	wall, e2 := xpi(f[4], 10, 64)
+	if e1 != nil || e2 != nil {
+		return logEntry{}, false
+	}
+	e := logEntry{Time: f[0], Ticket: f[1], Cmd: f[2], Exit: exit, WallMS: wall}
+	if len(f) > 5 {
+		e.Detail = f[5]
+	}
+	return e, true
+}
+
+func appendOnce(path, line string, timeout xdur) error {
+	done := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = f.WriteString(line)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		return xef("append stalled for %v", timeout)
+	}
+}
+
+// appendLog writes one entry, retrying per data/timings.tsv.
+func appendLog(e logEntry) (err error) {
+	defer catch(&err)
+	path := try(agentPath(logName))
+	t := try(loadTimings())
+	in := try(t.Ints("log_retries log_retry_ms log_write_timeout_ms"))
+	n, gap, to := in[0], xdur(in[1])*xms, xdur(in[2])*xms
+	for range n {
+		if err = appendOnce(path, e.line(), to); err == nil {
+			gcAfterWrite("log")
+			return nil
+		}
+		xslp(gap)
+	}
+	return xef("log not written after %d tries: %v", n, err)
+}
+
+func nowEntry(ticket, cmd string, exit int, wall xdur, detail string) logEntry {
+	return logEntry{Time: xnow().Format(time.RFC3339), Ticket: ticket, Cmd: cmd, Exit: exit, WallMS: wall.Milliseconds(), Detail: detail}
+}
+
+func readLog() ([]logEntry, error) {
+	p, err := agentPath(logName)
+	if err != nil {
+		return nil, err
+	}
+	var out []logEntry
+	err = scanFile(p, func(sc *bufio.Scanner) error {
+		for sc.Scan() {
+			if e, ok := parseLogLine(sc.Text()); ok {
+				out = append(out, e)
+			}
+		}
+		return sc.Err()
+	})
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	return out, err
+}

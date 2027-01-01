@@ -1,0 +1,6 @@
+# key	value
+when	all
+# Per-TU int_only=1 ONLY for boot/trampoline files executed before FPU/XMM save context exists.
+file	entry.c	int_only=1
+file	bootsec.c	int_only=1
+file	kern.c	int_only=1

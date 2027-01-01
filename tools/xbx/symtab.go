@@ -1,0 +1,310 @@
+package main
+
+import (
+	"bufio"
+	"cmp"
+	"os"
+	"slices"
+	"sort"
+)
+
+// Symbols come from builds/<tag>.nm, builds/<tag>.map (the NASM map of the cave) and the
+// RE ledger re/names.tsv. No symbol name lives in Go code.
+
+type Sym struct {
+	Addr uint32 `json:"addr"`
+	Name string `json:"name"`
+	Src  string `json:"src"`  // nm | map | names
+	Kind string `json:"kind"` // nm type letter, or the ledger kind
+}
+
+var mapLine = xre(`^([0-9A-Fa-f]{8})\s+(\S+)\s*$`)
+
+// mapSection is a row of a NASM map section ("Real Virtual Name"): an asm label and its virtual address.
+var mapSection = xre(`^\s+[0-9A-Fa-f]+\s+([0-9A-Fa-f]+)\s+(\S+)\s*$`)
+
+// validTag is every build tag that may become a file name under builds/ or agent/syms/.
+var validTag = xre(`^[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
+
+func parseNM(sc *bufio.Scanner) (out []Sym) {
+	for sc.Scan() {
+		if f := xfields(sc.Text()); len(f) == 3 && len(f[1]) == 1 {
+			if a, err := xpu(f[0], 16, 32); err == nil {
+				out = append(out, Sym{uint32(a), f[2], "nm", f[1]})
+			}
+		}
+	}
+	return
+}
+
+func parseMap(sc *bufio.Scanner) (out []Sym) {
+	for in := false; sc.Scan(); {
+		line := sc.Text()
+		if xpre(line, "-- Symbols") {
+			in = true
+		} else if !in {
+		} else if m := mapLine.FindStringSubmatch(line); m != nil && m[2] != "Name" {
+			a, _ := xpu(m[1], 16, 32)
+			out = append(out, Sym{uint32(a), m[2], "map", ""})
+		} else if m := mapSection.FindStringSubmatch(line); m != nil && !xcon(m[2], ".") {
+			if a, err := xpu(m[1], 16, 32); err == nil {
+				out = append(out, Sym{uint32(a), m[2], "map", "label"})
+			}
+		}
+	}
+	return
+}
+
+func parseNames(sc *bufio.Scanner) (out []Sym, err error) {
+	rows, err := parseTSV(sc, "re/names.tsv")
+	for _, r := range rows {
+		if a, e := xpu(xtpre(xlow(r["addr"]), "0x"), 16, 32); e == nil && r["name"] != "" {
+			out = append(out, Sym{uint32(a), r["name"], "names", r["kind"]})
+		}
+	}
+	return
+}
+
+type SymTab struct {
+	Tag     string
+	DetCtr  bool  // the build manifest's flags.det_ctr (a --det-ctr dev build, #779); false when no manifest is found
+	NoMan   bool  // no manifest (builds/<tag>.json) was found: DetCtr is a guess
+	Syms    []Sym // sorted by address, then name
+	Sources xss
+}
+
+func (t *SymTab) finish() {
+	slices.SortStableFunc(t.Syms, func(a, b Sym) int {
+		return xor(cmp.Compare(a.Addr, b.Addr), cmp.Compare(a.Name, b.Name))
+	})
+	// drop exact duplicates (same address and name from several sources keep the first)
+	out := t.Syms[:0]
+	for i, s := range t.Syms {
+		if i > 0 && s.Addr == t.Syms[i-1].Addr && s.Name == t.Syms[i-1].Name {
+			continue
+		}
+		out = append(out, s)
+	}
+	t.Syms = out
+}
+
+// Lookup finds name (exact, then case-insensitive substring) .
+func (t *SymTab) Lookup(q string, exact bool) []Sym {
+	var out []Sym
+	for _, s := range t.Syms {
+		if s.Name == q {
+			out = append(out, s)
+		}
+	}
+	if len(out) > 0 || exact {
+		return out
+	}
+	lq := xlow(q)
+	for _, s := range t.Syms {
+		if xcon(xlow(s.Name), lq) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Nearest finds the symbol at or below addr.
+func (t *SymTab) Nearest(addr uint32) (Sym, uint32, bool) {
+	i := sort.Search(len(t.Syms), func(i int) bool { return t.Syms[i].Addr > addr })
+	if i == 0 {
+		return Sym{}, 0, false
+	}
+	s := t.Syms[i-1]
+	// among several names at the same address, prefer a build symbol over the ledger
+	for j := i - 1; j >= 0 && t.Syms[j].Addr == s.Addr; j-- {
+		if t.Syms[j].Src == "nm" {
+			s = t.Syms[j]
+			break
+		}
+	}
+	return s, addr - s.Addr, true
+}
+
+func newestTag(dir string) (_r0 string, err error) {
+	defer catch(&err)
+	ents := try(xrd(dir))
+	var best string
+	var bestT int64
+	for _, e := range ents {
+		if !xsuf(e.Name(), ".nm") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().UnixNano() >= bestT {
+			best, bestT = xtsuf(e.Name(), ".nm"), info.ModTime().UnixNano()
+		}
+	}
+	if best == "" {
+		bail("no *.nm file in %s", dir)
+	}
+	return best, nil
+}
+
+func scanFile(path string, f func(*bufio.Scanner) error) error {
+	fh, err := xopen(path)
+	if err != nil {
+		return err
+	}
+	defer fh.Close()
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(make(xbs, 1<<20), 16<<20)
+	return f(sc)
+}
+
+func readNM(path string) ([]Sym, error) {
+	var syms []Sym
+	err := scanFile(path, func(sc *bufio.Scanner) error { syms = parseNM(sc); return sc.Err() })
+	return syms, err
+}
+
+// loadSymTab loads builds/<tag>.nm and .map plus re/names.tsv. A missing .map or names.tsv is
+// skipped (and reported in Sources); a missing .nm and .map both is an error.
+func loadSymTab(tag string) (_r0 *SymTab, err error) {
+	defer catch(&err)
+	bd, err := buildsDir()
+	if err != nil {
+		// no builds/ folder here: the durable copies and the owner's FTP build can still answer
+		bd = xfj(os.TempDir(), "xbx-no-builds")
+	}
+	if tag == "" {
+		var nerr error
+		if tag, nerr = newestTag(bd); nerr != nil {
+			if tag = ftpTag(); tag == "" {
+				if err != nil {
+					return nil, err
+				}
+				return nil, nerr
+			}
+		}
+	}
+	if !validTag.MatchString(tag) { // the tag is joined into builds/<tag>.nm: never a path (#634 F5)
+		bail("build tag %q: only letters, digits, '.', '_' and '-' are allowed", tag)
+	}
+	t := &SymTab{Tag: tag}
+	t.DetCtr, t.NoMan = detCtrManifest(symFile(bd, tag, ".json"))
+	got := 0
+	for _, s := range []struct {
+		ext   string
+		parse func(*bufio.Scanner) []Sym
+	}{{".nm", parseNM}, {".map", parseMap}} {
+		if p := symFile(bd, tag, s.ext); scanFile(p, func(sc *bufio.Scanner) error { t.Syms = append(t.Syms, s.parse(sc)...); return sc.Err() }) == nil {
+			t.Sources = append(t.Sources, symLabel(p, tag, s.ext))
+			got++
+		}
+	}
+	if got == 0 {
+		bail("no builds/%s.nm or .map in %s, and agent/ftp/default.json is not that tag", tag, bd)
+	}
+	if p, err := repoFile(xfj("re", "names.tsv")); err == nil {
+		tryOK(scanFile(p, func(sc *bufio.Scanner) error {
+			s, err := parseNames(sc)
+			t.Syms = append(t.Syms, s...)
+			return err
+		}))
+		t.Sources = append(t.Sources, "re/names.tsv")
+	}
+	t.finish()
+	return t, nil
+}
+
+// symsDir is the durable per-tag symbol folder (agent/syms/<tag>/): a deploy copies the build's
+// .nm and .map there, so crash decode and symbol peeks work for every deployed tag even after
+// builds/ is cleaned.
+func symsDir(tag string) (string, error) { return agentPath("syms", tag) }
+
+// symFile is the file to read for a tag: the durable copy when it exists, else builds/<tag><ext>, else the owner's FTP
+// build agent/ftp/default<ext> when its manifest names the tag (#753: the owner deploys by FTP, and h7 build never
+// installed those symbols into the checkout's builds/). With none of them it names builds/<tag><ext> (the error says so).
+func symFile(buildsDir, tag, ext string) string {
+	if d, err := symsDir(tag); err == nil {
+		p := xfj(d, tag+ext)
+		if _, err := xst(p); err == nil {
+			return p
+		}
+	}
+	p := xfj(buildsDir, tag+ext)
+	// one source for the whole set: builds/<tag>.* when it has any symbol file, else the FTP build (never a mix)
+	if exists(xfj(buildsDir, tag+".nm")) || exists(xfj(buildsDir, tag+".map")) {
+		return p
+	}
+	return xor(ftpFile(tag, ext), p)
+}
+
+// detCtrManifest reads flags.det_ctr of a build manifest (h7 build writes it). missing = the file could not be read or parsed.
+func detCtrManifest(path string) (detCtr, missing bool) {
+	var m struct {
+		Flags struct {
+			DetCtr bool `json:"det_ctr"`
+		} `json:"flags"`
+	}
+	if !readJSON(path, &m) {
+		return false, true
+	}
+	return m.Flags.DetCtr, false
+}
+
+// ftpMeta is the tag and commit that agent/ftp/default.json names ("" when there is none).
+func ftpMeta() (tag, commit string) {
+	d := ftpDir()
+	if d == "" {
+		return "", ""
+	}
+	var m struct {
+		Tag    string `json:"tag"`
+		Commit string `json:"commit"`
+	}
+	readJSON(xfj(d, "default.json"), &m)
+	return m.Tag, m.Commit
+}
+
+// ftpDir is the owner's FTP build folder agent/ftp (default.nm, .map, .json, .xbe).
+func ftpDir() string { p, _ := agentPath("ftp"); return p }
+
+// ftpTag is the tag that agent/ftp/default.json names, "" when there is none.
+func ftpTag() string { tag, _ := ftpMeta(); return tag }
+
+// ftpFile is agent/ftp/default<ext> when the FTP build is the tag and the file exists, else "".
+func ftpFile(tag, ext string) string {
+	if tag == "" || ftpTag() != tag {
+		return ""
+	}
+	p := xfj(ftpDir(), "default"+ext)
+	if exists(p) {
+		return p
+	}
+	return ""
+}
+
+// keepSymbols copies builds/<fileTag>.nm and .map to agent/syms/<tag>/<tag>.* for the file's tag
+// and the tag the image reports. It refuses when neither file exists.
+func keepSymbols(bd, fileTag string, tags ...string) (err error) {
+	defer catch(&err)
+	var have xss
+	for _, ext := range symExts {
+		if _, err := xst(xfj(bd, fileTag+ext)); err == nil {
+			have = append(have, ext)
+		}
+	}
+	if len(have) == 0 {
+		return xef("no builds/%s.nm or builds/%s.map in %s: a deployed build without symbols cannot be decoded after a crash (build it with the build tool, which writes them)", fileTag, fileTag, bd)
+	}
+	for _, tag := range append(xss{fileTag}, tags...) {
+		d := try(symsDir(tag))
+		for _, ext := range have {
+			tryOK(copyFile(xfj(bd, fileTag+ext), xfj(d, tag+ext)))
+		}
+	}
+	return nil
+}
+
+// symLabel names where a symbol file came from: the tag's own file, or the owner's FTP build.
+func symLabel(path, tag, ext string) string {
+	if xfb(path) == "default"+ext {
+		return "agent/ftp/default" + ext
+	}
+	return tag + ext
+}

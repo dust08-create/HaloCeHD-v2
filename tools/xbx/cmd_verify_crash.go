@@ -1,0 +1,204 @@
+package main
+
+import (
+	"encoding/json"
+	"hash/crc32"
+	"math"
+
+	"path/filepath"
+)
+
+// `xbx verify-crash`: offline verifier for 1,536-byte H7PK crash packets
+// (1,024 B H7CR v1 + 512 B H7CP repro trailer, mirroring src/dev/crash_rec.h).
+// Produces a JSON receipt entry compatible with tools/h7/check_hw_proof.go's
+// `crash_dumps[]` schema and exits non-zero on any magic/version/size/CRC or
+// expectation failure.
+
+const (
+	pktExtMagic   = 0x50433748 // 'H7CP' little-endian
+	pktExtVersion = 1
+	pktExtSize    = 512
+	pktSize       = crashSize + pktExtSize // 1536
+)
+
+type CrashExt struct {
+	ReportID     uint32     `json:"report_id"`
+	MapName      string     `json:"map_name"`
+	BuildTag     string     `json:"build_tag"`
+	CamPos       [3]float32 `json:"cam_pos"`
+	CamFwd       [3]float32 `json:"cam_fwd"`
+	PlayerPos    [3]float32 `json:"player_pos"`
+	PlayerVel    [3]float32 `json:"player_vel"`
+	YawPitch     [2]float32 `json:"player_yaw_pitch"`
+	BSPIdx       uint32     `json:"bsp_idx"`
+	SceneFlags   uint32     `json:"scene_flags"`
+	FrameTimesMS [16]uint32 `json:"ft_last"`
+}
+
+type CrashVerifyReport struct {
+	Case      string     `json:"case"`
+	File      string     `json:"file"`
+	Decoded   bool       `json:"decoded"`
+	CRCOk     bool       `json:"crc_ok"`
+	Vector    uint32     `json:"vector"`
+	ErrCode   uint32     `json:"err_code"`
+	EIP       string     `json:"eip"`
+	CR2       string     `json:"cr2"`
+	MapName   string     `json:"map_name"`
+	BuildTag  string     `json:"build_tag"`
+	ReportID  uint32     `json:"report_id"`
+	CamPos    [3]float32 `json:"cam_pos"`
+	PlayerPos [3]float32 `json:"player_pos"`
+	Crumbs    int        `json:"crumbs"`
+	Errors    xss        `json:"errors,omitempty"`
+}
+
+func leF32(b xbs, o int) float32 { return math.Float32frombits(le32(b, o)) }
+
+func decodeCrashExt(b xbs) (e CrashExt, err error) {
+	defer catch(&err)
+	if len(b) < pktExtSize {
+		bail("crash ext: %d bytes, want at least %d", len(b), pktExtSize)
+	}
+	b = b[:pktExtSize]
+	if m := le32(b, 0); m != pktExtMagic {
+		bail("crash ext: bad magic 0x%08x", m)
+	}
+	if v, sz := le16(b, 4), le16(b, 6); v != pktExtVersion || sz != pktExtSize {
+		bail("crash ext: version %d size %d", v, sz)
+	}
+	if got, want := crc32.ChecksumIEEE(b[0x10:]), le32(b, 8); got != want {
+		bail("crash ext: crc32 0x%08x != 0x%08x", got, want)
+	}
+	e.ReportID, e.BSPIdx, e.SceneFlags = le32(b, 0x0C), le32(b, 0x78), le32(b, 0x7C)
+	e.MapName, e.BuildTag = xtrr(string(b[0x10:0x30]), "\x00"), xtrr(string(b[0x30:0x40]), "\x00")
+	for i := range 3 {
+		e.CamPos[i], e.CamFwd[i], e.PlayerPos[i], e.PlayerVel[i] = leF32(b, 0x40+4*i), leF32(b, 0x4C+4*i), leF32(b, 0x58+4*i), leF32(b, 0x64+4*i)
+	}
+	e.YawPitch[0], e.YawPitch[1] = leF32(b, 0x70), leF32(b, 0x74)
+	for i := range e.FrameTimesMS {
+		e.FrameTimesMS[i] = le32(b, 0xA0+4*i)
+	}
+	return
+}
+
+type verifyCrashOpts struct {
+	caseName, file, expectMap string
+	expectVector              int
+	expectCR2                 bool
+}
+
+func verifyCrashPacket(raw xbs, opts verifyCrashOpts) (rep CrashVerifyReport, rec CrashDump, ext CrashExt) {
+	rep.Case = opts.caseName
+	if opts.file != "" {
+		rep.File = xfb(opts.file)
+		if rep.Case == "" {
+			rep.Case = xtsuf(rep.File, filepath.Ext(rep.File))
+		}
+	}
+	fail := func(f string, a ...any) { rep.Errors = append(rep.Errors, xsp(f, a...)) }
+	if len(raw) != pktSize {
+		fail("packet size %d bytes, want %d", len(raw), pktSize)
+		return
+	}
+	rec, err := decodeCrashDump(raw[:crashSize])
+	if err != nil {
+		fail("%s", err)
+		return
+	}
+	ext, err = decodeCrashExt(raw[crashSize:])
+	if err != nil {
+		fail("%s", err)
+		return
+	}
+	if !xbeq(raw[0x024:0x034], raw[crashSize+0x030:crashSize+0x040]) {
+		fail("seal mismatch: ext.build_tag != rec.build_tag")
+		return
+	}
+	if w := le32(raw, 8) ^ le32(raw[crashSize:], 8) ^ (le32(raw, 0x1C) * 0x9E3779B1); ext.ReportID != w {
+		fail("seal mismatch: report_id 0x%08x != 0x%08x", ext.ReportID, w)
+		return
+	}
+	rep.Decoded, rep.CRCOk, rep.Vector, rep.ErrCode = true, true, rec.Vector, rec.ErrCode
+	rep.EIP, rep.CR2, rep.MapName, rep.BuildTag = xsp("0x%08x", rec.Regs[8]), xsp("0x%08x", rec.CR[1]), ext.MapName, rec.BuildTag
+	if rep.BuildTag == "" {
+		rep.BuildTag = ext.BuildTag
+	}
+	rep.ReportID, rep.CamPos, rep.PlayerPos, rep.Crumbs = ext.ReportID, ext.CamPos, ext.PlayerPos, len(rec.Crumbs)
+	for _, g := range []struct {
+		s string
+		v []float32
+		z bool
+	}{{"cam_pos", rep.CamPos[:], true}, {"cam_fwd", ext.CamFwd[:], false}, {"player_pos", rep.PlayerPos[:], true}, {"player_vel", ext.PlayerVel[:], false}, {"player_yaw_pitch", ext.YawPitch[:], false}} {
+		for i, x := range g.v {
+			if f := float64(x); math.IsNaN(f) || math.IsInf(f, 0) {
+				fail("non-finite %s[%d]", g.s, i)
+				if g.z {
+					g.v[i] = 0
+				}
+			}
+		}
+	}
+	if opts.expectVector >= 0 && rec.Vector != uint32(opts.expectVector) {
+		fail("vector %d does not match expected %d", rec.Vector, opts.expectVector)
+	}
+	if opts.expectCR2 && rec.CR[1] == 0 {
+		fail("expected non-zero CR2")
+	}
+	if opts.expectMap != "" && !xcon(xlow(ext.MapName), xlow(opts.expectMap)) {
+		fail("map_name %q missing %q", ext.MapName, opts.expectMap)
+	}
+	return
+}
+
+func (r CrashVerifyReport) summary(rec CrashDump) string {
+	status := "PASS"
+	if len(r.Errors) > 0 {
+		status = "FAIL"
+	}
+	s := xsp("verify-crash [%s]: case=%s file=%s report_id=0x%08x tag=%q\n", status, r.Case, r.File, r.ReportID, r.BuildTag)
+	if r.Decoded {
+		s += xsp("  cause: vector=%d err=0x%x eip=%s cr2=%s crumbs=%d\n", r.Vector, r.ErrCode, r.EIP, r.CR2, r.Crumbs) + "  regs: "
+		for i, n := range regNames[:8] {
+			s += xsp(" %s=%08x", n, rec.Regs[i])
+		}
+		s += "\n"
+		s += xsp("  scene: map=%q cam=(%.2f,%.2f,%.2f) player=(%.2f,%.2f,%.2f)\n",
+			r.MapName, r.CamPos[0], r.CamPos[1], r.CamPos[2], r.PlayerPos[0], r.PlayerPos[1], r.PlayerPos[2])
+	}
+	for _, e := range r.Errors {
+		s += xsp("  error: %s\n", e)
+	}
+	return s
+}
+
+func init() {
+	regS("verify-crash", "verify a pulled 1536-byte H7PK CRASH.BIN offline and emit receipt JSON", "xbx verify-crash --in CRASH.BIN [--case NAME] [--expect-vector N] [--expect-cr2] [--expect-map SUBSTR] [--out receipt.json]", `
+Decodes and validates a 1536-byte H7PK crash packet offline and writes receipt JSON.
+Example: xbx verify-crash --in CRASH.BIN --case pf_null --expect-vector 14 --expect-cr2 --out pf_null.json
+Exit codes: 0 valid and expectations met; 1 invalid packet or failed expectation; 2 bad arguments.`, func(fs xfs) xrun {
+		inPath := fs.String("in", "", "path to CRASH.BIN")
+		caseName := fs.String("case", "", "case name")
+		expectVec := fs.Int("expect-vector", -1, "expected vector")
+		expectCR2 := fs.Bool("expect-cr2", false, "require non-zero CR2")
+		expectMap := fs.String("expect-map", "", "expected map substring")
+		outPath := fs.String("out", "", "receipt JSON path")
+		return func(c *Ctx, pos xss) int {
+			if len(pos) > 0 || *inPath == "" {
+				return c.Refuse("bad-args", "verify-crash requires --in CRASH.BIN (see: xbx verify-crash --help)")
+			}
+			raw := must(xrf(*inPath))
+			rep, rec, _ := verifyCrashPacket(raw, verifyCrashOpts{*caseName, *inPath, *expectMap, *expectVec, *expectCR2})
+			if *outPath != "" {
+				mustOK(xwf(*outPath, append(must(json.MarshalIndent(rep, "", "  ")), '\n'), 0644))
+			}
+			ok := len(rep.Errors) == 0
+			c.Detail = xsp("case=%s ok=%t vec=%d eip=%s map=%q", rep.Case, ok, rep.Vector, rep.EIP, rep.MapName)
+			c.Emit(M{"ok": ok, "report": rep}, rep.summary(rec))
+			if !ok {
+				return ExitFailed
+			}
+			return ExitOK
+		}
+	})
+}

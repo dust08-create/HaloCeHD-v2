@@ -1,0 +1,7 @@
+# key	value
+when	BOOT
+int_only	1
+skip	swap.c
+skip	swap_core.c
+skip	swap_hw.c
+skip	kread.c

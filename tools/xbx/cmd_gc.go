@@ -1,0 +1,189 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+)
+
+func init() {
+	regS("gc", "clean xbx's own outputs now (screenshots, pulls, builds, log)", "xbx gc [--dry-run] [--kind KIND]", `
+Enforces tools/xbx/data/gc.tsv caps on PC outputs (shots, telem, crash, ram, log, builds, syms) and sweeps D:\h720dev when the seat is held.
+Example:
+  xbx gc --dry-run
+
+Exit codes: 0 ok; 1 failed or root stray; 2 refused; 3 console down.`, func(fs xfs) xrun {
+		dry := fs.Bool("dry-run", false, "list, delete nothing")
+		kind := fs.String("kind", "", "only this kind")
+		con := fs.Bool("console", false, "also sweep the console's disk (needs the seat); the default does it when this ticket holds the seat")
+		noCon := fs.Bool("no-console", false, "PC outputs only")
+		wipe := fs.Bool("wipe-scratch", false, "with the console sweep: empty h720dev/xbx too (seat release does)")
+		return func(c *Ctx, _ xss) int {
+			code := c.gcPC(*dry, *kind)
+			if *noCon || (*kind != "" && !*con) {
+				return code
+			}
+			if !*con {
+				if _, ok := c.seatHeld(); !ok { // no seat: the PC part alone, said so
+					c.Errorf("xbx: console sweep skipped (this ticket does not hold the seat); xbx --ticket N seat take, then xbx gc --console\n")
+					return code
+				}
+			}
+			s, rc := c.Open()
+			if s == nil {
+				return xor(code, rc)
+			}
+			defer s.Close()
+			return xor(code, c.consoleSweep(s, SweepOpts{Dry: *dry, Wipe: *wipe}))
+		}
+	})
+	regS("keep", "pin a file or folder as evidence: gc never touches it", `xbx keep PATH --note "why"`, `
+Moves an evidence file/folder out of cleaned outputs into agent/keep/ and logs it in keep.tsv.
+Example:
+  xbx keep HaloCeHD/screenshots/shot.png --note "evidence"
+
+Exit codes: 0 kept; 1 failed; 2 refused.`, func(fs xfs) xrun {
+		note := fs.String("note", "", "why it is kept")
+		return func(c *Ctx, pos xss) int {
+			if len(pos) != 1 {
+				return c.use("want PATH (see: xbx keep --help)")
+			}
+			if xtrim(*note) == "" {
+				return c.Refuse("no-note", `a kept file needs a reason: --note "why"`)
+			}
+			return c.keepPath(pos[0], *note)
+		}
+	})
+}
+
+// gcPC is the PC half of xbx gc.
+func (c *Ctx) gcPC(dry bool, kind string) int {
+	rules := must(loadGCRules())
+	if kind != "" {
+		var names xss
+		for _, r := range rules {
+			names = append(names, r.Kind)
+		}
+		if !xhas(names, kind) {
+			return c.Refuse("bad-kind", xsp("no output kind %q (have: %s)", kind, xjoin(names, ", ")))
+		}
+	}
+	now := xnow()
+	rs, verb := gcAll(rules, kind, dry, now), map[bool]string{true: "would free", false: "freed"}[dry]
+	var b xsb
+	var kinds xss
+	var failed int
+	var before, freed int64
+	for _, r := range rs {
+		kinds = append(kinds, r.Kind)
+		failed += r.Failed
+		before += r.BytesBefore
+		freed += r.BytesFreed
+		xfp(&b, "%-7s before %9s (%d items)   %s %9s (%d items)   after %9s   %s\n", r.Kind, humanSize(r.BytesBefore), r.UnitsBefore, verb, humanSize(r.BytesFreed), r.UnitsFreed, humanSize(r.BytesAfter), r.Dir)
+		for _, n := range r.Notes {
+			xfp(&b, "        %s\n", n)
+		}
+		if dry {
+			for i, n := range r.Names {
+				if i == 8 {
+					xfp(&b, "        ... and %d more\n", len(r.Names)-8)
+					break
+				}
+				xfp(&b, "        %s\n", n)
+			}
+		}
+	}
+	if !dry {
+		gcMark(kinds, now)
+	}
+	if len(rs) == 0 {
+		b.WriteString("no output folder to clean\n")
+	}
+	xfp(&b, "total: before %s, %s %s\n", humanSize(before), verb, humanSize(freed))
+	c.Detail = xsp("%s %d bytes dry=%v", verb, freed, dry)
+	code := ExitOK
+	if failed > 0 {
+		code = ExitFailed
+		xfp(&b, "%d item(s) could not be deleted (in use?)\n", failed)
+	}
+	c.Emit(M{"ok": code == ExitOK, "dry_run": dry, "kinds": rs, "bytes_before": before, "bytes_freed": freed}, b.String())
+	return code
+}
+
+// keepPath pins path: it must lie inside a cleaned folder (a gc rule's folder, below it, never the
+// folder itself), pass the same safety rules as a delete, and not be tracked by git. It goes to
+// agent/keep/ under a name that does not exist yet; keep.tsv is opened before the move and a
+// failed write moves the file back.
+func (c *Ctx) keepPath(arg, note string) int {
+	src, err := filepath.Abs(arg)
+	mustROK("bad-path", err)
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return c.Refuse("no-such-path", src+" does not exist")
+	}
+	kd := pjoin(must(agentDir()), "keep")
+	if isUnder(kd, src) {
+		return c.Refuse("already-kept", src+" is already under agent/keep")
+	}
+	rules, roots := must(loadGCRules()), gcRoots()
+	if !slices.ContainsFunc(rules, func(r gcRule) bool {
+		return keepKinds[r.Kind] && r.Mode != "rotate" && isUnder(r.Dir, src) && gcSafe(roots, r.Dir, src)
+	}) {
+		return c.Refuse("not-an-output", "PATH must be a file or folder inside one of the cleaned output folders (see xbx gc --dry-run for the list); sources, roots, .git and anything else are never moved")
+	}
+	if tracked, err := gitTracked(src, fi.IsDir()); err != nil {
+		return c.Refuse("git-unknown", "cannot tell whether git tracks "+src+": "+err.Error())
+	} else if tracked {
+		return c.Refuse("tracked", src+" is tracked by git: not an output")
+	}
+	mustOK(xmk(kd, 0o755))
+	f, err := os.OpenFile(pjoin(kd, "keep.tsv"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return c.Fail("keep.tsv cannot be written, nothing was moved: " + err.Error())
+	}
+	defer f.Close()
+	now := xnow()
+	stem := now.Format("20060102_150405.000") + "_" + xfb(src)
+	dst := pjoin(kd, stem)
+	for i := 2; exists(dst); i++ {
+		dst = pjoin(kd, xsp("%s_%d", stem, i))
+	}
+	if err := xrn(src, dst); err != nil {
+		return c.Fail("move failed: " + err.Error())
+	}
+	line := xjoin(xss{now.Format(time.RFC3339), clean(c.Ticket), clean(src), clean(dst), clean(note)}, "\t") + "\n"
+	if _, err := f.WriteString(line); err != nil {
+		if rerr := xrn(dst, src); rerr != nil {
+			return c.Fail(xsp("keep.tsv write failed (%v) and the file could not be moved back: it is at %s", err, dst))
+		}
+		return c.Fail("keep.tsv cannot be written, the file was moved back: " + err.Error())
+	}
+	c.Detail = "kept " + xfb(src)
+	return c.ok(M{"from": src, "kept": dst, "note": note}, xsp("kept: %s\n(gc never deletes under agent/keep/)\n", dst))
+}
+
+// gitTracked says whether git tracks path (or, for a folder, anything in it). No git, or not in a
+// repository, means not tracked.
+// A path outside any repository (git says "not a git repository") cannot be tracked; any other git
+// error (no git, a broken repo) is returned and keep refuses.
+func gitTracked(path string, isDir bool) (bool, error) {
+	dir := path
+	if !isDir {
+		dir = filepath.Dir(path)
+	}
+	var errb bytes.Buffer
+	cmd := xex("git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		if xcon(errb.String(), "not a git repository") {
+			return false, nil
+		}
+		return false, xef("git: %v %s", err, xtrim(errb.String()))
+	}
+	out, err := xex("git", "-C", dir, "ls-files", "--", path).Output()
+	return len(xtrim(string(out))) > 0, err
+}
+
+var keepKinds = setOf("shots telem crash ram builds")

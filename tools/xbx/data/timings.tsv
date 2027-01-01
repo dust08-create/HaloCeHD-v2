@@ -1,0 +1,68 @@
+key	value	unit	note
+default_timeout_s	20	s	global --timeout default (design: console commands give up after this)
+seat_ttl_min	20	min	the seat lease: every command of the holder extends it to now + this; a holder idle this long loses it
+log_retries	3	count	xbx.log.tsv append attempts (OneDrive stalls writes)
+log_retry_ms	200	ms	pause between log attempts
+log_write_timeout_ms	1500	ms	one log attempt is abandoned after this
+seat_junk_s	5	s	an empty or unparsable seat.lock older than this is stale (a taker died mid-write)
+seat_idle_min	10	min	a seat holder with no xbx command for this long loses the seat early when the console does not answer (a rebooted console that answers keeps its holder) (otherwise it keeps it until seat_ttl_min)
+sym_max_gap_bytes	65536	bytes	sym 0xADDR: no symbol if the nearest one is farther below than this
+xl_port	7721	port	the xl link (src/dev/xl/xl.c)
+xl_rto_init_ms	200	ms	xl resend timer before any RTT sample
+xl_rto_min_ms	30	ms	xl resend timer floor (smoothed RTT + 4 x variance, clamped; design #624 section 1)
+xl_rto_max_ms	500	ms	xl resend timer ceiling; also the cap of the doubling after each resend
+xl_rto_var_k	4	count	xl resend timer: smoothed RTT plus this many times its variance
+soak_hz	50	Hz	status --soak: polls per second
+soak_slow_ms	50	ms	status --soak: a command slower than this counts as slow (the p99 limit of #628)
+wait_poll_ms	50	ms	wait: time between polls (20 Hz)
+toggle_verify_ms	2000	ms	toggle: how long to poll the state for the new value (an edge toggle is applied at the next Present)
+toggle_poll_ms	50	ms	toggle: time between state polls
+xl_max_piece	1384	bytes	longest peek piece in one datagram entry; a longer range is split over datagrams
+xl_rehello_max	2	count	"no session" replies answered with a new hello before a call fails
+port_busy_retries	10	count	UDP port still held by the previous xbx command: bind attempts before refusing
+port_busy_ms	100	ms	pause between those bind attempts
+peek_max_len	65536	bytes	peek: refuse a LEN above this (--max-len overrides)
+job_poll_ms	10	ms	bulk: pause between polls of a running console job
+job_busy_ms	50	ms	bulk: pause between submits while the console's one job slot is busy
+job_req_max	1100	bytes	bulk: the longest name list of a job request (the console's request area is 1200 bytes after 16 bytes of header)
+bulk_inflight	96	blocks	get: at most this many blocks asked for and not yet received (HW #629: 128+ overran the console's 128-frame transmit pool)
+bulk_refill	64	blocks	get: ask for more when fewer than this are outstanding
+bulk_req_blocks	32	blocks	get: blocks per request datagram
+bulk_win_init	16	blocks	bulk window (blocks per round): start
+bulk_win_step	4	blocks	bulk window: growth after a clean round
+bulk_win_min	8	blocks	bulk window: floor
+bulk_win_max	256	blocks	bulk window: ceiling (also the put gap bitmap's reach)
+bulk_shrink_pct	75	percent	bulk window after a lossy round (Wi-Fi loss is not congestion: not halved)
+bulk_round_ms	500	ms	get: how long a round waits for its first data before it resends
+bulk_quiet_ms	150	ms	get: how long a round waits after each data block before it resends the rest
+bulk_notready_ms	2	ms	get: pause when the console's worker has not produced the blocks yet
+bulk_sync_ms	1000	ms	put: one sync request gives up after this (counted as a lossy round)
+bulk_idle_ms	5	ms	put: pause of a round with nothing to send (the console's ring is full)
+bulk_stall_s	60	s	bulk: no progress for this long ends the transfer (the console gives up at the same time)
+ram_piece	1384	bytes	ram capture: bytes per peek datagram (the reply must fit 1400 B: 8 + 4 + data)
+ram_inflight	32	count	ram capture: peeks in flight
+deploy_hold_poll_ms	200	ms	deploy: status poll during the hold
+deploy_boot_s	60	s	deploy / launch: how long to wait for the relaunched console's hello
+deploy_hello_ms	250	ms	deploy / launch: pause between hello attempts while the console reboots
+telem_poll_ms	250	ms	telem pull / tail: pause between pulls of a running capture (the ring holds about 70 s)
+telem_maxb	2	batches	telem: ring batches asked per spull request (the console stops at a full datagram, 21 records of 64 B)
+telem_on_wait_ms	2000	ms	telem: how long to wait for the game thread to apply telem_on (it does at the next Present)
+press_hold_frames	6	frames	press / step: Presents a button is held (a menu reads it at least once; one press ends an attract video, #631)
+press_gap_frames	8	frames	press: Presents between two presses of one call
+step_wait_frames	10	frames	step: Presents between the release and the picture (the menu or the level has moved on)
+result_poll_ms	8	ms	frame queue: pause between result polls (qstat)
+hold_slack_ms	3000	ms	frame queue: extra wait on top of the hold's length at present_hz before a result wait gives up
+present_hz	60	Hz	console Presents per second (a hold is counted in Presents)
+grab_inflight	96	blocks	picture fetch: blocks asked for and not yet received (the console's transmit pool is 128 frames)
+grab_resend_ms	150	ms	picture fetch: ask again for a block that did not come in this time
+grab_total_s	20	s	picture fetch: give up after this long
+grab_run_blocks	64	blocks	picture fetch: blocks per request datagram
+screen_poll_ms	60	ms	menu / map: pause between screen id reads while waiting for a screen
+screen_wait_ms	4000	ms	menu: how long one step waits for the screen it expects
+menu_after_press_ms	250	ms	menu: pause after a press before the screen id is read
+scene_wait_s	90	s	scene load / save and map load: how long to wait for the console's result (other-map loads take 2 to 13 s, #631)
+ensure_menu_ms	700	ms	map / scene: pause after the one press that ends an attract video before the main menu is checked
+screen_top_addr	0x2E4000	addr	screen id: the cell with the pointer to the top UI widget (RE ledger: widget_render_all DAT_002e4000); the widget's name pointer is at +4 (q_is_string_equal 0xCEC30)
+screen_active_addr	0x2E4068	addr	screen id: the widget system's active byte (1 = up; 0xCEC30 reads it)
+difficulty_addr	0x2076FC	addr	scene save: the cell with the new game's difficulty (u16: 0 easy .. 3 legendary; xq.c job start writes it)
+menu_gap_frames	50	frames	menu walk: Presents between two presses of one step (the level carousel ignores a press while it slides: gap 8 and 24 lost most LEFTs, gap 60 lost none, HW 12-08)

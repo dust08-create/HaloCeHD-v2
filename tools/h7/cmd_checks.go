@@ -1,0 +1,27 @@
+package main
+
+import (
+	"fmt"
+	"io"
+)
+
+func init() {
+	register(&Cmd{
+		Name:  "checks",
+		Short: "list the registered checks: id, rule, inputs",
+		Usage: "h7 checks",
+		Help: `
+Lists every check with the rule it enforces, the globs of changed paths that select it (or "always").`,
+		Run: func(c *Ctx, pos []string) int { printChecks(c.Out); return ExitPass },
+	})
+}
+
+func printChecks(w io.Writer) {
+	for _, c := range checks { // kept sorted by registerCheck
+		sel := "always (" + c.AlwaysWhy + ")"
+		if !c.Always {
+			sel = fmt.Sprint(c.Inputs)
+		}
+		xfp(w, "%-13s %s\n  rule %s; selected by %s\n", c.ID, c.Short, c.Rule, sel)
+	}
+}

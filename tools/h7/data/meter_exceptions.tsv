@@ -1,0 +1,3 @@
+# tools/h7/data/meter_exceptions.tsv - HaloCeHD-v2 exception list for the h7 check "meter".
+# path<TAB>class<TAB>sites: rdtsc / rdpmc / wrmsr sites outside the profiling module.
+src/core/core.h	clock	1

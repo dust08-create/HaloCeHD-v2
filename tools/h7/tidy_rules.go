@@ -1,0 +1,670 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// h7 tidy's rules (#788). The table is data/tidy.tsv; the never-touched list below is code, so a table
+// typo cannot expose a key file, the BIOS, the game folder or a link target.
+
+type tidyRule struct {
+	Kind, Folder, Mode, Pattern, Skip string
+	MaxMB                             int64
+	AgeDays, Keep                     int
+}
+
+func (r tidyRule) maxAge() time.Duration { return time.Duration(r.AgeDays) * 24 * time.Hour }
+
+func parseTidyRules(b []byte) ([]tidyRule, error) {
+	var out []tidyRule
+	for i, ln := range dataLines(string(b), nil, false) {
+		if i == 0 {
+			continue
+		}
+		p := strings.Split(ln.text, "\t")
+		if len(p) < 9 {
+			return nil, xef("tidy.tsv line %d: want 9 tab-separated columns, got %d", ln.no, len(p))
+		}
+		var nums [3]int64
+		for j, s := range p[5:8] {
+			if s != "-" && s != "" {
+				n, err := strconv.ParseInt(s, 10, 64)
+				if err != nil {
+					return nil, xef("tidy.tsv line %d: a number column is not a number", ln.no)
+				}
+				nums[j] = n
+			}
+		}
+		out = append(out, tidyRule{p[0], p[1], p[2], p[3], p[4], nums[0], int(nums[1]), int(nums[2])})
+	}
+	return out, nil
+}
+
+// tidyNever are root names tidy never moves; tidyProtected adds key/token/BIOS names; sweep tests every name inside a folder unit too, so a folder holding one is listed, never moved.
+var tidyNever = map[string]bool{"agents.md": true, "pm.md": true, "claude.md": true, "halo 720p": true, "halocehd": true, "xboxbios.bin": true, "agent": true,
+	"archive": true, "ghidra": true, "oxos": true, "restore": true, "sdk docs": true, "telemetry": true, "toolchain": true,
+	"wt": true, ".agents": true, ".claude": true, ".git": true}
+
+func tidyProtected(name string) bool {
+	n := strings.ToLower(name)
+	return tidyNever[n] || slices.ContainsFunc([]string{"key", "token", "secret", "password", "credential", ".pem", ".pfx", ".env", "xboxbios"}, func(w string) bool {
+		return strings.Contains(n, w)
+	})
+}
+
+func matchAny(globs, name string) bool {
+	if globs == "" || globs == "-" {
+		return false
+	}
+	ln := strings.ToLower(name)
+	return slices.ContainsFunc(strings.Split(globs, "|"), func(g string) bool {
+		ok, _ := path.Match(strings.ToLower(g), ln)
+		return ok
+	})
+}
+
+type tidyAct struct {
+	Kind, Verb, Path, Why string
+	Size                  int64
+}
+
+// Verbs: trash, remove, rotate, expire (done, or would be in a dry run); keep (left on purpose, Why says why);
+// busy (a process has it open or the move failed).
+type tidy struct {
+	Project, Repo, GateDir string
+	Now                    time.Time
+	Dry                    bool
+	Rules                  []tidyRule
+	Ticket                 func(ctx context.Context, n int) (string, error)
+	Cwd                    string
+
+	mu   sync.Mutex
+	Acts []tidyAct
+}
+
+func (t *tidy) add(a tidyAct) {
+	t.mu.Lock()
+	t.Acts = append(t.Acts, a)
+	t.mu.Unlock()
+}
+
+func norm(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		p = a
+	}
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+}
+
+func (t *tidy) holdsCwd(p string) bool {
+	if t.Cwd == "" {
+		return false
+	}
+	c, q := norm(t.Cwd), norm(p)
+	return c == q || strings.HasPrefix(c, q+"/")
+}
+
+func (t *tidy) folder(f string) string {
+	if s, ok := strings.CutPrefix(f, "repo:"); ok {
+		return filepath.Join(t.Repo, s)
+	}
+	if s, ok := strings.CutPrefix(f, "agent:"); ok {
+		return filepath.Join(t.Project, "agent", s)
+	}
+	return map[string]string{
+		"root:":  t.Project,
+		"wt:":    filepath.Join(t.Project, "wt"),
+		"gate:":  t.GateDir,
+		"trash:": trashDir(t.Project),
+	}[f]
+}
+
+func (t *tidy) rel(p string) string {
+	if r, err := filepath.Rel(t.Project, p); err == nil && !strings.HasPrefix(r, "..") {
+		return filepath.ToSlash(r)
+	}
+	if t.GateDir != "" {
+		if r, err := filepath.Rel(t.GateDir, p); err == nil && !strings.HasPrefix(r, "..") {
+			return "gate-cache/" + filepath.ToSlash(r)
+		}
+	}
+	return filepath.Base(p)
+}
+
+type treeInfo struct {
+	Size   int64
+	Newest time.Time
+	Link   string // first link found, relative; "" when none
+	Git    string // first nested .git (a checkout inside), relative; "" when none
+	Prot   string // first key/token/BIOS file inside (tidyProtected), relative; "" when none
+}
+
+// walkInfo measures a tree without following links. allowLink names a link that is expected (re/export).
+func walkInfo(ctx context.Context, root string, allowLink string) treeInfo {
+	var ti treeInfo
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if fi.ModTime().After(ti.Newest) {
+			ti.Newest = fi.ModTime()
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if rel != "." {
+			if ti.Git == "" && d.Name() == ".git" {
+				ti.Git = rel
+			}
+			if ti.Prot == "" && tidyProtected(d.Name()) {
+				ti.Prot = rel
+			}
+		}
+		if isLink(fi.Mode()) {
+			if ti.Link == "" && rel != allowLink {
+				ti.Link = rel
+			}
+			return nil
+		}
+		if !fi.IsDir() {
+			ti.Size += fi.Size()
+		}
+		return nil
+	})
+	return ti
+}
+
+func isCheckout(p string) bool {
+	_, err := os.Lstat(filepath.Join(p, ".git"))
+	return err == nil
+}
+
+// untrackedTop names the top-level entries of the main checkout that git lists as untracked and not ignored
+// (bugs_pta1/, gate/, a file named =1800): files nobody added. Tracked and git-ignored paths are never in it.
+func (t *tidy) untrackedTop(ctx context.Context) map[string]bool {
+	m := map[string]bool{}
+	o, err := gitIn(ctx, t.Repo, "-c", "core.quotepath=off", "status", "--porcelain", "--untracked-files=normal")
+	if err != nil {
+		return m
+	}
+	for _, l := range strings.Split(normNL(string(o)), "\n") {
+		if !strings.HasPrefix(l, "?? ") {
+			continue
+		}
+		n := strings.Trim(strings.TrimPrefix(l, "?? "), `"`)
+		if !strings.Contains(strings.TrimSuffix(n, "/"), "/") {
+			m[strings.TrimSuffix(n, "/")] = true
+		}
+	}
+	return m
+}
+
+func (t *tidy) act(kind, verb, p, why string, size int64) {
+	t.add(tidyAct{kind, verb, t.rel(p), why, size})
+}
+
+func (t *tidy) entries(r tidyRule) (string, []os.DirEntry) {
+	dir := t.folder(r.Folder)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return dir, nil
+	}
+	return dir, ents
+}
+
+// sweep handles the any/files/dirs/untracked modes: age, then size, never the newest keep_newest. A folder that holds a
+// checkout (.git) or a key/token/BIOS file anywhere inside is listed (keep), never moved. In untracked mode only
+// names on the table's pattern list act; any other untracked name is only listed.
+func (t *tidy) sweep(ctx context.Context, r tidyRule, only map[string]bool) {
+	dir, ents := t.entries(r)
+	if ents == nil {
+		return
+	}
+	type unit struct {
+		p    string
+		size int64
+		mt   time.Time
+	}
+	var us []unit
+	for _, e := range ents {
+		if ctx.Err() != nil {
+			return
+		}
+		name, p := e.Name(), filepath.Join(dir, e.Name())
+		if only != nil && !only[name] {
+			continue
+		}
+		if name == ".h7tidy.lock" {
+			continue
+		}
+		if strings.Contains(name, ".h7tidy") {
+			t.act(r.Kind, "keep", p, "LEFTOVER of an interrupted tidy: rename it back by hand (drop the .h7tidy-... suffix) or delete it", 0)
+			continue
+		}
+		if tidyProtected(name) {
+			continue
+		}
+		if only != nil && !matchAny(r.Pattern, name) {
+			t.act(r.Kind, "keep", p, "untracked, not on the stray list in tidy.tsv: listed only", 0)
+			continue
+		}
+		if !matchAny(r.Pattern, name) || matchAny(r.Skip, name) {
+			continue
+		}
+		fi, err := os.Lstat(p)
+		if err != nil || isLink(fi.Mode()) {
+			continue
+		}
+		if (r.Mode == "files" && fi.IsDir()) || (r.Mode == "dirs" && !fi.IsDir()) {
+			continue
+		}
+		if fi.IsDir() {
+			if isCheckout(p) || t.holdsCwd(p) {
+				continue
+			}
+			if _, err := os.Lstat(filepath.Join(p, "keep")); err == nil {
+				continue
+			}
+			ti := walkInfo(ctx, p, "")
+			if ti.Git != "" || ti.Prot != "" {
+				what := "holds a checkout (" + ti.Git + ")"
+				if ti.Git == "" {
+					what = "holds a key/token/BIOS file (" + ti.Prot + ")"
+				}
+				t.act(r.Kind, "keep", p, what+": listed, never moved", ti.Size)
+				continue
+			}
+			if ti.Newest.IsZero() {
+				ti.Newest = fi.ModTime()
+			}
+			us = append(us, unit{p, ti.Size, ti.Newest})
+		} else {
+			us = append(us, unit{p, fi.Size(), fi.ModTime()})
+		}
+	}
+	slices.SortFunc(us, func(a, b unit) int { return b.mt.Compare(a.mt) })
+	why := make([]string, len(us))
+	var rest int64
+	for i, u := range us {
+		if i >= r.Keep && r.AgeDays > 0 && t.Now.Sub(u.mt) >= r.maxAge() {
+			why[i] = xsp("untouched %d days", int(t.Now.Sub(u.mt).Hours()/24))
+		} else {
+			rest += u.size
+		}
+	}
+	if r.MaxMB > 0 {
+		for i := len(us) - 1; i >= r.Keep && rest > r.MaxMB<<20; i-- {
+			if why[i] == "" {
+				why[i] = xsp("folder over %d MB", r.MaxMB)
+				rest -= us[i].size
+			}
+		}
+	}
+	for i, u := range us {
+		if why[i] != "" {
+			t.discard(r.Kind, u.p, why[i], u.size)
+		}
+	}
+}
+
+func (t *tidy) discard(kind, p, why string, size int64) {
+	if !t.Dry {
+		if _, err := trashMove(t.Project, t.Now, p, kind, size); err != nil {
+			t.act(kind, "busy", p, "not moved (in use?): "+shortErr(err), size)
+			return
+		}
+	}
+	t.act(kind, "trash", p, why, size)
+}
+
+func shortErr(err error) string {
+	s := err.Error()
+	if len(s) > 120 {
+		s = s[:120]
+	}
+	return s
+}
+
+type gitWT struct {
+	Path, Branch string
+	Locked       bool
+}
+
+func (t *tidy) worktreeList(ctx context.Context) map[string]gitWT {
+	m := map[string]gitWT{}
+	o, err := gitIn(ctx, t.Repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return m
+	}
+	var cur gitWT
+	flush := func() {
+		if cur.Path != "" {
+			m[norm(cur.Path)] = cur
+		}
+		cur = gitWT{}
+	}
+	for _, l := range strings.Split(normNL(string(o)), "\n") {
+		if l == "" {
+			flush()
+		} else if s, ok := strings.CutPrefix(l, "worktree "); ok {
+			cur.Path = s
+		} else if s, ok := strings.CutPrefix(l, "branch "); ok {
+			cur.Branch = strings.TrimPrefix(s, "refs/heads/")
+		} else if strings.HasPrefix(l, "locked") {
+			cur.Locked = true
+		}
+	}
+	flush()
+	return m
+}
+
+var ticketRe = regexp.MustCompile(`^(?:task/)?(\d+)`)
+
+// probeRename tells whether a process has something open inside dir: Windows refuses to rename a folder then.
+func probeRename(dir string) error {
+	tmp := dir + ".h7tidy-probe"
+	if err := os.Rename(dir, tmp); err != nil {
+		return err
+	}
+	var err error
+	for i := 0; i < 20; i++ {
+		if err = os.Rename(tmp, dir); err == nil {
+			return nil
+		}
+		<-clk.After(100 * time.Millisecond)
+	}
+	return xef("PROBE LEFT %s: rename it back to %s by hand (%v)", tmp, dir, err)
+}
+
+func (t *tidy) iterWorkDirs(ctx context.Context, r tidyRule, leftoverMsg string, fn func(p string, fi fs.FileInfo, known map[string]gitWT)) {
+	dir, ents := t.entries(r)
+	if ents == nil {
+		return
+	}
+	known := t.worktreeList(ctx)
+	for _, e := range ents {
+		p := filepath.Join(dir, e.Name())
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.IsDir() || isLink(fi.Mode()) || ctx.Err() != nil {
+			continue
+		}
+		if strings.Contains(e.Name(), ".h7tidy") {
+			t.act(r.Kind, "keep", p, leftoverMsg, 0)
+			continue
+		}
+		fn(p, fi, known)
+	}
+}
+
+// worktrees: finished work folders. Order of tests: cheap ones first; the first failing one keeps the folder.
+func (t *tidy) worktrees(ctx context.Context, r tidyRule) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	t.iterWorkDirs(ctx, r, "LEFTOVER of an interrupted tidy: rename it back by hand (drop the .h7tidy-... suffix); its git link may be broken until then", func(p string, _ fs.FileInfo, known map[string]gitWT) {
+		if !isCheckout(p) {
+			t.act(r.Kind, "keep", p, "folder without its own .git: listed for the PM, never moved", 0)
+			return
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			t.oneWorktree(ctx, r, p, known)
+		}()
+	})
+	wg.Wait()
+}
+
+func (t *tidy) oneWorktree(ctx context.Context, r tidyRule, p string, known map[string]gitWT) {
+	keep := func(why string, size int64) { t.act(r.Kind, "keep", p, why, size) }
+	if ctx.Err() != nil {
+		return
+	}
+	w, ok := known[norm(p)]
+	switch {
+	case !ok:
+		keep("not a work folder of HaloCeHD", 0)
+		return
+	case w.Locked:
+		keep("locked", 0)
+		return
+	case t.holdsCwd(p):
+		keep("the running tidy is inside it", 0)
+		return
+	}
+	m := ticketRe.FindStringSubmatch(w.Branch)
+	if m == nil {
+		m = ticketRe.FindStringSubmatch(filepath.Base(p))
+	}
+	if m == nil {
+		keep("no ticket number in the branch or folder name", 0)
+		return
+	}
+	n, _ := strconv.Atoi(m[1])
+	st, terr := t.Ticket(ctx, n)
+	tk := xsp("ticket #%d is %s", n, strings.ToLower(st))
+	if terr != nil {
+		tk = xsp("ticket #%d state unknown", n)
+	}
+	if _, err := gitIn(ctx, p, "merge-base", "--is-ancestor", "HEAD", "origin/main"); err != nil {
+		if ctx.Err() == nil {
+			keep("branch not merged into origin/main; "+tk, 0)
+		}
+		return
+	}
+	if terr != nil || st != "CLOSED" {
+		keep(tk, 0)
+		return
+	}
+	// links first: git status would look through a junction and list its target's files as ignored
+	ti := walkInfo(ctx, p, "re/export")
+	if ctx.Err() != nil {
+		return
+	}
+	if ti.Link != "" {
+		keep("holds a link ("+ti.Link+"): not followed, folder kept", ti.Size)
+		return
+	}
+	so, err := gitIn(ctx, p, "-c", "core.quotepath=off", "status", "--porcelain", "--untracked-files=all", "--ignored")
+	if err != nil {
+		keep("git status failed", 0)
+		return
+	}
+	changed, odd := 0, []string{}
+	for _, l := range strings.Split(normNL(string(so)), "\n") {
+		switch {
+		case l == "":
+		case !strings.HasPrefix(l, "!! "):
+			changed++
+		default:
+			ig := strings.TrimSuffix(strings.Trim(strings.TrimPrefix(l, "!! "), `"`), "/")
+			ok := matchAny(r.Skip, ig)
+			for _, part := range strings.Split(ig, "/") {
+				ok = ok || matchAny(r.Skip, part)
+			}
+			if !ok {
+				odd = append(odd, ig)
+			}
+		}
+	}
+	if changed > 0 {
+		keep(xsp("UNSAVED WORK: %d uncommitted or untracked paths", changed), 0)
+		return
+	}
+	if len(odd) > 0 {
+		// git-ignored files are the ones git cannot give back (a build, a capture): kept unless regenerable (the rule's skip list)
+		var sz int64
+		for _, o := range odd[:min(len(odd), 5)] {
+			sz += walkInfo(ctx, filepath.Join(p, filepath.FromSlash(o)), "").Size
+		}
+		keep(xsp("UNSAVED WORK: %d git-ignored paths not on the regenerable list (%s)", len(odd), strings.Join(odd[:min(len(odd), 3)], ", ")), sz)
+		return
+	}
+	br := "(detached HEAD)"
+	if w.Branch != "" {
+		br = "branch " + w.Branch
+	}
+	why := xsp("ticket #%d closed, %s merged, clean", n, br)
+	if !t.Dry {
+		if err := probeRename(p); err != nil {
+			t.act(r.Kind, "busy", p, "a process has it open: "+shortErr(err), ti.Size)
+			return
+		}
+		var buf bytes.Buffer
+		if wtRemove(ctx, &buf, p, false) != ExitPass {
+			t.act(r.Kind, "busy", p, "git refused: "+shortErr(xef("%s", strings.TrimSpace(buf.String()))), ti.Size)
+			return
+		}
+	}
+	t.act(r.Kind, "remove", p, why, ti.Size)
+}
+
+// gatewt: gate work folders older than the age, removed through git.
+func (t *tidy) gatewt(ctx context.Context, r tidyRule) {
+	removed := false
+	t.iterWorkDirs(ctx, r, "LEFTOVER of an interrupted tidy: rename it back by hand", func(p string, fi fs.FileInfo, known map[string]gitWT) {
+		ti := walkInfo(ctx, p, "")
+		if ti.Newest.IsZero() {
+			ti.Newest = fi.ModTime()
+		}
+		if t.Now.Sub(ti.Newest) < r.maxAge() {
+			return
+		}
+		if _, ok := known[norm(p)]; !ok {
+			t.act(r.Kind, "keep", p, "not registered with git: left for the PM", ti.Size)
+			return
+		}
+		if !t.Dry {
+			if err := probeRename(p); err != nil {
+				t.act(r.Kind, "busy", p, "a gate may be running in it", ti.Size)
+				return
+			}
+			if _, err := gitIn(ctx, t.Repo, "worktree", "remove", "--force", p); err != nil {
+				t.act(r.Kind, "busy", p, "git refused: "+shortErr(err), ti.Size)
+				return
+			}
+			removed = true
+		}
+		t.act(r.Kind, "remove", p, "gate work folder older than a day", ti.Size)
+	})
+	if removed {
+		gitIn(ctx, t.Repo, "worktree", "prune")
+	}
+}
+
+// rotate: one file, by size.
+func (t *tidy) rotate(r tidyRule) {
+	base := filepath.Join(t.folder(r.Folder), r.Pattern)
+	if _, err := os.Lstat(base + ".h7tidy-new"); err == nil {
+		t.act(r.Kind, "keep", base+".h7tidy-new", "LEFTOVER of an interrupted rotation: it holds the log; rename it to "+r.Pattern+".1 by hand", 0)
+		return
+	}
+	fi, err := os.Lstat(base)
+	if err != nil || isLink(fi.Mode()) || r.MaxMB <= 0 || fi.Size() <= r.MaxMB<<20 {
+		return
+	}
+	why := xsp("over %d MB", r.MaxMB)
+	if !t.Dry {
+		tmp := base + ".h7tidy-new"
+		busy := func(why string) { t.act(r.Kind, "busy", base, why, fi.Size()) }
+		if err := os.Rename(base, tmp); err != nil {
+			busy("a writer has it open: " + shortErr(err))
+			return
+		}
+		old := func(i int) string { return xsp("%s.%d", base, i) }
+		if _, err := os.Lstat(old(r.Keep)); err == nil {
+			if _, err := trashMove(t.Project, t.Now, old(r.Keep), r.Kind, 0); err != nil {
+				os.Rename(tmp, base)
+				busy("old copy not moved: " + shortErr(err))
+				return
+			}
+		}
+		for i := r.Keep - 1; i >= 1; i-- {
+			if _, err := os.Lstat(old(i)); err == nil {
+				os.Rename(old(i), old(i+1))
+			}
+		}
+		if err := os.Rename(tmp, old(1)); err != nil {
+			os.Rename(tmp, base)
+			busy(shortErr(err))
+			return
+		}
+	}
+	t.act(r.Kind, "rotate", base, why, fi.Size())
+}
+
+// expire: the only permanent delete (D-proc-240): DATE folders of the trash past the age.
+func (t *tidy) expire(ctx context.Context, r tidyRule) {
+	dir, ents := t.entries(r)
+	if ents == nil {
+		return
+	}
+	for _, e := range ents {
+		d, err := time.ParseInLocation(trashDateFmt, e.Name(), time.Local)
+		p := filepath.Join(dir, e.Name())
+		if err != nil || !e.IsDir() || ctx.Err() != nil {
+			continue
+		}
+		if fi, err := os.Lstat(p); err != nil || isLink(fi.Mode()) {
+			continue
+		}
+		// age from the newest move recorded in the manifest (D-proc-240: 14 days in the trash, not from midnight of the
+		// folder's date); a folder with no manifest line counts from the end of its date
+		ref := d.Add(24 * time.Hour)
+		if its := readManifest(filepath.Join(p, manifestName)); len(its) > 0 {
+			ref = time.Time{}
+			for _, it := range its {
+				if at := time.Unix(it.At, 0); at.After(ref) {
+					ref = at
+				}
+			}
+		}
+		if t.Now.Sub(ref) < r.maxAge() {
+			continue
+		}
+		ti := walkInfo(ctx, p, "")
+		why := xsp("in the trash %d days", int(t.Now.Sub(ref).Hours()/24))
+		if !t.Dry {
+			if err := rmTree(p); err != nil {
+				t.act(r.Kind, "busy", p, "not deleted: "+shortErr(err), ti.Size)
+				continue
+			}
+		}
+		t.act(r.Kind, "expire", p, why, ti.Size)
+	}
+}
+
+func (t *tidy) run(ctx context.Context) {
+	for _, r := range t.Rules {
+		if ctx.Err() != nil {
+			return
+		}
+		switch r.Mode {
+		case "any", "files", "dirs":
+			t.sweep(ctx, r, nil)
+		case "untracked":
+			t.sweep(ctx, r, t.untrackedTop(ctx))
+		case "worktrees":
+			t.worktrees(ctx, r)
+		case "gatewt":
+			t.gatewt(ctx, r)
+		case "rotate":
+			t.rotate(r)
+		case "expire":
+			t.expire(ctx, r)
+		}
+	}
+}

@@ -1,0 +1,4 @@
+# key	value
+# Hook D3D Present call sites (0x7EF86 gameplay, 0xBC88D menus/loading) to beat hardware watchdog and tick dev link.
+rel32	0x7EF86:0x185670:h7_present_hook
+rel32	0xBC88D:0x185670:h7_present_hook

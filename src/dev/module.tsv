@@ -1,0 +1,14 @@
+# key	value
+when	TELEM
+# Per-TU int_only=1: XInput hooks and NIC RX DPC run without fxsave (cannot clobber Halo xmm0..7).
+file	dev_hooks.c	int_only=1
+file	dev_link.c	int_only=1
+skip	dv_mem.c
+skip	fsx.c
+skip	crumb.c
+skip	ep_wd.c
+skip	rl.c
+skip	xl/xl.c
+skip	xl/xw.c
+skip	xl/xq.c
+skip	xl/xs.c

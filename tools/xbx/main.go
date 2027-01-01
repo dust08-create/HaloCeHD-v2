@@ -1,0 +1,176 @@
+// xbx: the console driver. One binary, one file per command (cmd_*.go), each file
+// registers its name, arguments, help and run function. Go standard library only.
+package main
+
+import (
+	"flag"
+	"io"
+	"os"
+	"strings"
+	"time"
+)
+
+func main() { os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func realMain(args xss, out, errw io.Writer) int {
+	c := &Ctx{Out: out, Err: errw, Ticket: xenv("XBX_TICKET")}
+	rest, err := stripGlobals(c, args)
+	if err != nil {
+		xfp(errw, "xbx: %v\n(see: xbx --help)\n", err)
+		return ExitRefused
+	}
+	if c.Ticket != "" && !allDigits(c.Ticket) {
+		xfp(errw, "xbx: ticket %q must be digits, e.g. --ticket 625\n", c.Ticket)
+		return ExitRefused
+	}
+	if len(rest) == 0 || rest[0] == "--help" || rest[0] == "-h" || len(rest) == 1 && rest[0] == "help" {
+		printSurface(out)
+		return ExitOK
+	}
+	if rest[0] == "help" {
+		if rest[1] == "play" {
+			return printPlay(out, errw)
+		}
+		return printHelpFor(out, errw, rest[1:])
+	}
+	cmd, args2 := resolve(rest)
+	if cmd == nil {
+		return unknown(out, errw, rest)
+	}
+	fs := flag.NewFlagSet(cmd.Name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	run := cmd.Run
+	if cmd.Setup != nil {
+		run = cmd.Setup(fs)
+	}
+	pos, err := parseIntermixed(fs, args2)
+	if xis(err, flag.ErrHelp) {
+		printCmdHelp(out, cmd, fs)
+		return ExitOK
+	}
+	if err != nil {
+		xfp(errw, "xbx %s: %v\n(see: xbx %s --help)\n", cmd.Name, err, cmd.Name)
+		return ExitRefused
+	}
+	start := xnow()
+	code := run(c, pos)
+	if cmd.Name != "log" { // reading the log does not write to it
+		e := nowEntry(c.Ticket, cmd.Name, code, xsince(start), c.Detail)
+		if err := appendLog(e); err != nil {
+			xfp(errw, "xbx: warning: %v\n", err)
+		}
+	}
+	gcAfterCommand(errw, cmd.Name)
+	return code
+}
+
+// stripGlobals takes --ticket, --json, --timeout, --bind out of args (they may sit anywhere).
+func stripGlobals(c *Ctx, args xss) (xss, error) {
+	var rest xss
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, val, hasVal := xcut(strings.TrimLeft(a, "-"), "=")
+		if !xpre(a, "-") || a == "-" {
+			rest = append(rest, a)
+			continue
+		}
+		switch name {
+		case "json":
+			c.JSON = true
+			if hasVal && val == "false" {
+				c.JSON = false
+			}
+		case "ticket", "timeout", "bind":
+			if !hasVal {
+				if i+1 >= len(args) {
+					return nil, xef("--%s needs a value", name)
+				}
+				i++
+				val = args[i]
+			}
+			if name == "ticket" {
+				c.Ticket = xtpre(val, "#")
+			} else if name == "bind" {
+				c.Bind = val
+			} else {
+				d, err := time.ParseDuration(val)
+				if err != nil || d <= 0 {
+					return nil, xef("--timeout %q: want a duration like 20s", val)
+				}
+				c.Timeout = d
+			}
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return rest, nil
+}
+
+// resolve finds the command: a two-word name first ("seat take"), then one word.
+func resolve(rest xss) (*Cmd, xss) {
+	if len(rest) >= 2 {
+		if c, ok := registry[rest[0]+" "+rest[1]]; ok {
+			return c, rest[2:]
+		}
+	}
+	if c, ok := registry[rest[0]]; ok {
+		return c, rest[1:]
+	}
+	return nil, nil
+}
+
+func allDigits(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return r < '0' || r > '9' })
+}
+
+func unknown(out, errw io.Writer, rest xss) int {
+	var sub xss
+	for _, n := range sortedNames() {
+		if xpre(n, rest[0]+" ") {
+			sub = append(sub, n)
+		}
+	}
+	for _, a := range rest[1:] {
+		if len(sub) > 0 && (a == "--help" || a == "-h") {
+			xfp(out, "xbx %s: subcommands\n", rest[0])
+			for _, n := range sub {
+				xfp(out, "  %-14s %s\n", n, registry[n].Short)
+			}
+			xfp(out, "xbx %s SUB --help gives the details.\n", rest[0])
+			return ExitOK
+		}
+	}
+	if len(sub) > 0 {
+		xfp(errw, "xbx %s: pick one of: %s\n", rest[0], xjoin(sub, ", "))
+	} else {
+		xfp(errw, "xbx: unknown command %q (see: xbx --help)\n", xjoin(rest, " "))
+	}
+	return ExitRefused
+}
+
+func printHelpFor(out, errw io.Writer, rest xss) int {
+	cmd, _ := resolve(rest)
+	if cmd == nil {
+		return unknown(out, errw, append(append(xss{}, rest...), "--help"))
+	}
+	fs := flag.NewFlagSet(cmd.Name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if cmd.Setup != nil {
+		cmd.Setup(fs)
+	}
+	printCmdHelp(out, cmd, fs)
+	return ExitOK
+}
+
+func printCmdHelp(w io.Writer, cmd *Cmd, fs *flag.FlagSet) {
+	xfp(w, "%s\n\nUsage:\n  %s\n\n%s\n", cmd.Short, cmd.Usage, xtrim(cmd.Help))
+	n := 0
+	fs.VisitAll(func(*flag.Flag) { n++ })
+	if n > 0 {
+		xfp(w, "\nFlags:\n")
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
+	}
+	xfp(w, "\nGlobal flags: --ticket N, --json, --timeout D, --bind IP (the PC adapter address). Exit codes: 0 ok, 1 failed, 2 refused (nothing sent), 3 console down.\n")
+}

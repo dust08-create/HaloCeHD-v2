@@ -1,0 +1,4 @@
+# key	value
+when	PLAYTEST
+# Per-TU int_only=1: h7_present_hook runs inside pushal/pushfl without fxsave (cannot clobber Halo xmm0..7).
+file	watchdog.c	int_only=1

@@ -1,0 +1,16 @@
+{
+  "core": [
+    "src/core/*",
+    "src/recipe/*"
+  ],
+  "boot": [
+    "src/boot/*"
+  ],
+  "playtest": [
+    "src/playtest/*"
+  ],
+  "dev": [
+    "src/dev/*",
+    "src/dev/xl/*"
+  ]
+}
