@@ -198,7 +198,8 @@ XLF static u32 xq_grab(u32 mode, u32 tag, u32 id)
         mm_mapio_t mapio = (mm_mapio_t)kx_export(177u);
         mm_unmapio_t unmapio = (mm_unmapio_t)kx_export(183u);
         u32 map_sz = (pitch * h + 0xFFFu) & ~0xFFFu;
-        void *mapped = mapio ? mapio(sh[1] & 0x0FFFFFFFu, map_sz, 0x04u) : 0;
+        /* Read via NV2A's 0xF0000000 tiled framebuffer aperture (hardware-detiled WC view). */
+        void *mapped = mapio ? mapio(0xF0000000u | (sh[1] & 0x0FFFFFFFu), map_sz, 0x404u) : 0;
         if (!mapped) { GC_RELEASE(sf); return XQ_R_BB; }
         fb = (const u8 *)mapped;
         t1 = rdtsc32();
