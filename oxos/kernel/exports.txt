@@ -399,7 +399,7 @@ ordinal  name                                 convention  arg_bytes  kind   kern
 405      oxos_handle_rename                   cdecl       -          func   RenameFile
 406      oxos_title_launch                    cdecl       -          func   SwitchTitle
 407      oxos_console_reset                   cdecl       -          func   ResetConsole
-408      oxos_pad_state                       cdecl       -          func   xk::hardware::usb::GetPadState
+408      oxos_pad_state                       cdecl       -          func   GetPadState
 409      oxos_pad_report                      cdecl       -          func   AddPadReport
 413      oxos_trap_handler                    cdecl       -          func   SetTrapHandler
 414      oxos_bug_check_status                cdecl       -          func   ShowBugCheckStatus

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // IDE channel: interrupt, completion DPC, timeout timer, packet serialisation, bus-master DMA (spec/stock/04 §1, §5).
 #include <storage/storage.h>
 #include <diagnostics/diagnostics.h>
@@ -6,9 +7,7 @@
 #include <memory/memory.h>
 #include <hardware/ide/disk_stats.h>
 
-IDE_CHANNEL_OBJECT IdexChannelObject; // exported (ordinal 357), outside the namespace
-
-namespace xk::hardware::ide {
+IDE_CHANNEL_OBJECT IdexChannelObject; // exported (ordinal 357)
 
 static volatile UCHAR LastAtaStatus, LastBusMasterStatus; // at the last interrupt (diagnostics)
 
@@ -25,15 +24,15 @@ bool WaitForIdeStatus(UCHAR mask, UCHAR value, ULONG timeoutUs) {
 // --- Bus-master DMA
 
 // Physical region descriptor table: 33 entries cover 128 KB starting at any page offset. The bus master wants it in one 64 KB region: the link checks that
-// (tools/check_kernel_layout.py), so it needs no 512-byte alignment, whose padding in the resident data moved with every change before it. It is kept across
+// (tools/oxosbuild/layout.go), so it needs no 512-byte alignment, whose padding in the resident data moved with every change before it. It is kept across
 // quick reboots, as the reference keeps its table in a section of its own (spec/stock/29 §2): the bus master finishes a transfer that is in flight, reading
 // its next entries from here meanwhile; zeroed with the rest of the BSS, the table sent the rest of a read to physical address 0, over the page directory
 // (2026-11-25).
-struct IDE_PRD {
+typedef struct _IDE_PRD {
     ULONG Physical;
     ULONG Count; // bytes in bits 0-15 (0 = 64 KB), bit 31 = end of table
-};
-alignas(8) XK_PERSIST static IDE_PRD PrdTable[33];
+} IDE_PRD;
+_Alignas(8) XK_PERSIST static IDE_PRD PrdTable[33];
 
 volatile ULONG BadDmaPages; // diagnostics: transfers refused because a page was not valid RAM
 
@@ -44,10 +43,10 @@ static PVOID LockedDmaBuffer;
 static ULONG LockedDmaLength;
 
 // The pages of the last transfer back to the memory manager.
-void UnlockDmaBuffer() {
+static void UnlockDmaBuffer(void) {
     if (LockedDmaBuffer) {
         MmLockUnlockBufferPages(LockedDmaBuffer, LockedDmaLength, TRUE);
-        LockedDmaBuffer = nullptr;
+        LockedDmaBuffer = NULL;
     }
 }
 
@@ -63,16 +62,16 @@ static bool ProgramDmaPages(PVOID Buffer, ULONG Length) {
             return false;
         }
         ULONG phys = MmGetPhysicalAddress((PVOID)va);
-        if ((phys >> PAGE_SHIFT) > memory::HighestPhysicalPage || (phys & 1)) {
+        if ((phys >> PAGE_SHIFT) > HighestPhysicalPage || (phys & 1u)) {
             BadDmaPages = BadDmaPages + 1;
             XK_SERIAL("*** ide: DMA buffer %p -> physical %08lx is not RAM; transfer refused\n", (PVOID)va, phys);
             return false;
         }
-        ULONG piece = 0x1000 - (va & 0xFFF);
+        ULONG piece = 0x1000u - (va & 0xFFFu);
         if (piece > Length)
             piece = Length;
-        if (n && PrdTable[n - 1].Physical + (PrdTable[n - 1].Count & 0x1FFFF) == phys && ((phys ^ PrdTable[n - 1].Physical) & 0xFFFF0000) == 0 &&
-            (PrdTable[n - 1].Count & 0x1FFFF) + piece <= 0x10000) {
+        if (n && PrdTable[n - 1].Physical + (PrdTable[n - 1].Count & 0x1FFFFu) == phys && ((phys ^ PrdTable[n - 1].Physical) & 0xFFFF0000u) == 0 &&
+            (PrdTable[n - 1].Count & 0x1FFFFu) + piece <= 0x10000u) {
             PrdTable[n - 1].Count += piece;
         } else {
             if (n == 33)
@@ -85,10 +84,10 @@ static bool ProgramDmaPages(PVOID Buffer, ULONG Length) {
         Length -= piece;
     }
     for (ULONG i = 0; i < n; i++)
-        PrdTable[i].Count &= 0xFFFF; // 0x10000 encodes as 0
-    PrdTable[n - 1].Count |= 0x80000000;
+        PrdTable[i].Count &= 0xFFFFu; // 0x10000 encodes as 0
+    PrdTable[n - 1].Count |= 0x80000000u;
     outb(IDE_BM_COMMAND, 0);
-    outb(IDE_BM_STATUS, inb(IDE_BM_STATUS) | 6); // clear interrupt and error
+    outb(IDE_BM_STATUS, (UCHAR)(inb(IDE_BM_STATUS) | 6u)); // clear interrupt and error
     outl(IDE_BM_PRDT, IdexChannelObject.PhysicalRegionDescriptorTablePhysical);
     return true;
 }
@@ -105,7 +104,9 @@ bool ProgramIdeDma(PVOID Buffer, ULONG Length) {
     return false;
 }
 
-static BOOLEAN NTAPI IdeInterruptService(PKINTERRUPT, PVOID) {
+static BOOLEAN NTAPI IdeInterruptService(PKINTERRUPT Interrupt, PVOID ServiceContext) {
+    (void)Interrupt;
+    (void)ServiceContext;
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     XK_MARK("mark: IDE interrupt");
     if (!ch->ExpectingBusMasterInterrupt) {
@@ -113,19 +114,23 @@ static BOOLEAN NTAPI IdeInterruptService(PKINTERRUPT, PVOID) {
         return FALSE;
     }
     UCHAR bm = inb(IDE_BM_STATUS);
-    if (!(bm & 4))
+    if (!(bm & 4u))
         return FALSE;
     H720IrqTick = H720Now();
     outb(IDE_BM_COMMAND, 0);
-    outb(IDE_BM_STATUS, bm | 6);
+    outb(IDE_BM_STATUS, (UCHAR)(bm | 6u));
     LastBusMasterStatus = bm;
     LastAtaStatus = inb(IDE_STATUS);
     ch->ExpectingBusMasterInterrupt = FALSE;
-    KeInsertQueueDpc(&ch->FinishDpc, nullptr, nullptr);
+    KeInsertQueueDpc(&ch->FinishDpc, NULL, NULL);
     return TRUE;
 }
 
-static void NTAPI IdeFinishDpc(PKDPC, PVOID, PVOID, PVOID) {
+static void NTAPI IdeFinishDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
+    (void)Dpc;
+    (void)DeferredContext;
+    (void)SystemArgument1;
+    (void)SystemArgument2;
     XK_MARK("mark: IDE finish DPC");
     UnlockDmaBuffer(); // the chunk is done (or abandoned)
     if (IdexChannelObject.FinishIoRoutine)
@@ -133,7 +138,7 @@ static void NTAPI IdeFinishDpc(PKDPC, PVOID, PVOID, PVOID) {
 }
 
 // --- Resets (upstream 4ad1527b): non-blocking timer-polled reset (every 100 ms, up to 250 polls = 25 s).
-static BOOLEAN NTAPI PollChannelReset() {
+static BOOLEAN NTAPI PollChannelReset(void) {
     outb(IDE_DRIVE, 0xB0);
     UCHAR slave = inb(IDE_STATUS);
     outb(IDE_DRIVE, 0xA0);
@@ -141,7 +146,7 @@ static BOOLEAN NTAPI PollChannelReset() {
     return (DvdAbsentReason || !(slave & IDE_STATUS_BSY)) && (master & (IDE_STATUS_BSY | IDE_STATUS_DRDY)) == IDE_STATUS_DRDY;
 }
 
-static BOOLEAN NTAPI PollDvdReset() {
+static BOOLEAN NTAPI PollDvdReset(void) {
     outb(IDE_DRIVE, 0xB0);
     return !(inb(IDE_STATUS) & IDE_STATUS_BSY);
 }
@@ -178,7 +183,7 @@ void StartIdeReset(bool Dvd) {
 static void EndIdeReset(bool Back) {
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     bool wasChannel = ch->PollResetCompleteRoutine == PollChannelReset;
-    ch->PollResetCompleteRoutine = nullptr;
+    ch->PollResetCompleteRoutine = NULL;
     SetChannelTimer(1000);
     if (Back && wasChannel)
         H720LookAheadAfterReset(); // restore UDMA / look-ahead state after channel SRST (#790)
@@ -201,11 +206,15 @@ static void EndIdeReset(bool Back) {
 }
 
 // Once a second: a command that has not interrupted within Timeout seconds is abandoned. Every 100 ms while a reset is polled.
-static void NTAPI IdeTimerDpc(PKDPC, PVOID, PVOID, PVOID) {
+static void NTAPI IdeTimerDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
+    (void)Dpc;
+    (void)DeferredContext;
+    (void)SystemArgument1;
+    (void)SystemArgument2;
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     KIRQL old = KfRaiseIrql(ch->InterruptIrql);
     if (ch->PollResetCompleteRoutine) {
-        bool back = ch->PollResetCompleteRoutine();
+        bool back = ch->PollResetCompleteRoutine() != 0;
         KfLowerIrql(old);
         if (back || --ch->Timeout == 0)
             EndIdeReset(back);
@@ -240,7 +249,7 @@ static void IdeStartIo(PIRP Irp) {
 }
 
 // Called at DISPATCH_LEVEL after an IRP finished.
-void NTAPI StartNextIdePacket() {
+void NTAPI StartNextIdePacket(void) {
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     if (ch->StartPacketBusy) {
         ch->StartPacketRequested = TRUE;
@@ -250,7 +259,7 @@ void NTAPI StartNextIdePacket() {
         ch->StartPacketRequested = FALSE;
         PKDEVICE_QUEUE_ENTRY e = KeRemoveDeviceQueue(&ch->DeviceQueue);
         if (!e) {
-            ch->CurrentIrp = nullptr;
+            ch->CurrentIrp = NULL;
             return;
         }
         IdeStartIo(CONTAINING_RECORD(e, IRP, Tail.Overlay.DeviceQueueEntry));
@@ -259,6 +268,7 @@ void NTAPI StartNextIdePacket() {
 
 // Both drives share one channel: requests from either device are serialised here.
 void NTAPI StartIdePacket(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    (void)DeviceObject;
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     XK_MARK("mark: IDE start packet");
     KIRQL old = KeRaiseIrqlToDpcLevel();
@@ -270,26 +280,24 @@ void NTAPI StartIdePacket(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     KfLowerIrql(old);
 }
 
-void InitIdeChannel() {
+void InitIdeChannel(void) {
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     ch->StartPacketRoutine = StartIdePacket;
     ch->StartNextPacketRoutine = StartNextIdePacket;
     KeInitializeDeviceQueue(&ch->DeviceQueue);
-    KeInitializeDpc(&ch->TimerDpc, IdeTimerDpc, nullptr);
+    KeInitializeDpc(&ch->TimerDpc, IdeTimerDpc, NULL);
     KeInitializeTimerEx(&ch->Timer, SynchronizationTimer);
     LARGE_INTEGER due;
     due.QuadPart = -1000 * 10000LL;
     KeSetTimerEx(&ch->Timer, due, 1000, &ch->TimerDpc);
-    KeInitializeDpc(&ch->FinishDpc, IdeFinishDpc, nullptr);
+    KeInitializeDpc(&ch->FinishDpc, IdeFinishDpc, NULL);
     outb(IDE_CONTROL, 0); // interrupts on
     ULONG vector = HalGetInterruptVector(14, &ch->InterruptIrql);
-    KeInitializeInterrupt(&ch->InterruptObject, IdeInterruptService, nullptr, vector, ch->InterruptIrql, Latched, FALSE);
+    KeInitializeInterrupt(&ch->InterruptObject, IdeInterruptService, NULL, vector, ch->InterruptIrql, Latched, FALSE);
     if (!KeConnectInterrupt(&ch->InterruptObject))
         KeBugCheckEx(0x2066B, (ULONG_PTR)(NTSTATUS)0xC0000001, 0, 0, 0);
     ch->PhysicalRegionDescriptorTablePhysical = MmGetPhysicalAddress(PrdTable);
     InitDisk();
     InitDvdDrive();
-    storage::InitVirtualDiscs();
+    InitVirtualDiscs();
 }
-
-} // namespace xk::hardware::ide

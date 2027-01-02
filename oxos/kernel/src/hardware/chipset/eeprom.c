@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // EEPROM (SMBus 0xA8): settings access (spec/stock/12); the encrypted security section is not read.
 #include <hardware/chipset/chipset.h>
 #include <io/io.h>
@@ -6,23 +7,23 @@
 #include <crypto/crypto.h>
 #include <titles/titles.h>
 
-// Exported variables: outside the namespace, with the names titles import.
+// Exported variables: with the names titles import.
 UCHAR XboxHDKey[16];     // never written: zero (D-arch-314)
 UCHAR XboxEEPROMKey[16]; // never written: zero (D-arch-314)
 
-namespace xk::hardware::chipset {
-
-constexpr UCHAR EEPROM_ADDRESS = 0xA8;
-constexpr ULONG REG_BINARY = 3, REG_DWORD = 4;
-constexpr NTSTATUS STATUS_OBJECT_NAME_NOT_FOUND_ = (NTSTATUS)0xC0000034;
-constexpr NTSTATUS STATUS_BUFFER_TOO_SMALL_ = (NTSTATUS)0xC0000023;
-constexpr NTSTATUS STATUS_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D;
-constexpr NTSTATUS STATUS_DEVICE_DATA_ERROR_ = (NTSTATUS)0xC000009C;
+#define EEPROM_ADDRESS ((UCHAR)0xA8)
+#define REG_BINARY ((ULONG)3)
+#define REG_DWORD ((ULONG)4)
+#define STATUS_OBJECT_NAME_NOT_FOUND_ ((NTSTATUS)0xC0000034)
+#define STATUS_BUFFER_TOO_SMALL_ ((NTSTATUS)0xC0000023)
+#define STATUS_INVALID_PARAMETER_ ((NTSTATUS)0xC000000D)
+#define STATUS_DEVICE_DATA_ERROR_ ((NTSTATUS)0xC000009C)
 
 // Setting descriptors {type, index, size, offset-in-section}; layout of the EEPROM format.
-struct EEPROM_SETTING {
+typedef struct _EEPROM_SETTING {
     UCHAR Type, Index, Size, Offset;
-};
+} EEPROM_SETTING;
+
 static const EEPROM_SETTING FactorySettings[] = { // section at 0x30, 0x30 bytes, index 0x100 + n
     {3, 0x00, 0x0C, 0x04}, {3, 0x01, 0x06, 0x10}, {3, 0x02, 0x10, 0x18}, {4, 0x03, 0x04, 0x28}, {3, 0xFF, 0x30, 0x00}};
 static const EEPROM_SETTING UserSettings[] = { // section at 0x60, 0x60 bytes, index < 0x100
@@ -36,19 +37,19 @@ static bool EepromValid;        // the shadow copy has been read
 static KEVENT EepromLock;       // one caller at a time
 static bool EepromLockReady;    // the lock's event is initialised
 
-static void LockEeprom() {
+static void LockEeprom(void) {
     if (!EepromLockReady) {
         KeInitializeEvent(&EepromLock, SynchronizationEvent, TRUE);
         EepromLockReady = true;
     }
-    core::WaitForObject(&EepromLock);
+    WaitForObject(&EepromLock);
 }
 
-static void UnlockEeprom() {
-    core::SignalEvent(&EepromLock);
+static void UnlockEeprom(void) {
+    SignalEvent(&EepromLock);
 }
 
-static NTSTATUS LoadEeprom() {
+static NTSTATUS LoadEeprom(void) {
     if (EepromValid)
         return STATUS_SUCCESS;
     for (ULONG i = 0; i < 256; i++) {
@@ -78,8 +79,11 @@ static ULONG EepromChecksum(const UCHAR *p, ULONG n) {
 static NTSTATUS WriteEeprom(ULONG offset, ULONG length, const UCHAR *data) {
 #if H720_PROBE1
     // The probe kernel refuses every EEPROM write (the shadow copy stays as read); callers get STATUS_ACCESS_DENIED, a status they already handle.
+    (void)offset;
+    (void)length;
+    (void)data;
     return (NTSTATUS)0xC0000022;
-#endif
+#else
     for (ULONG i = 0; i < length; i += 2) {
         ULONG word = data[i] | ((ULONG)data[i + 1] << 8);
         if (EepromValid && *(USHORT *)(EepromImage + offset + i) == word)
@@ -93,6 +97,7 @@ static NTSTATUS WriteEeprom(ULONG offset, ULONG length, const UCHAR *data) {
         KeStallExecutionProcessor(5000); // EEPROM write cycle
     }
     return STATUS_SUCCESS;
+#endif
 }
 
 static const EEPROM_SETTING *FindSetting(ULONG Index, ULONG *sectionOffset, ULONG *sectionSize) {
@@ -110,13 +115,13 @@ static const EEPROM_SETTING *FindSetting(ULONG Index, ULONG *sectionOffset, ULON
         *sectionSize = 0x30;
         Index -= 0x100;
     } else {
-        return nullptr;
+        return NULL;
     }
     for (ULONG i = 0; i < count; i++) {
         if (table[i].Index == Index)
             return &table[i];
     }
-    return nullptr;
+    return NULL;
 }
 
 XBAPI NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength) {
@@ -126,7 +131,7 @@ XBAPI NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PV
         if (ValueLength < 4)
             return STATUS_BUFFER_TOO_SMALL_;
         *Type = REG_DWORD;
-        *(PULONG)Value = titles::ConsoleGameRegion;
+        *(PULONG)Value = ConsoleGameRegion;
         return STATUS_SUCCESS;
     }
     if (ValueIndex == 0xFFFF || ValueIndex == 0xFFFE) { // the whole EEPROM / its encrypted section
@@ -149,7 +154,7 @@ XBAPI NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PV
         return STATUS_OBJECT_NAME_NOT_FOUND_;
     LockEeprom();
     NTSTATUS status = LoadEeprom();
-    if (NT_SUCCESS(status) && EepromChecksum(EepromImage + secOffset, secSize) != 0xFFFFFFFF)
+    if (NT_SUCCESS(status) && EepromChecksum(EepromImage + secOffset, secSize) != 0xFFFFFFFFu)
         status = STATUS_DEVICE_DATA_ERROR_;
     if (NT_SUCCESS(status)) {
         if (ValueLength < s->Size) {
@@ -167,6 +172,7 @@ XBAPI NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PV
 }
 
 XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOID Value, ULONG ValueLength) {
+    (void)Type;
     LockEeprom();
     NTSTATUS status;
     if (ValueIndex == 0xFFFF) {
@@ -177,7 +183,7 @@ XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOI
         return status;
     }
     ULONG secOffset, secSize;
-    const EEPROM_SETTING *s = ValueIndex < 0x100 ? FindSetting(ValueIndex, &secOffset, &secSize) : nullptr;
+    const EEPROM_SETTING *s = ValueIndex < 0x100 ? FindSetting(ValueIndex, &secOffset, &secSize) : NULL;
     if (!s) {
         UnlockEeprom();
         return STATUS_OBJECT_NAME_NOT_FOUND_;
@@ -190,7 +196,7 @@ XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOI
     status = LoadEeprom();
     if (NT_SUCCESS(status)) {
         memcpy(section, EepromImage + secOffset, secSize);
-        if (EepromChecksum(section, secSize) != 0xFFFFFFFF)
+        if (EepromChecksum(section, secSize) != 0xFFFFFFFFu)
             memset(section, 0, secSize); // a corrupt user section starts over
         memset(section + s->Offset, 0, s->Size);
         memcpy(section + s->Offset, Value, ValueLength);
@@ -203,7 +209,7 @@ XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOI
 }
 
 // The security section (0x00-0x2F: HD key, game region) is encrypted and OXOS holds no key (D-arch-314): it is not read. The game region keeps its default.
-void InitEeprom() {
+void InitEeprom(void) {
     LockEeprom();
     LoadEeprom();
     UnlockEeprom();
@@ -214,11 +220,11 @@ XBAPI NTSTATUS NTAPI ExReadWriteRefurbInfo(PULONG RefurbInfo, ULONG ValueLength,
     if (ValueLength != 16)
         return STATUS_INVALID_PARAMETER_;
     HANDLE h;
-    NTSTATUS status = io::OpenFile("\\Device\\Harddisk0\\partition0", (DoWrite ? GENERIC_WRITE : 0) | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, &h);
+    NTSTATUS status = OpenFile("\\Device\\Harddisk0\\partition0", (DoWrite ? GENERIC_WRITE : 0) | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, &h);
     if (!NT_SUCCESS(status))
         return status;
     IO_STATUS_BLOCK iosb;
-    auto sector = (PULONG)ExAllocatePoolWithTag(512, 'frxE');
+    PULONG sector = (PULONG)ExAllocatePoolWithTag(512, 'frxE');
     if (!sector) {
         NtClose(h);
         return (NTSTATUS)0xC000009A;
@@ -234,21 +240,19 @@ XBAPI NTSTATUS NTAPI ExReadWriteRefurbInfo(PULONG RefurbInfo, ULONG ValueLength,
     }
 #endif
     if (!DoWrite) {
-        status = NtReadFile(h, nullptr, nullptr, nullptr, &iosb, sector, 512, &offset);
+        status = NtReadFile(h, NULL, NULL, NULL, &iosb, sector, 512, &offset);
         if (NT_SUCCESS(status)) {
-            bool valid = sector[0] == 0x52465242;
+            bool valid = sector[0] == 0x52465242u;
             for (int i = 0; i < 4; i++)
                 RefurbInfo[i] = valid ? sector[i] : 0;
         }
     } else {
-        sector[0] = 0x52465242;
+        sector[0] = 0x52465242u;
         for (int i = 1; i < 4; i++)
             sector[i] = RefurbInfo[i];
-        status = NtWriteFile(h, nullptr, nullptr, nullptr, &iosb, sector, 512, &offset);
+        status = NtWriteFile(h, NULL, NULL, NULL, &iosb, sector, 512, &offset);
     }
     ExFreePool(sector);
     NtClose(h);
     return status;
 }
-
-} // namespace xk::hardware::chipset
