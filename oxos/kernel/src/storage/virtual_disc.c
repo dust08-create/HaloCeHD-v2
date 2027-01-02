@@ -113,8 +113,9 @@ static NTSTATUS VdReadFile(HANDLE File, ULONGLONG Offset, PVOID Buffer, ULONG Le
 // --- LZ4 blocks (CCI)
 
 // Shared single-source LZ4 block decoder used by both production .xkf_vdv Lz4Decode()
-// and dev-only resident XkLz4DecodeBench() (zero duplicated decoder logic).
-static inline bool Lz4DecodeCore(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
+// and dev-only resident XkLz4DecodeBench() (zero duplicated decoder logic; always_inline
+// guarantees XkLz4DecodeBench in resident .text never calls into reclaimed .xkf_vdv pages).
+static __attribute__((always_inline)) inline bool Lz4DecodeCore(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
     ULONG ip = 0, op = 0;
     while (ip < srcLen) {
         UCHAR token = src[ip++];

@@ -267,7 +267,10 @@ func TestKernelReceiptSchemaCompatibility(t *testing.T) {
 
 	cats := []KBenchCategoryResult{
 		{Category: "bulk_mem", BaseCyc: 10000, HeadCyc: 9700, DeltaBps: 309, NoiseBps: 12, Items: 12},
+		{Category: "alloc_mm", BaseCyc: 800, HeadCyc: 790, DeltaBps: 126, NoiseBps: 10, Items: 6},
 		{Category: "sched_sync", BaseCyc: 500, HeadCyc: 495, DeltaBps: 101, NoiseBps: 8, Items: 7},
+		{Category: "storage_fs_cci", BaseCyc: 2000, HeadCyc: 1960, DeltaBps: 204, NoiseBps: 15, Items: 8},
+		{Category: "hw_loader", BaseCyc: 600, HeadCyc: 594, DeltaBps: 101, NoiseBps: 8, Items: 4},
 	}
 	bank := ratchet.JudgeKernelBank(ratchet.KernelBankInput{
 		Categories:    kernelBankSamples(cats),
@@ -327,7 +330,7 @@ func TestKernelReceiptSchemaCompatibility(t *testing.T) {
 		t.Fatalf("unmarshal into h7 kernelReceipt: %v\n%s", err, raw)
 	}
 	if !got.OK || got.Mode != "ab" || got.BaseSHA != rec.BaseSHA || got.HeadSHA != rec.HeadSHA ||
-		got.BaseKeptBytes != 151552 || got.HeadKeptBytes != 147456 || len(got.Categories) != 2 {
+		got.BaseKeptBytes != 151552 || got.HeadKeptBytes != 147456 || len(got.Categories) != 5 {
 		t.Fatalf("h7 schema mismatch: %+v", got)
 	}
 	if got.Categories[0].Category != "bulk_mem" || got.Categories[0].BaseCyc != 10000 || got.Categories[0].HeadCyc != 9700 ||
