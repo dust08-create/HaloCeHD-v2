@@ -4,29 +4,30 @@
 #include <storage/disk_format.h>
 
 // What the cache needs to know about a volume's device (the reference's layout: device, length, sector size).
-struct FSCACHE_EXTENSION {
+typedef struct _FSCACHE_EXTENSION {
     PDEVICE_OBJECT TargetDeviceObject;
     LARGE_INTEGER PartitionLength;
     ULONG SectorSize;
-};
+} FSCACHE_EXTENSION;
 
 // The cache size (titles' exports).
-XBAPI ULONG NTAPI FscGetCacheSize();
+XBAPI ULONG NTAPI FscGetCacheSize(void);
 XBAPI NTSTATUS NTAPI FscSetCacheSize(ULONG NumberOfCachePages);
 
-struct OXOS_SECTOR_RUN; // oxos_sdk.h
-
+#ifdef __cplusplus
 namespace xk::filesystems {
+extern "C" {
+#endif
 
 // The cache partitions' formats from C:\OXOS\cache\oxos_cache_partitions.cache, on an exFAT disk (filesystems/hddfs/volume_exfat.cpp): at a cold boot,
 // boot-only.
-void ReadCachePartitions();
+void ReadCachePartitions(void);
 
-void InitCache();
+void InitCache(void);
 void HDDFSPublishAll(ULONG WaitMs);      // shutdown: publish every growing file's size (hddfs/volume.cpp, #790)
 void HDDFSLimitShared(ULONG CachePages);
-void HDDFSShrinkBegin();                 // before the cache shrinks: the file system's lock exclusive, so no reader holds a block and waits for a second
-void HDDFSShrinkEnd(ULONG CachePages);   // after it: the readers' limit follows the new size, then the lock is released // the file system's readers at once follow the cache's size (hddfs/volume.cpp, #790)
+void HDDFSShrinkBegin(void);             // before the cache shrinks: the file system's lock exclusive, so no reader holds a block and waits for a second
+void HDDFSShrinkEnd(ULONG CachePages);   // after it: the readers' limit follows the new size, then the lock is released
 // Map the block holding `offset` (read from the device if not cached); *buffer points at `offset` itself. Every map is matched by UnmapCacheBuffer,
 // WriteCacheBuffer or DiscardCacheBuffer.
 NTSTATUS MapCacheBuffer(FSCACHE_EXTENSION *ext, LONGLONG offset, BOOLEAN writable, PVOID *buffer);
@@ -41,30 +42,26 @@ ULONG *CachePte(ULONG ElementIndex);
 NTSTATUS CachedRead(FSCACHE_EXTENSION *ext, UCHAR fileFlags, LONGLONG offset, ULONG length, PVOID buffer, bool toEnd);
 
 // Mounting (filesystems/mount.cpp): the routines the I/O manager tries for a disk and for a CD-ROM, registered at start-up.
-void InitFileSystems();
+void InitFileSystems(void);
 
 // The file systems' set-up and mount routines (filesystems/hddfs/volume.cpp, filesystems/raw.cpp, udf.cpp, xdvdfs.cpp).
-void HDDFSInitialize();
+void HDDFSInitialize(void);
 NTSTATUS RawMountVolume(PDEVICE_OBJECT TargetDevice);
 NTSTATUS UdfMountVolume(PDEVICE_OBJECT TargetDevice);
 NTSTATUS XdvdfsMountVolume(PDEVICE_OBJECT TargetDevice);
 
 // The title's D: folder on the hard disk (filesystems/hddfs/dispatch.cpp, spec/oxos_internal/25 §2): remembered before the title starts, so that D: reports a
 // DVD's 2048-byte sectors.
-void HDDFSRememberTitleFolder();
+void HDDFSRememberTitleFolder(void);
 // The title deleted \??\D: (to link it elsewhere): the folder reports the disk's own sector size again.
-void HDDFSForgetTitleFolder();
+void HDDFSForgetTitleFolder(void);
 // Export 415, oxos_file_sectors (spec/oxos_internal/53 §8.2): an open file's runs of absolute sectors on the hard disk (OXOS_SECTOR_RUN, oxos_sdk.h).
-NTSTATUS GetFileSectors(HANDLE File, ::OXOS_SECTOR_RUN *Runs, ULONG MaxRuns, ULONG *Count);
+NTSTATUS GetFileSectors(HANDLE File, OXOS_SECTOR_RUN *Runs, ULONG MaxRuns, ULONG *Count);
 // [storage] show_exfat_as_fatx = yes (read at a cold boot): an exFAT volume names its file system "FATX", not "exFAT" (spec/oxos_internal/05 §3.1).
 extern XK_PERSIST bool ExfatShownAsFatx;
 
-} // namespace xk::filesystems
-
 // --- Formatting an exFAT volume (filesystems/hddfs/format_exfat.cpp; spec/oxos_internal/30): the disk format
 // (storage/disk_format.cpp) calls it with the types of storage/disk_format.h.
-
-namespace xk::filesystems {
 
 // An exFAT volume of Sectors sectors at disk sector Start: 32 KB clusters below 32 GB, else 128 KB; its root holds the folders C E F X Y Z OXOS and, when File
 // is given, that file. Timestamp is an exFAT timestamp (EXFATTimestamp) for the folders and the file.
@@ -74,4 +71,7 @@ NTSTATUS EXFATFormatVolume(ULONGLONG Start, ULONGLONG Sectors, ULONG Serial, ULO
 // exFAT timestamp: year (1980-2107), month, day, hour, minute, second.
 ULONG EXFATTimestamp(ULONG Year, ULONG Month, ULONG Day, ULONG Hour, ULONG Minute, ULONG Second);
 
+#ifdef __cplusplus
+} // extern "C"
 } // namespace xk::filesystems
+#endif

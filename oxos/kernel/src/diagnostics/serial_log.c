@@ -1,9 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Debug serial log (spec/oxos_internal/03_debug_serial.md).
 #include <diagnostics/diagnostics.h>
 #include <arch/arch.h>
 #include <hardware/chipset/serial.h>
 #include <runtime/runtime.h>
-
-namespace xk::diagnostics {
 
 #if XK_DEBUG_SERIAL
 char DebugLog[256];
@@ -14,7 +14,7 @@ static void WriteLogText(const char *Text, ULONG Length) {
     for (ULONG i = 0; i < Length; i++)
         DebugLog[(DebugLogPosition + i) % sizeof(DebugLog)] = Text[i];
     DebugLogPosition = DebugLogPosition + Length;
-    hardware::chipset::WriteSerial(Text, Length);
+    WriteSerial(Text, Length);
     restore_flags(flags);
 }
 
@@ -27,8 +27,8 @@ void LogLineArgs(const char *Format, __builtin_va_list Args) {
     char line[256];
     int length = vsnprintf(line, sizeof(line), Format, Args);
     if (length < 0 || length >= (int)sizeof(line))
-        length = sizeof(line) - 1;
-    WriteLogText(line, length);
+        length = (int)sizeof(line) - 1;
+    WriteLogText(line, (ULONG)length);
 }
 
 void LogLine(const char *Format, ...) {
@@ -38,8 +38,12 @@ void LogLine(const char *Format, ...) {
     __builtin_va_end(args);
 }
 #else
-void LogLineArgs(const char *, __builtin_va_list) {}
-void LogLine(const char *, ...) {}
-#endif
+void LogLineArgs(const char *Format, __builtin_va_list Args) {
+    (void)Format;
+    (void)Args;
+}
 
-} // namespace xk::diagnostics
+void LogLine(const char *Format, ...) {
+    (void)Format;
+}
+#endif

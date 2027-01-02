@@ -182,7 +182,7 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
     if ((Frame->Vector == 14 || Frame->Vector == 1) && handler && handler(reinterpret_cast<OXOS_TRAP_FRAME *>(Frame), TrapContext))
         return; // trap handler took it
     // A page fault in the S-list pop's read of an entry another thread popped and freed meanwhile: the pop starts over (spec/stock/14, "Page faults").
-    if (Frame->Vector == 14 && KiRestartSListPop(Frame->Eip, Frame->EFlags & 0x200))
+    if (Frame->Vector == 14 && KiRestartSListPop(&Frame->Eip, (Frame->EFlags & 0x200) != 0))
         return;
     // A page fault with interrupts off or at DISPATCH_LEVEL and above is no exception a handler may catch: bug check 0x0A (IRQL_NOT_LESS_OR_EQUAL) with the
     // address, 0xFF or the IRQL, the write bit and the instruction, as on the stock kernel (spec/stock/14, "Page faults"). Not during a bug check.

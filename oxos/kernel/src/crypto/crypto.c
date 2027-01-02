@@ -1,15 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Xc crypto services: SHA-1, HMAC-SHA1, RC4 (public algorithms; the caller-visible contexts are opaque buffers: 116 bytes for SHA, 258 for RC4).
 #include <crypto/crypto.h>
 #include <runtime/runtime.h>
 
-namespace xk::crypto {
-
-struct XC_SHA_CONTEXT {
+typedef struct _XC_SHA_CONTEXT {
     ULONG State[5];
     ULONG CountLow, CountHigh; // bytes
     UCHAR Buffer[64];
-};
-static_assert(sizeof(XC_SHA_CONTEXT) <= 116);
+} XC_SHA_CONTEXT;
+XK_STATIC_ASSERT(sizeof(XC_SHA_CONTEXT) <= 116, "XC_SHA_CONTEXT fits in 116 bytes");
 
 static ULONG Rol(ULONG x, int n) {
     return (x << n) | (x >> (32 - n));
@@ -26,16 +25,16 @@ static void SHABlock(ULONG *s, const UCHAR *p) {
         ULONG f, k;
         if (i < 20) {
             f = (b & c) | (~b & d);
-            k = 0x5A827999;
+            k = 0x5A827999u;
         } else if (i < 40) {
             f = b ^ c ^ d;
-            k = 0x6ED9EBA1;
+            k = 0x6ED9EBA1u;
         } else if (i < 60) {
             f = (b & c) | (b & d) | (c & d);
-            k = 0x8F1BBCDC;
+            k = 0x8F1BBCDCu;
         } else {
             f = b ^ c ^ d;
-            k = 0xCA62C1D6;
+            k = 0xCA62C1D6u;
         }
         ULONG t = Rol(a, 5) + f + e + k + w[i];
         e = d;
@@ -52,15 +51,15 @@ static void SHABlock(ULONG *s, const UCHAR *p) {
 }
 
 void NTAPI InitSHA(PUCHAR pbSHAContext) {
-    auto c = (XC_SHA_CONTEXT *)pbSHAContext;
-    static const ULONG init[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+    XC_SHA_CONTEXT *c = (XC_SHA_CONTEXT *)pbSHAContext;
+    static const ULONG init[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
     for (int i = 0; i < 5; i++)
         c->State[i] = init[i];
     c->CountLow = c->CountHigh = 0;
 }
 
 void NTAPI UpdateSHA(PUCHAR pbSHAContext, const UCHAR *pbInput, ULONG dwInputLength) {
-    auto c = (XC_SHA_CONTEXT *)pbSHAContext;
+    XC_SHA_CONTEXT *c = (XC_SHA_CONTEXT *)pbSHAContext;
     ULONG used = c->CountLow & 63;
     ULONG low = c->CountLow + dwInputLength;
     if (low < c->CountLow)
@@ -80,7 +79,7 @@ void NTAPI UpdateSHA(PUCHAR pbSHAContext, const UCHAR *pbInput, ULONG dwInputLen
 }
 
 void NTAPI FinishSHA(PUCHAR pbSHAContext, PUCHAR pbDigest) {
-    auto c = (XC_SHA_CONTEXT *)pbSHAContext;
+    XC_SHA_CONTEXT *c = (XC_SHA_CONTEXT *)pbSHAContext;
     ULONG bitsHigh = (c->CountHigh << 3) | (c->CountLow >> 29), bitsLow = c->CountLow << 3;
     static const UCHAR pad[64] = {0x80};
     ULONG used = c->CountLow & 63;
@@ -97,7 +96,7 @@ void NTAPI FinishSHA(PUCHAR pbSHAContext, PUCHAR pbDigest) {
 // HMAC-SHA1 over the concatenation of two inputs (either may be empty).
 void NTAPI ComputeHMAC(const UCHAR *pbKeyMaterial, ULONG cbKeyMaterial, const UCHAR *pbData, ULONG cbData, const UCHAR *pbData2, ULONG cbData2,
                        PUCHAR HmacData) {
-    UCHAR key[64] = {}, ctx[116], inner[20];
+    UCHAR key[64] = {0}, ctx[116], inner[20];
     if (cbKeyMaterial > 64) {
         InitSHA(ctx);
         UpdateSHA(ctx, pbKeyMaterial, cbKeyMaterial);
@@ -107,7 +106,7 @@ void NTAPI ComputeHMAC(const UCHAR *pbKeyMaterial, ULONG cbKeyMaterial, const UC
     }
     UCHAR pad[64];
     for (int i = 0; i < 64; i++)
-        pad[i] = key[i] ^ 0x36;
+        pad[i] = (UCHAR)(key[i] ^ 0x36);
     InitSHA(ctx);
     UpdateSHA(ctx, pad, 64);
     if (cbData)
@@ -116,25 +115,25 @@ void NTAPI ComputeHMAC(const UCHAR *pbKeyMaterial, ULONG cbKeyMaterial, const UC
         UpdateSHA(ctx, pbData2, cbData2);
     FinishSHA(ctx, inner);
     for (int i = 0; i < 64; i++)
-        pad[i] = key[i] ^ 0x5C;
+        pad[i] = (UCHAR)(key[i] ^ 0x5C);
     InitSHA(ctx);
     UpdateSHA(ctx, pad, 64);
     UpdateSHA(ctx, inner, 20);
     FinishSHA(ctx, HmacData);
 }
 
-struct XC_RC4_STATE {
+typedef struct _XC_RC4_STATE {
     UCHAR S[256];
     UCHAR I, J;
-};
+} XC_RC4_STATE;
 
 void NTAPI InitRC4Key(PUCHAR pbKeyStruct, ULONG dwKeyLength, const UCHAR *pbKey) {
-    auto r = (XC_RC4_STATE *)pbKeyStruct;
+    XC_RC4_STATE *r = (XC_RC4_STATE *)pbKeyStruct;
     for (int i = 0; i < 256; i++)
         r->S[i] = (UCHAR)i;
     UCHAR j = 0;
     for (int i = 0; i < 256; i++) {
-        j = (UCHAR)(j + r->S[i] + pbKey[i % dwKeyLength]);
+        j = (UCHAR)(j + r->S[i] + pbKey[(ULONG)i % dwKeyLength]);
         UCHAR t = r->S[i];
         r->S[i] = r->S[j];
         r->S[j] = t;
@@ -143,7 +142,7 @@ void NTAPI InitRC4Key(PUCHAR pbKeyStruct, ULONG dwKeyLength, const UCHAR *pbKey)
 }
 
 void NTAPI CryptRC4(PUCHAR pbKeyStruct, ULONG dwInputLength, PUCHAR pbInput) {
-    auto r = (XC_RC4_STATE *)pbKeyStruct;
+    XC_RC4_STATE *r = (XC_RC4_STATE *)pbKeyStruct;
     UCHAR i = r->I, j = r->J;
     for (ULONG n = 0; n < dwInputLength; n++) {
         i = (UCHAR)(i + 1);
@@ -156,5 +155,3 @@ void NTAPI CryptRC4(PUCHAR pbKeyStruct, ULONG dwInputLength, PUCHAR pbInput) {
     r->I = i;
     r->J = j;
 }
-
-} // namespace xk::crypto

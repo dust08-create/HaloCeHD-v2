@@ -1,9 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // RTL critical sections and executive read/write locks (spec/stock/13). Their layouts, the Xbox ABI, are in runtime/runtime.h.
 #include <arch/arch.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
-
-namespace xk::runtime {
 
 // --- Critical sections: a synchronization event, an owner and a recursion count.
 
@@ -11,7 +10,7 @@ XBAPI void NTAPI RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSect
     KeInitializeEvent((PKEVENT)&CriticalSection->Synchronization, SynchronizationEvent, FALSE);
     CriticalSection->LockCount = -1;
     CriticalSection->RecursionCount = 0;
-    CriticalSection->OwningThread = nullptr;
+    CriticalSection->OwningThread = NULL;
 }
 
 XBAPI void NTAPI RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection) {
@@ -21,7 +20,7 @@ XBAPI void NTAPI RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection) 
             CriticalSection->RecursionCount++;
             return;
         }
-        core::WaitForObject(&CriticalSection->Synchronization);
+        WaitForObject(&CriticalSection->Synchronization);
     }
     CriticalSection->OwningThread = self;
     CriticalSection->RecursionCount = 1;
@@ -32,7 +31,7 @@ XBAPI void NTAPI RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection) 
         __atomic_sub_fetch(&CriticalSection->LockCount, 1, __ATOMIC_SEQ_CST);
         return;
     }
-    CriticalSection->OwningThread = nullptr;
+    CriticalSection->OwningThread = NULL;
     if (__atomic_sub_fetch(&CriticalSection->LockCount, 1, __ATOMIC_SEQ_CST) >= 0)
         KeSetEvent((PKEVENT)&CriticalSection->Synchronization, 1, FALSE);
 }
@@ -79,7 +78,7 @@ XBAPI void NTAPI ExAcquireReadWriteLockExclusive(PERWLOCK ReadWriteLock) {
         ReadWriteLock->WritersWaitingCount++;
     restore_flags(flags);
     if (wait)
-        core::WaitForObject(&ReadWriteLock->WriterEvent);
+        WaitForObject(&ReadWriteLock->WriterEvent);
 }
 
 XBAPI void NTAPI ExAcquireReadWriteLockShared(PERWLOCK ReadWriteLock) {
@@ -92,7 +91,7 @@ XBAPI void NTAPI ExAcquireReadWriteLockShared(PERWLOCK ReadWriteLock) {
         ReadWriteLock->ReadersEntryCount++;
     restore_flags(flags);
     if (wait)
-        core::WaitForObject(&ReadWriteLock->ReaderSemaphore);
+        WaitForObject(&ReadWriteLock->ReaderSemaphore);
 }
 
 XBAPI void NTAPI ExReleaseReadWriteLock(PERWLOCK ReadWriteLock) {
@@ -108,7 +107,7 @@ XBAPI void NTAPI ExReleaseReadWriteLock(PERWLOCK ReadWriteLock) {
             ReadWriteLock->ReadersEntryCount = readers;
             ReadWriteLock->ReadersWaitingCount = 0;
             restore_flags(flags);
-            KeReleaseSemaphore(&ReadWriteLock->ReaderSemaphore, 1, readers, FALSE);
+            KeReleaseSemaphore(&ReadWriteLock->ReaderSemaphore, 1, (LONG)readers, FALSE);
             return;
         }
     } else if (--ReadWriteLock->ReadersEntryCount != 0) {
@@ -119,5 +118,3 @@ XBAPI void NTAPI ExReleaseReadWriteLock(PERWLOCK ReadWriteLock) {
     restore_flags(flags);
     KeSetEvent(&ReadWriteLock->WriterEvent, 1, FALSE);
 }
-
-} // namespace xk::runtime

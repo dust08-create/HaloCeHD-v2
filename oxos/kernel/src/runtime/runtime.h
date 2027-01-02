@@ -61,7 +61,7 @@ XBAPI PSINGLE_LIST_ENTRY FASTCALL InterlockedPopEntrySList(PSLIST_HEADER ListHea
 XBAPI PSINGLE_LIST_ENTRY FASTCALL InterlockedFlushSList(PSLIST_HEADER ListHead);
 // A page fault at Eip (with interrupts on at the fault, InterruptsOn) that is the pop's read of the first entry's Next: Eip moves back to the pop's header read
 // and true is returned, so the trap returns and the pop starts over (spec/stock/14, "Page faults"). The trap handler, and the host tests' fault handler, ask.
-XBAPI bool KiRestartSListPop(ULONG &Eip, bool InterruptsOn);
+XBAPI bool KiRestartSListPop(ULONG *Eip, bool InterruptsOn);
 
 // --- Strings (string.cpp, runtime.cpp). Object names are ANSI counted strings on the Xbox.
 
@@ -92,9 +92,9 @@ XBAPI NTSTATUS NTAPI RtlUnicodeToMultiByteN(PCHAR MultiByteString, ULONG MaxByte
 
 XBAPI NTSTATUS NTAPI RtlCharToInteger(PCSZ String, ULONG Base, PULONG Value);
 // Access masks (runtime.cpp): the generic rights an object type maps to its specific ones.
-struct GENERIC_MAPPING {
+typedef struct _GENERIC_MAPPING {
     ULONG GenericRead, GenericWrite, GenericExecute, GenericAll;
-};
+} GENERIC_MAPPING;
 XBAPI void NTAPI RtlMapGenericMask(PULONG AccessMask, const GENERIC_MAPPING *GenericMapping);
 
 XBAPI CHAR NTAPI RtlLowerChar(CHAR Character);

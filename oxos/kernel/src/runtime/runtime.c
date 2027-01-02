@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Runtime exports: interlocked operations, S-lists, memory/integer helpers, ANSI/Unicode strings and conversions, port buffers (spec/stock/13). Semantics
 // follow the documented NT runtime; Xbox strings are ANSI, Unicode is UTF-16 with a Latin-1 multibyte mapping.
 #include <runtime/runtime.h>
@@ -5,8 +6,6 @@
 #include <objects/objects.h>
 #include <hardware/chipset/chipset.h>
 #include <core/core.h>
-
-namespace xk::runtime {
 
 // --- Interlocked (fastcall, uniprocessor but locked anyway)
 
@@ -39,13 +38,13 @@ XBAPI LONG FASTCALL InterlockedCompareExchange(volatile LONG *Destination, LONG 
 #define XK_ASM_PREFIXED(prefix, name) XK_ASM_TEXT(prefix) #name
 #define XK_ASM_LABEL(name) XK_ASM_PREFIXED(__USER_LABEL_PREFIX__, name) // the symbol a C name has on this target (_name on the console, name on the host)
 
-extern "C" char KiSListPopRestart[], KiSListPopRead[];
+extern char KiSListPopRestart[], KiSListPopRead[];
 
 // Written from spec/stock/13 "S-lists". Every function keeps the header's address in ESI. cmpxchg8b compares EDX:EAX (the header as read: the second DWORD,
 // then Next) with the header and, when equal, stores ECX:EBX (the new header); otherwise it loads the header into EDX:EAX and the loop starts over from it.
 
 // Push: the entry's Next = the first entry; 0x10001 added to the second DWORD (Depth + 1, Sequence + 1). Returns the old first entry.
-XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedPushEntrySList(PSLIST_HEADER /*ListHead*/, PSINGLE_LIST_ENTRY /*ListEntry*/) {
+XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedPushEntrySList(PSLIST_HEADER ListHead, PSINGLE_LIST_ENTRY ListEntry) {
     __asm__("pushl %esi\n"
             "pushl %ebx\n"
             "movl %ecx, %esi\n"        // the header
@@ -65,7 +64,7 @@ XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedPushEntrySLi
 
 // Pop: NULL when empty; else the first entry, its Next becoming the first and 0xFFFF added to the second DWORD (Depth - 1, Sequence + 1). The read of the first
 // entry's Next is KiSListPopRead; a page fault there starts the pop over at KiSListPopRestart, the header read (KiRestartSListPop).
-XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedPopEntrySList(PSLIST_HEADER /*ListHead*/) {
+XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedPopEntrySList(PSLIST_HEADER ListHead) {
     __asm__("pushl %esi\n"
             "pushl %ebx\n"
             "movl %ecx, %esi\n"        // the header
@@ -90,7 +89,7 @@ XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedPopEntrySLis
 }
 
 // Flush: NULL when empty; else the whole header becomes 0 (Next, Depth and Sequence) and the old first entry is returned.
-XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedFlushSList(PSLIST_HEADER /*ListHead*/) {
+XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedFlushSList(PSLIST_HEADER ListHead) {
     __asm__("pushl %esi\n"
             "pushl %ebx\n"
             "movl %ecx, %esi\n"        // the header
@@ -109,10 +108,10 @@ XBAPI __attribute__((naked)) PSINGLE_LIST_ENTRY FASTCALL InterlockedFlushSList(P
             "ret\n");
 }
 
-XBAPI bool KiRestartSListPop(ULONG &Eip, bool InterruptsOn) {
-    if (!InterruptsOn || Eip != (ULONG)KiSListPopRead)
+XBAPI bool KiRestartSListPop(ULONG *Eip, bool InterruptsOn) {
+    if (!InterruptsOn || *Eip != (ULONG)KiSListPopRead)
         return false;
-    Eip = (ULONG)KiSListPopRestart;
+    *Eip = (ULONG)KiSListPopRestart;
     return true;
 }
 
@@ -122,7 +121,8 @@ XBAPI LONGLONG FASTCALL ExInterlockedCompareExchange64(volatile LONGLONG *Destin
     return expected;
 }
 
-XBAPI LARGE_INTEGER NTAPI ExInterlockedAddLargeInteger(PLARGE_INTEGER Addend, LARGE_INTEGER Increment, PVOID /*Lock*/) {
+XBAPI LARGE_INTEGER NTAPI ExInterlockedAddLargeInteger(PLARGE_INTEGER Addend, LARGE_INTEGER Increment, PVOID Lock) {
+    (void)Lock;
     LARGE_INTEGER old;
     ULONG flags = save_flags_cli();
     old = *Addend;
@@ -142,7 +142,7 @@ XBAPI PLIST_ENTRY FASTCALL ExfInterlockedInsertHeadList(PLIST_ENTRY ListHead, PL
     PLIST_ENTRY first = ListHead->Flink;
     InsertHeadList(ListHead, ListEntry);
     restore_flags(flags);
-    return first == ListHead ? nullptr : first;
+    return first == ListHead ? NULL : first;
 }
 
 XBAPI PLIST_ENTRY FASTCALL ExfInterlockedInsertTailList(PLIST_ENTRY ListHead, PLIST_ENTRY ListEntry) {
@@ -150,12 +150,12 @@ XBAPI PLIST_ENTRY FASTCALL ExfInterlockedInsertTailList(PLIST_ENTRY ListHead, PL
     PLIST_ENTRY last = ListHead->Blink;
     InsertTailList(ListHead, ListEntry);
     restore_flags(flags);
-    return last == ListHead ? nullptr : last;
+    return last == ListHead ? NULL : last;
 }
 
 XBAPI PLIST_ENTRY FASTCALL ExfInterlockedRemoveHeadList(PLIST_ENTRY ListHead) {
     ULONG flags = save_flags_cli();
-    PLIST_ENTRY e = IsListEmpty(ListHead) ? nullptr : RemoveHeadList(ListHead);
+    PLIST_ENTRY e = IsListEmpty(ListHead) ? NULL : RemoveHeadList(ListHead);
     restore_flags(flags);
     return e;
 }
@@ -171,12 +171,12 @@ XBAPI USHORT FASTCALL RtlUshortByteSwap(USHORT Source) {
 }
 
 XBAPI SIZE_T NTAPI RtlCompareMemory(const VOID *Source1, const VOID *Source2, SIZE_T Length) {
-    auto a = (const UCHAR *)Source1, b = (const UCHAR *)Source2;
+    const UCHAR *a = (const UCHAR *)Source1, *b = (const UCHAR *)Source2;
     SIZE_T i = 0;
     for (; Length - i >= 4; i += 4) {
         ULONG difference = *(const ULONG *)(a + i) ^ *(const ULONG *)(b + i);
         if (difference)
-            return i + __builtin_ctz(difference) / 8; // the lowest byte that differs is the first in memory
+            return i + (SIZE_T)(__builtin_ctz(difference) / 8); // the lowest byte that differs is the first in memory
     }
     while (i < Length && a[i] == b[i])
         i++;
@@ -184,7 +184,7 @@ XBAPI SIZE_T NTAPI RtlCompareMemory(const VOID *Source1, const VOID *Source2, SI
 }
 
 XBAPI SIZE_T NTAPI RtlCompareMemoryUlong(PVOID Source, SIZE_T Length, ULONG Pattern) {
-    auto p = (const ULONG *)Source;
+    const ULONG *p = (const ULONG *)Source;
     SIZE_T i = 0;
     while (i + 4 <= Length && p[i / 4] == Pattern)
         i += 4;
@@ -192,7 +192,7 @@ XBAPI SIZE_T NTAPI RtlCompareMemoryUlong(PVOID Source, SIZE_T Length, ULONG Patt
 }
 
 XBAPI void NTAPI RtlFillMemoryUlong(PVOID Destination, SIZE_T Length, ULONG Pattern) {
-    auto p = (PULONG)Destination;
+    PULONG p = (PULONG)Destination;
     for (SIZE_T i = 0; i < Length / 4; i++)
         p[i] = Pattern;
 }
@@ -244,8 +244,10 @@ XBAPI void NTAPI RtlMapGenericMask(PULONG AccessMask, const GENERIC_MAPPING *Gen
 
 // --- Strings
 
-constexpr NTSTATUS STATUS_BUFFER_TOO_SMALL_ = (NTSTATUS)0xC0000023, STATUS_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D, STATUS_NO_MEMORY_ = (NTSTATUS)0xC0000017,
-                   STATUS_BUFFER_OVERFLOW_ = (NTSTATUS)0x80000005;
+#define STATUS_BUFFER_TOO_SMALL_ ((NTSTATUS)0xC0000023)
+#define STATUS_INVALID_PARAMETER_ ((NTSTATUS)0xC000000D)
+#define STATUS_NO_MEMORY_ ((NTSTATUS)0xC0000017)
+#define STATUS_BUFFER_OVERFLOW_ ((NTSTATUS)0x80000005)
 
 XBAPI NTSTATUS NTAPI RtlAppendStringToString(PSTRING Destination, const STRING *Source) {
     if (!Source->Length)
@@ -296,7 +298,7 @@ XBAPI BOOLEAN NTAPI RtlCreateUnicodeString(PUNICODE_STRING DestinationString, PC
     ULONG bytes = (n + 1) * 2;
     if (bytes > 0xFFFE)
         return FALSE;
-    auto buf = (PWSTR)ExAllocatePoolWithTag(bytes, 'grtS');
+    PWSTR buf = (PWSTR)ExAllocatePoolWithTag(bytes, 'grtS');
     if (!buf)
         return FALSE;
     memmove(buf, SourceString, bytes);
@@ -364,7 +366,8 @@ XBAPI NTSTATUS NTAPI RtlMultiByteToUnicodeN(PWSTR UnicodeString, ULONG MaxBytesI
     return STATUS_SUCCESS;
 }
 
-XBAPI NTSTATUS NTAPI RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString, const CHAR *, ULONG BytesInMultiByteString) {
+XBAPI NTSTATUS NTAPI RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString, const CHAR *MultiByteString, ULONG BytesInMultiByteString) {
+    (void)MultiByteString;
     *BytesInUnicodeString = BytesInMultiByteString * 2;
     return STATUS_SUCCESS;
 }
@@ -391,7 +394,8 @@ XBAPI NTSTATUS NTAPI RtlUpcaseUnicodeToMultiByteN(PCHAR MultiByteString, ULONG M
     return UnicodeToMultiByte(MultiByteString, MaxBytesInMultiByteString, BytesInMultiByteString, UnicodeString, BytesInUnicodeString, true);
 }
 
-XBAPI NTSTATUS NTAPI RtlUnicodeToMultiByteSize(PULONG BytesInMultiByteString, const WCHAR *, ULONG BytesInUnicodeString) {
+XBAPI NTSTATUS NTAPI RtlUnicodeToMultiByteSize(PULONG BytesInMultiByteString, const WCHAR *UnicodeString, ULONG BytesInUnicodeString) {
+    (void)UnicodeString;
     *BytesInMultiByteString = BytesInUnicodeString / 2;
     return STATUS_SUCCESS;
 }
@@ -408,34 +412,51 @@ static int DigitValue(int c) {
     return 99;
 }
 
-template <typename CharT>
-static NTSTATUS TextToInteger(const CharT *p, ULONG n, ULONG Base, PULONG Value) {
+static NTSTATUS ParseInteger(const void *buf, ULONG n, bool wide, ULONG Base, PULONG Value) {
+    const CHAR *pc = (const CHAR *)buf;
+    const WCHAR *pw = (const WCHAR *)buf;
     ULONG i = 0;
-    while (i < n && p[i] <= ' ' && p[i])
+    while (i < n) {
+        int ch = wide ? (int)pw[i] : (int)(UCHAR)pc[i];
+        if (!ch || ch > ' ')
+            break;
         i++;
+    }
     bool negative = false;
-    if (i < n && (p[i] == '-' || p[i] == '+'))
-        negative = p[i++] == '-';
+    if (i < n) {
+        int ch = wide ? (int)pw[i] : (int)(UCHAR)pc[i];
+        if (ch == '-' || ch == '+') {
+            negative = (ch == '-');
+            i++;
+        }
+    }
     if (!Base) {
         Base = 10;
-        if (i + 1 < n && p[i] == '0') {
-            if (p[i + 1] == 'x' || p[i + 1] == 'X') {
-                Base = 16;
-                i += 2;
-            } else if (p[i + 1] == 'o' || p[i + 1] == 'O') {
-                Base = 8;
-                i += 2;
-            } else if (p[i + 1] == 'b' || p[i + 1] == 'B') {
-                Base = 2;
-                i += 2;
+        if (i + 1 < n) {
+            int c0 = wide ? (int)pw[i] : (int)(UCHAR)pc[i];
+            int c1 = wide ? (int)pw[i + 1] : (int)(UCHAR)pc[i + 1];
+            if (c0 == '0') {
+                if (c1 == 'x' || c1 == 'X') {
+                    Base = 16;
+                    i += 2;
+                } else if (c1 == 'o' || c1 == 'O') {
+                    Base = 8;
+                    i += 2;
+                } else if (c1 == 'b' || c1 == 'B') {
+                    Base = 2;
+                    i += 2;
+                }
             }
         }
     } else if (Base != 2 && Base != 8 && Base != 10 && Base != 16) {
         return STATUS_INVALID_PARAMETER_;
     }
     ULONG v = 0;
-    for (; i < n && p[i]; i++) {
-        ULONG d = (ULONG)DigitValue(p[i]);
+    for (; i < n; i++) {
+        int ch = wide ? (int)pw[i] : (int)(UCHAR)pc[i];
+        if (!ch)
+            break;
+        ULONG d = (ULONG)DigitValue(ch);
         if (d >= Base)
             break;
         v = v * Base + d;
@@ -445,11 +466,11 @@ static NTSTATUS TextToInteger(const CharT *p, ULONG n, ULONG Base, PULONG Value)
 }
 
 XBAPI NTSTATUS NTAPI RtlCharToInteger(PCSZ String, ULONG Base, PULONG Value) {
-    return TextToInteger(String, 0xFFFFFFFF, Base, Value);
+    return ParseInteger(String, 0xFFFFFFFFu, false, Base, Value);
 }
 
 XBAPI NTSTATUS NTAPI RtlUnicodeStringToInteger(const UNICODE_STRING *String, ULONG Base, PULONG Value) {
-    return TextToInteger(String->Buffer, String->Length / 2u, Base, Value);
+    return ParseInteger(String->Buffer, String->Length / 2u, true, Base, Value);
 }
 
 static ULONG FormatUnsigned(ULONG Value, ULONG Base, CHAR *out) {
@@ -495,5 +516,3 @@ XBAPI NTSTATUS NTAPI RtlIntegerToUnicodeString(ULONG Value, ULONG Base, PUNICODE
     String->Length = (USHORT)(n * 2);
     return STATUS_SUCCESS;
 }
-
-} // namespace xk::runtime

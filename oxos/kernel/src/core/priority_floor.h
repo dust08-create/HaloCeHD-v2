@@ -10,16 +10,20 @@
 // title's value is what gets saved and later restored). Real-time threads (priority 16 and up) are never touched; a thread whose priority and base are already at
 // the level or above keeps them. One thread at a time carries the floor (the lock has one owner); Depth counts nested Enter calls of that thread.
 #pragma once
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
-struct PRIORITY_FLOOR {
+typedef struct _PRIORITY_FLOOR {
     void *Thread;          // the thread the floor belongs to; null = none
     unsigned long Depth;   // Enter calls of that thread not yet matched by a Leave
     bool Raised;           // the thread's priorities are changed now (SavedPriority and SavedBase hold what they were)
     signed char Level;     // the floor
     signed char SavedPriority, SavedBase;
     unsigned long Busy;    // Enter calls refused because another thread had the floor (never cleared by the floor itself)
-};
+} PRIORITY_FLOOR;
 
+#ifdef __cplusplus
 // SetPriority(Thread, Priority) changes the current priority the way the scheduler does (ready list position, preemption); the caller is at DISPATCH_LEVEL.
 
 template <class THREAD, class SETPRIORITY>
@@ -142,3 +146,25 @@ static inline PRIORITY_FLOOR *PriorityFloorTake(PRIORITY_FLOOR_SET<N> &S, const 
         S.Busy++;
     return free;
 }
+#else
+static inline PRIORITY_FLOOR *PriorityFloorFindArr(PRIORITY_FLOOR *Slots, unsigned N, const void *T) {
+    for (unsigned i = 0; i < N; i++) {
+        if (Slots[i].Thread == T)
+            return &Slots[i];
+    }
+    return (void *)0;
+}
+
+static inline PRIORITY_FLOOR *PriorityFloorTakeArr(PRIORITY_FLOOR *Slots, unsigned N, unsigned long *Busy, const void *T) {
+    PRIORITY_FLOOR *freeSlot = (void *)0;
+    for (unsigned i = 0; i < N; i++) {
+        if (Slots[i].Thread == T)
+            return &Slots[i];
+        if (!Slots[i].Thread && !freeSlot)
+            freeSlot = &Slots[i];
+    }
+    if (!freeSlot && Busy)
+        (*Busy)++;
+    return freeSlot;
+}
+#endif

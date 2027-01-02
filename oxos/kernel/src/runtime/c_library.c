@@ -1,8 +1,6 @@
-// The kernel's C library (c_library.h): the functions the kernel uses itself, exported to kernel extensions as they are. The others are in
-// c_library_extensions.cpp.
+// SPDX-License-Identifier: GPL-2.0-only
+// The kernel's C library (c_library.h): the functions the kernel uses itself, exported to kernel extensions as they are.
 #include <runtime/c_library.h>
-
-extern "C" {
 
 // --- Characters
 
@@ -32,7 +30,7 @@ size_t XK_C(strnlen)(const char *Text, size_t Max) {
 
 int XK_C(strncmp)(const char *A, const char *B, size_t Count) {
     for (size_t i = 0; i < Count; i++) {
-        unsigned char a = A[i], b = B[i];
+        unsigned char a = (unsigned char)A[i], b = (unsigned char)B[i];
         if (a != b || !a)
             return a - b;
     }
@@ -69,5 +67,3 @@ size_t XK_C(strlcpy)(char *Buffer, const char *Text, size_t Size) {
     }
     return n;
 }
-
-} // extern "C"

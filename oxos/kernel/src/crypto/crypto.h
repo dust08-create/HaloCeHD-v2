@@ -25,8 +25,11 @@ XBAPI void NTAPI XcBlockCrypt(ULONG dwCipher, PUCHAR pbOutput, PUCHAR pbInput, P
 XBAPI void NTAPI XcBlockCryptCBC(ULONG dwCipher, ULONG dwInputLength, PUCHAR pbOutput, PUCHAR pbInput, PUCHAR pbKeyTable, ULONG dwOp, PUCHAR pbFeedback);
 XBAPI ULONG NTAPI XcCryptService(ULONG dwOp, PVOID pArgs);
 
-// The implementations behind the exports above (crypto/crypto.cpp), which XcUpdateCrypto can replace.
+// The implementations behind the exports above (crypto/crypto.c), which XcUpdateCrypto can replace.
+#ifdef __cplusplus
 namespace xk::crypto {
+extern "C" {
+#endif
 void NTAPI InitSHA(PUCHAR pbSHAContext);
 void NTAPI UpdateSHA(PUCHAR pbSHAContext, const UCHAR *pbInput, ULONG dwInputLength);
 void NTAPI FinishSHA(PUCHAR pbSHAContext, PUCHAR pbDigest);
@@ -34,10 +37,13 @@ void NTAPI InitRC4Key(PUCHAR pbKeyStruct, ULONG dwKeyLength, const UCHAR *pbKey)
 void NTAPI CryptRC4(PUCHAR pbKeyStruct, ULONG dwInputLength, PUCHAR pbInput);
 void NTAPI ComputeHMAC(const UCHAR *pbKeyMaterial, ULONG cbKeyMaterial, const UCHAR *pbData, ULONG cbData, const UCHAR *pbData2, ULONG cbData2,
                        PUCHAR HmacData);
+#ifdef __cplusplus
+} // extern "C"
 } // namespace xk::crypto
+#endif
 
 // The crypto vector: the exports above call through it; XcUpdateCrypto replaces its non-null entries.
-struct CRYPTO_VECTOR {
+typedef struct _CRYPTO_VECTOR {
     void(NTAPI *SHAInit)(PUCHAR);
     void(NTAPI *SHAUpdate)(PUCHAR, const UCHAR *, ULONG);
     void(NTAPI *SHAFinal)(PUCHAR, PUCHAR);
@@ -54,6 +60,6 @@ struct CRYPTO_VECTOR {
     void(NTAPI *BlockCrypt)(ULONG, PUCHAR, PUCHAR, PUCHAR, ULONG);
     void(NTAPI *BlockCryptCBC)(ULONG, ULONG, PUCHAR, PUCHAR, PUCHAR, ULONG, PUCHAR);
     ULONG(NTAPI *CryptService)(ULONG, PVOID);
-};
-static_assert(sizeof(CRYPTO_VECTOR) == 64);
+} CRYPTO_VECTOR;
+XK_SIZE(CRYPTO_VECTOR, 64);
 XBAPI void NTAPI XcUpdateCrypto(CRYPTO_VECTOR *pNewVector, PUCHAR pROMHash);

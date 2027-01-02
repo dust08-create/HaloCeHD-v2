@@ -1,24 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // RtlSprintf family: MS C runtime formatting (_snprintf semantics: -1 when the output was truncated).
 #include <runtime/runtime.h>
 #include <objects/objects.h>
-
-namespace xk::runtime {
 
 #define va_start(v, l) __builtin_va_start(v, l)
 #define va_end(v) __builtin_va_end(v)
 #define va_arg(v, t) __builtin_va_arg(v, t)
 
-struct RTLP_OUT {
+typedef struct _RTLP_OUT {
     PCHAR Buffer;
     ULONG Size, Used;
-    void Put(CHAR c) {
-        if (Used < Size)
-            Buffer[Used] = c;
-        Used++;
-    }
-};
+} RTLP_OUT;
 
-static void EmitNumber(RTLP_OUT &o, ULONGLONG v, bool negative, ULONG base, bool upper, int width, int precision, bool left, bool zero, char sign, bool alt) {
+static inline void rtlp_put(RTLP_OUT *o, CHAR c) {
+    if (o->Used < o->Size)
+        o->Buffer[o->Used] = c;
+    o->Used++;
+}
+
+static void EmitNumber(RTLP_OUT *o, ULONGLONG v, bool negative, ULONG base, bool upper, int width, int precision, bool left, bool zero, char sign, bool alt) {
     CHAR digits[66];
     int n = 0;
     const char *set = upper ? "0123456789ABCDEF" : "0123456789abcdef";
@@ -44,27 +44,27 @@ static void EmitNumber(RTLP_OUT &o, ULONGLONG v, bool negative, ULONG base, bool
     int pad = width - n - p;
     if (zero && !left && precision < 0) {
         for (int i = 0; i < p; i++)
-            o.Put(prefix[i]);
+            rtlp_put(o, prefix[i]);
         for (; pad > 0; pad--)
-            o.Put('0');
+            rtlp_put(o, '0');
     } else {
         if (!left) {
             for (; pad > 0; pad--)
-                o.Put(' ');
+                rtlp_put(o, ' ');
         }
         for (int i = 0; i < p; i++)
-            o.Put(prefix[i]);
+            rtlp_put(o, prefix[i]);
     }
     while (n)
-        o.Put(digits[--n]);
+        rtlp_put(o, digits[--n]);
     for (; pad > 0; pad--)
-        o.Put(' ');
+        rtlp_put(o, ' ');
 }
 
-static int FormatText(RTLP_OUT &o, const char *f, va_list ap) {
+static int FormatText(RTLP_OUT *o, const char *f, va_list ap) {
     for (; *f; f++) {
         if (*f != '%') {
-            o.Put(*f);
+            rtlp_put(o, *f);
             continue;
         }
         f++;
@@ -107,7 +107,7 @@ static int FormatText(RTLP_OUT &o, const char *f, va_list ap) {
                     precision = precision * 10 + (*f++ - '0');
             }
         }
-        int size = 0; // 0 int, 1 long, 2 64-bit, -1 short, 'w' wide
+        int size = 0; // 0 int, 1 long, 2 64-bit, -1 short
         bool wide = false;
         if (*f == 'h') {
             size = -1;
@@ -163,12 +163,12 @@ static int FormatText(RTLP_OUT &o, const char *f, va_list ap) {
             bool w = (*f == 'C') != (size == -1) || wide || size == 1;
             if (!left) {
                 for (int i = 1; i < width; i++)
-                    o.Put(' ');
+                    rtlp_put(o, ' ');
             }
-            o.Put((CHAR)(w && (c & 0xFFFF) > 0xFF ? '?' : c));
+            rtlp_put(o, (CHAR)(w && (c & 0xFFFF) > 0xFF ? '?' : c));
             if (left) {
                 for (int i = 1; i < width; i++)
-                    o.Put(' ');
+                    rtlp_put(o, ' ');
             }
             break;
         }
@@ -179,8 +179,8 @@ static int FormatText(RTLP_OUT &o, const char *f, va_list ap) {
             bool w = (*f == 'S') != (size == -1) || wide || size == 1;
             ULONG n = 0;
             if (*f == 'Z') { // counted string (ANSI_STRING, or UNICODE_STRING with w/l)
-                auto str = (const STRING *)s;
-                s = str ? (const void *)str->Buffer : nullptr;
+                const STRING *str = (const STRING *)s;
+                s = str ? (const void *)str->Buffer : NULL;
                 n = str ? (w ? str->Length / 2u : str->Length) : 0;
             } else if (!s) {
                 s = w ? (const void *)L"(null)" : "(null)";
@@ -200,41 +200,41 @@ static int FormatText(RTLP_OUT &o, const char *f, va_list ap) {
                 }
             }
             if (precision >= 0 && (ULONG)precision < n)
-                n = precision;
+                n = (ULONG)precision;
             int pad = width - (int)n;
             if (!left) {
                 for (; pad > 0; pad--)
-                    o.Put(' ');
+                    rtlp_put(o, ' ');
             }
             for (ULONG i = 0; i < n; i++) {
                 ULONG c = w ? ((const WCHAR *)s)[i] : (UCHAR)((const char *)s)[i];
-                o.Put((CHAR)(c > 0xFF ? '?' : c));
+                rtlp_put(o, (CHAR)(c > 0xFF ? '?' : c));
             }
             for (; pad > 0; pad--)
-                o.Put(' ');
+                rtlp_put(o, ' ');
             break;
         }
         case 'n':
-            *va_arg(ap, int *) = (int)o.Used;
+            *va_arg(ap, int *) = (int)o->Used;
             break;
         default:
-            o.Put(*f);
+            rtlp_put(o, *f);
         }
     }
-    return (int)o.Used;
+    return (int)o->Used;
 }
 
 // --- The C library's (c_library.h): the output always ends in 0 when Size > 0; the result is the whole text's length.
 
-extern "C" int XK_C(vsnprintf)(char *Buffer, size_t Size, const char *Format, va_list Args) {
+int XK_C(vsnprintf)(char *Buffer, size_t Size, const char *Format, va_list Args) {
     RTLP_OUT o = {Buffer, Size, 0};
-    int n = FormatText(o, Format, Args);
+    int n = FormatText(&o, Format, Args);
     if (Size)
-        Buffer[(ULONG)n < Size ? n : Size - 1] = 0;
+        Buffer[(ULONG)n < Size ? (size_t)n : Size - 1] = 0;
     return n;
 }
 
-extern "C" int XK_C(snprintf)(char *Buffer, size_t Size, const char *Format, ...) {
+int XK_C(snprintf)(char *Buffer, size_t Size, const char *Format, ...) {
     va_list ap;
     va_start(ap, Format);
     int n = XK_C(vsnprintf)(Buffer, Size, Format, ap);
@@ -246,7 +246,7 @@ extern "C" int XK_C(snprintf)(char *Buffer, size_t Size, const char *Format, ...
 
 XBAPI int __cdecl RtlVsnprintf(char *Buffer, SIZE_T Size, const char *Format, va_list Args) {
     RTLP_OUT o = {Buffer, Size, 0};
-    int n = FormatText(o, Format, Args);
+    int n = FormatText(&o, Format, Args);
     if ((ULONG)n < Size) {
         Buffer[n] = 0;
         return n;
@@ -255,8 +255,8 @@ XBAPI int __cdecl RtlVsnprintf(char *Buffer, SIZE_T Size, const char *Format, va
 }
 
 XBAPI int __cdecl RtlVsprintf(char *Buffer, const char *Format, va_list Args) {
-    RTLP_OUT o = {Buffer, 0x7FFFFFFF, 0};
-    int n = FormatText(o, Format, Args);
+    RTLP_OUT o = {Buffer, 0x7FFFFFFFu, 0};
+    int n = FormatText(&o, Format, Args);
     Buffer[n] = 0;
     return n;
 }
@@ -276,5 +276,3 @@ XBAPI int __cdecl RtlSprintf(char *Buffer, const char *Format, ...) {
     va_end(ap);
     return n;
 }
-
-} // namespace xk::runtime

@@ -4,7 +4,7 @@
 #include <diagnostics/diagnostics.h>
 #include <arch/arch.h>
 
-KPCR KiPcr; // the processor control region (FS:0): outside the namespace, the unit tests' assembly uses it
+XBAPI KPCR KiPcr = {}; // the processor control region (FS:0): outside the namespace, the unit tests' assembly uses it
 
 namespace xk::core {
 

@@ -5,6 +5,9 @@
 // (version 4), the clock chip, the date and time the kernel was built. The first one that is a plausible date (year 2020 to 2099) is taken; the build's date
 // is always plausible, and the last resort is the start of 2020, so the time is never 0. The clock chip is only read.
 #pragma once
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 // The build's date and time, in the form of the compiler's __DATE__ / __TIME__. A fixed text, not the compiler's clock, so two builds of the same source are
 // byte-identical (reproducible build). Move it by hand when the kernel is worth a later last-resort clock value, or pass -DXK_BUILD_DATE / -DXK_BUILD_TIME.
@@ -15,16 +18,28 @@
 #define XK_BUILD_TIME "00:00:00"
 #endif
 
-namespace xk::core {
+typedef struct _SYSTEM_TIME_CHOICE {
+    long long Time;
+    unsigned char Source; // TIME_FROM_*
+    unsigned char Flags;  // TIME_OK_*: the candidates that were plausible
+} SYSTEM_TIME_CHOICE;
 
-constexpr long long SYSTEM_TIME_2020 = 132223104000000000LL; // 2020-01-01 00:00:00
-constexpr long long SYSTEM_TIME_2100 = 157469184000000000LL; // 2100-01-01 00:00:00 (the first instant that is no longer plausible)
-
-constexpr unsigned char TIME_FROM_KEPT = 1, TIME_FROM_RECORD = 2, TIME_FROM_CHIP = 3, TIME_FROM_BUILD = 4, TIME_FROM_FLOOR = 5;
-constexpr unsigned char TIME_OK_KEPT = 1, TIME_OK_RECORD = 2, TIME_OK_CHIP = 4, TIME_OK_BUILD = 8; // which of the candidates were plausible
+#ifndef __cplusplus
+#define SYSTEM_TIME_2020 132223104000000000LL
+#define SYSTEM_TIME_2100 157469184000000000LL
+#define TIME_FROM_KEPT ((unsigned char)1)
+#define TIME_FROM_RECORD ((unsigned char)2)
+#define TIME_FROM_CHIP ((unsigned char)3)
+#define TIME_FROM_BUILD ((unsigned char)4)
+#define TIME_FROM_FLOOR ((unsigned char)5)
+#define TIME_OK_KEPT ((unsigned char)1)
+#define TIME_OK_RECORD ((unsigned char)2)
+#define TIME_OK_CHIP ((unsigned char)4)
+#define TIME_OK_BUILD ((unsigned char)8)
+#endif
 
 static inline bool SystemTimePlausible(long long T) {
-    return T >= SYSTEM_TIME_2020 && T < SYSTEM_TIME_2100;
+    return T >= 132223104000000000LL && T < 157469184000000000LL;
 }
 
 // The NT time of a calendar date (proleptic Gregorian, no leap seconds); 0 for fields out of range.
@@ -38,6 +53,10 @@ static inline long long SystemTimeFromDate(int Year, int Month, int Day, int Hou
     return ((days + 134774) * 86400 + Hour * 3600 + Minute * 60 + Second) * 10000000LL;
 }
 
+static inline int xk_sys_time_digit(char c) {
+    return c >= '0' && c <= '9' ? c - '0' : -1;
+}
+
 // The compiler's __DATE__ ("Dec 12 2026", the day padded with a space) and __TIME__ ("20:24:31"); 0 when either is not in that form.
 static inline long long SystemTimeFromBuild(const char *Date, const char *Time) {
     static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
@@ -46,43 +65,37 @@ static inline long long SystemTimeFromBuild(const char *Date, const char *Time) 
         if (Date[0] == months[m * 3] && Date[1] == months[m * 3 + 1] && Date[2] == months[m * 3 + 2])
             month = m + 1;
     }
-    auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : -1; };
-    int d1 = Date[4] == ' ' ? 0 : digit(Date[4]), d2 = digit(Date[5]);
-    int y1 = digit(Date[7]), y2 = digit(Date[8]), y3 = digit(Date[9]), y4 = digit(Date[10]);
-    int h1 = digit(Time[0]), h2 = digit(Time[1]), i1 = digit(Time[3]), i2 = digit(Time[4]), s1 = digit(Time[6]), s2 = digit(Time[7]);
+    int d1 = Date[4] == ' ' ? 0 : xk_sys_time_digit(Date[4]), d2 = xk_sys_time_digit(Date[5]);
+    int y1 = xk_sys_time_digit(Date[7]), y2 = xk_sys_time_digit(Date[8]), y3 = xk_sys_time_digit(Date[9]), y4 = xk_sys_time_digit(Date[10]);
+    int h1 = xk_sys_time_digit(Time[0]), h2 = xk_sys_time_digit(Time[1]), i1 = xk_sys_time_digit(Time[3]), i2 = xk_sys_time_digit(Time[4]),
+        s1 = xk_sys_time_digit(Time[6]), s2 = xk_sys_time_digit(Time[7]);
     if (!month || Date[3] != ' ' || Date[6] != ' ' || Time[2] != ':' || Time[5] != ':' || d1 < 0 || d2 < 0 || y1 < 0 || y2 < 0 || y3 < 0 || y4 < 0 || h1 < 0 || h2 < 0 ||
         i1 < 0 || i2 < 0 || s1 < 0 || s2 < 0)
         return 0;
     return SystemTimeFromDate(y1 * 1000 + y2 * 100 + y3 * 10 + y4, month, d1 * 10 + d2, h1 * 10 + h2, i1 * 10 + i2, s1 * 10 + s2);
 }
 
-struct SYSTEM_TIME_CHOICE {
-    long long Time;
-    unsigned char Source; // TIME_FROM_*
-    unsigned char Flags;  // TIME_OK_*: the candidates that were plausible
-};
-
 // Kept: the time a quick restart kept (0 = none). Record: the host kernel's, from the hand-over record (0 = none). Chip: the clock chip's (0 = its fields were no
 // date). Build: the build's date.
 static inline SYSTEM_TIME_CHOICE ChooseSystemTime(long long Kept, long long Record, long long Chip, long long Build) {
     SYSTEM_TIME_CHOICE c = {0, 0, 0};
-    c.Flags = (SystemTimePlausible(Kept) ? TIME_OK_KEPT : 0) | (SystemTimePlausible(Record) ? TIME_OK_RECORD : 0) | (SystemTimePlausible(Chip) ? TIME_OK_CHIP : 0) |
-              (SystemTimePlausible(Build) ? TIME_OK_BUILD : 0);
-    if (c.Flags & TIME_OK_KEPT) {
+    c.Flags = (unsigned char)((SystemTimePlausible(Kept) ? 1 : 0) | (SystemTimePlausible(Record) ? 2 : 0) | (SystemTimePlausible(Chip) ? 4 : 0) |
+                              (SystemTimePlausible(Build) ? 8 : 0));
+    if (c.Flags & 1) {
         c.Time = Kept;
-        c.Source = TIME_FROM_KEPT;
-    } else if (c.Flags & TIME_OK_RECORD) {
+        c.Source = 1;
+    } else if (c.Flags & 2) {
         c.Time = Record;
-        c.Source = TIME_FROM_RECORD;
-    } else if (c.Flags & TIME_OK_CHIP) {
+        c.Source = 2;
+    } else if (c.Flags & 4) {
         c.Time = Chip;
-        c.Source = TIME_FROM_CHIP;
-    } else if (c.Flags & TIME_OK_BUILD) {
+        c.Source = 3;
+    } else if (c.Flags & 8) {
         c.Time = Build;
-        c.Source = TIME_FROM_BUILD;
+        c.Source = 4;
     } else {
-        c.Time = SYSTEM_TIME_2020;
-        c.Source = TIME_FROM_FLOOR;
+        c.Time = 132223104000000000LL;
+        c.Source = 5;
     }
     return c;
 }
@@ -96,4 +109,17 @@ static inline long long KeptSystemTime(long long Time, unsigned long SavedPm, un
     return Time;
 }
 
+#ifdef __cplusplus
+namespace xk::core {
+constexpr long long SYSTEM_TIME_2020 = 132223104000000000LL;
+constexpr long long SYSTEM_TIME_2100 = 157469184000000000LL;
+constexpr unsigned char TIME_FROM_KEPT = 1, TIME_FROM_RECORD = 2, TIME_FROM_CHIP = 3, TIME_FROM_BUILD = 4, TIME_FROM_FLOOR = 5;
+constexpr unsigned char TIME_OK_KEPT = 1, TIME_OK_RECORD = 2, TIME_OK_CHIP = 4, TIME_OK_BUILD = 8;
+using ::SYSTEM_TIME_CHOICE;
+using ::SystemTimePlausible;
+using ::SystemTimeFromDate;
+using ::SystemTimeFromBuild;
+using ::ChooseSystemTime;
+using ::KeptSystemTime;
 } // namespace xk::core
+#endif

@@ -1,11 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Xc public-key and block ciphers: BSAFE-format RSA keys, modular exponentiation, PKCS#1 signature check, DES/3DES (FIPS 46-3), and the replaceable crypto
 // vector (spec/stock/15). Numbers are little-endian arrays of 32-bit words.
 #include <crypto/crypto.h>
 #include <core/core.h>
 #include <memory/memory.h>
 #include <runtime/runtime.h>
-
-namespace xk::crypto {
 
 // --- Multiprecision helpers
 
@@ -72,6 +71,32 @@ static void BnShiftModOnce(ULONG *x, const ULONG *m, ULONG n) {
     }
 }
 
+// Even modulus helper: r = x * y mod d (bit-serial).
+static void BnMulModEven(ULONG *r, const ULONG *x, const ULONG *y, const ULONG *d, ULONG n, ULONG *tmp) {
+    for (ULONG i = 0; i < n; i++)
+        tmp[i] = 0;
+    for (ULONG i = n * 32; i-- > 0;) {
+        ULONG overflow = tmp[n - 1] >> 31; // tmp = 2 * tmp mod d
+        for (ULONG k = n; k-- > 1;)
+            tmp[k] = (tmp[k] << 1) | (tmp[k - 1] >> 31);
+        tmp[0] <<= 1;
+        if (overflow || BnCompare(tmp, d, n) >= 0)
+            BnSub(tmp, tmp, d, n);
+        if ((y[i / 32] >> (i % 32)) & 1) { // tmp += x mod d
+            ULONGLONG carry = 0;
+            for (ULONG k = 0; k < n; k++) {
+                ULONGLONG s = (ULONGLONG)tmp[k] + x[k] + carry;
+                tmp[k] = (ULONG)s;
+                carry = s >> 32;
+            }
+            if (carry || BnCompare(tmp, d, n) >= 0)
+                BnSub(tmp, tmp, d, n);
+        }
+    }
+    for (ULONG k = 0; k < n; k++)
+        r[k] = tmp[k];
+}
+
 // a = b^c mod d (n words). Returns FALSE for d == 0.
 static BOOLEAN BnModExp(ULONG *a, const ULONG *b, const ULONG *c, const ULONG *d, ULONG n) {
     ULONG top = n;
@@ -79,7 +104,7 @@ static BOOLEAN BnModExp(ULONG *a, const ULONG *b, const ULONG *c, const ULONG *d
         top--;
     if (!top)
         return FALSE;
-    auto mem = (ULONG *)ExAllocatePoolWithTag((5 * n + 2) * 4, 'xpmB');
+    ULONG *mem = (ULONG *)ExAllocatePoolWithTag((5 * n + 2) * 4, 'xpmB');
     if (!mem)
         return FALSE;
     ULONG *base = mem, *acc = mem + n, *rr = mem + 2 * n, *tmp = mem + 3 * n, *t = mem + 4 * n;
@@ -114,37 +139,13 @@ static BOOLEAN BnModExp(ULONG *a, const ULONG *b, const ULONG *c, const ULONG *d
         BnMontMul(a, acc, tmp, d, minv, n, t); // back from Montgomery form (tmp = 1)
     } else {
         // Even modulus: square-and-multiply with bit-serial reduction (slow, rarely used).
-        auto mulmod = [&](ULONG *r, const ULONG *x, const ULONG *y) {
-            for (ULONG i = 0; i < n; i++)
-                tmp[i] = 0;
-            for (ULONG i = n * 32; i-- > 0;) {
-                ULONG overflow = tmp[n - 1] >> 31; // tmp = 2 * tmp mod d
-                for (ULONG k = n; k-- > 1;)
-                    tmp[k] = (tmp[k] << 1) | (tmp[k - 1] >> 31);
-                tmp[0] <<= 1;
-                if (overflow || BnCompare(tmp, d, n) >= 0)
-                    BnSub(tmp, tmp, d, n);
-                if ((y[i / 32] >> (i % 32)) & 1) { // tmp += x mod d
-                    ULONGLONG carry = 0;
-                    for (ULONG k = 0; k < n; k++) {
-                        ULONGLONG s = (ULONGLONG)tmp[k] + x[k] + carry;
-                        tmp[k] = (ULONG)s;
-                        carry = s >> 32;
-                    }
-                    if (carry || BnCompare(tmp, d, n) >= 0)
-                        BnSub(tmp, tmp, d, n);
-                }
-            }
-            for (ULONG k = 0; k < n; k++)
-                r[k] = tmp[k];
-        };
         while (BnCompare(base, d, n) >= 0)
             BnSub(base, base, d, n);
         acc[0] = 1;
         for (ULONG i = n * 32; i-- > 0;) {
-            mulmod(acc, acc, acc);
+            BnMulModEven(acc, acc, acc, d, n, tmp);
             if ((c[i / 32] >> (i % 32)) & 1)
-                mulmod(acc, acc, base);
+                BnMulModEven(acc, acc, base, d, n, tmp);
         }
         for (ULONG i = 0; i < n; i++)
             a[i] = acc[i];
@@ -155,11 +156,12 @@ static BOOLEAN BnModExp(ULONG *a, const ULONG *b, const ULONG *c, const ULONG *d
 
 #if !H720_BESPOKE
 // --- BSAFE keys: {magic 'RSA1'/'RSA2', keylen, bitlen, datalen, pubexp, modulus[keylen], private parts...}
-struct BSAFE_KEY {
+typedef struct _BSAFE_KEY {
     ULONG Magic, KeyLength, BitLength, DataLength, PublicExponent;
     UCHAR Modulus[1];
-};
-constexpr ULONG RSA1 = 0x31415352, RSA2 = 0x32415352;
+} BSAFE_KEY;
+#define RSA1 0x31415352UL
+#define RSA2 0x32415352UL
 
 static ULONG KeyWords(const BSAFE_KEY *k) {
     ULONG q = k->BitLength >> 6; // 64-bit units, plus one (or two when the length is not a multiple of 64)
@@ -167,7 +169,7 @@ static ULONG KeyWords(const BSAFE_KEY *k) {
 }
 
 static ULONG NTAPI PKEncPublic(PUCHAR pbPubKey, PUCHAR pbInput, PUCHAR pbOutput) {
-    auto k = (const BSAFE_KEY *)pbPubKey;
+    const BSAFE_KEY *k = (const BSAFE_KEY *)pbPubKey;
     if (k->Magic != RSA1)
         return 0;
     ULONG n = KeyWords(k);
@@ -177,7 +179,7 @@ static ULONG NTAPI PKEncPublic(PUCHAR pbPubKey, PUCHAR pbInput, PUCHAR pbOutput)
     }
     if (BnCompare((const ULONG *)pbInput, (const ULONG *)k->Modulus, n) >= 0)
         return 0;
-    auto e = (ULONG *)ExAllocatePoolWithTag(n * 4, 'xpcX');
+    ULONG *e = (ULONG *)ExAllocatePoolWithTag(n * 4, 'xpcX');
     if (!e)
         return 0;
     memset(e, 0, n * 4);
@@ -188,7 +190,7 @@ static ULONG NTAPI PKEncPublic(PUCHAR pbPubKey, PUCHAR pbInput, PUCHAR pbOutput)
 }
 
 static ULONG NTAPI PKDecPrivate(PUCHAR pbPrvKey, PUCHAR pbInput, PUCHAR pbOutput) {
-    auto k = (const BSAFE_KEY *)pbPrvKey;
+    const BSAFE_KEY *k = (const BSAFE_KEY *)pbPrvKey;
     if (k->Magic != RSA2)
         return 0;
     ULONG n = KeyWords(k);
@@ -207,10 +209,10 @@ static ULONG NTAPI PKGetKeyLen(PUCHAR pbPubKey) {
 
 // The decrypted block (little-endian) is: digest reversed | [DigestInfo] | 00 | FF.. | 01 | 00.
 static BOOLEAN NTAPI VerifyPKCS1Signature(PUCHAR pbSig, PUCHAR pbPubKey, PUCHAR pbDigest) {
-    auto k = (const BSAFE_KEY *)pbPubKey;
+    const BSAFE_KEY *k = (const BSAFE_KEY *)pbPubKey;
     if (k->Magic != RSA1)
         return FALSE;
-    auto buf = (PUCHAR)ExAllocatePoolWithTag(2 * k->KeyLength + 8, 'xpcX');
+    PUCHAR buf = (PUCHAR)ExAllocatePoolWithTag(2 * k->KeyLength + 8, 'xpcX');
     if (!buf)
         return FALSE;
     PUCHAR in = buf + k->KeyLength + 8;
@@ -263,7 +265,7 @@ static const UCHAR DesS[8][64] = {
     {14, 4,  13, 1, 2,  15, 11, 8,  3,  10, 6,  12, 5,  9,  0, 7,  0,  15, 7,  4,  14, 2,  13, 1,  10, 6, 12, 11,
      9,  5,  3,  8, 4,  1,  14, 8,  13, 6,  2,  11, 15, 12, 9, 7,  3,  10, 5,  0,  15, 12, 8,  2,  4,  9, 1,  7,
      5,  11, 3,  14, 10, 0, 6,  13},
-    {15, 1,  8,  14, 6,  11, 3,  4,  9,  7, 2,  13, 12, 0,  5,  10, 3,  13, 4,  7, 15, 2,  8, 14, 12, 0, 1,  10,
+    {15, 1,  8,  14, 6,  11, 3,  4,  9,  7, 2,  13, 12, 0,  5,  10, 3,  13, 4,  7, 15, 2,  8,  14, 12, 0, 1,  10,
      6,  9,  11, 5,  0,  14, 7,  11, 10, 4, 13, 1,  5,  8,  12, 6,  9,  3,  2,  15, 13, 8, 10, 1,  3, 15, 4,  2,
      11, 6,  7,  12, 0,  5,  14, 9},
     {10, 0,  9,  14, 6,  3,  15, 5,  1,  13, 12, 7,  11, 4,  2,  8,  13, 7,  0,  9,  3,  4,  6, 10, 2,  8, 5,  14,
@@ -292,21 +294,21 @@ static ULONGLONG DesPermute(ULONGLONG in, const UCHAR *table, int n, int inBits)
     return out;
 }
 
-struct DES_TABLE {
+typedef struct _DES_TABLE {
     ULONGLONG SubKey[16]; // 48-bit subkeys
-};
-static_assert(sizeof(DES_TABLE) == 128);
+} DES_TABLE;
+XK_SIZE(DES_TABLE, 128);
 
 static void DesKeySchedule(DES_TABLE *t, const UCHAR *key) {
     ULONGLONG k = 0;
     for (int i = 0; i < 8; i++)
         k = (k << 8) | key[i];
     ULONGLONG cd = DesPermute(k, DesPC1, 56, 64);
-    ULONG c = (ULONG)(cd >> 28) & 0xFFFFFFF, d = (ULONG)cd & 0xFFFFFFF;
+    ULONG c = (ULONG)(cd >> 28) & 0xFFFFFFFu, d = (ULONG)cd & 0xFFFFFFFu;
     for (int r = 0; r < 16; r++) {
         for (int s = 0; s < DesShifts[r]; s++) {
-            c = ((c << 1) | (c >> 27)) & 0xFFFFFFF;
-            d = ((d << 1) | (d >> 27)) & 0xFFFFFFF;
+            c = ((c << 1) | (c >> 27)) & 0xFFFFFFFu;
+            d = ((d << 1) | (d >> 27)) & 0xFFFFFFFu;
         }
         t->SubKey[r] = DesPermute(((ULONGLONG)c << 28) | d, DesPC2, 48, 56);
     }
@@ -343,7 +345,7 @@ static void NTAPI DESKeyParity(PUCHAR pbKey, ULONG dwKeyLength) {
 }
 
 static void NTAPI KeyTable(ULONG dwCipher, PUCHAR pbKeyTable, PUCHAR pbKey) {
-    auto t = (DES_TABLE *)pbKeyTable;
+    DES_TABLE *t = (DES_TABLE *)pbKeyTable;
     DesKeySchedule(&t[0], pbKey);
     if (dwCipher) { // triple DES: three keys
         DesKeySchedule(&t[1], pbKey + 8);
@@ -353,7 +355,7 @@ static void NTAPI KeyTable(ULONG dwCipher, PUCHAR pbKeyTable, PUCHAR pbKey) {
 
 // dwOp: 1 encrypt, 0 decrypt. 3DES is encrypt-decrypt-encrypt.
 static void NTAPI BlockCrypt(ULONG dwCipher, PUCHAR pbOutput, PUCHAR pbInput, PUCHAR pbKeyTable, ULONG dwOp) {
-    auto t = (const DES_TABLE *)pbKeyTable;
+    const DES_TABLE *t = (const DES_TABLE *)pbKeyTable;
     if (!dwCipher) {
         DesBlock(&t[0], pbOutput, pbInput, dwOp != 0);
         return;
@@ -397,19 +399,21 @@ XBAPI void NTAPI XcSHAFinal(PUCHAR c, PUCHAR d) { FinishSHA(c, d); }
 XBAPI void NTAPI XcRC4Key(PUCHAR s, ULONG n, const UCHAR *k) { InitRC4Key(s, n, k); }
 XBAPI void NTAPI XcRC4Crypt(PUCHAR s, ULONG n, PUCHAR p) { CryptRC4(s, n, p); }
 XBAPI void NTAPI XcHMAC(const UCHAR *k, ULONG kl, const UCHAR *d1, ULONG l1, const UCHAR *d2, ULONG l2, PUCHAR out) { ComputeHMAC(k, kl, d1, l1, d2, l2, out); }
-XBAPI ULONG NTAPI XcPKEncPublic(PUCHAR, PUCHAR, PUCHAR) { return 0; }
-XBAPI ULONG NTAPI XcPKDecPrivate(PUCHAR, PUCHAR, PUCHAR) { return 0; }
-XBAPI ULONG NTAPI XcPKGetKeyLen(PUCHAR) { return 0; }
-XBAPI BOOLEAN NTAPI XcVerifyPKCS1Signature(PUCHAR, PUCHAR, PUCHAR) { return FALSE; }
+XBAPI ULONG NTAPI XcPKEncPublic(PUCHAR pbPubKey, PUCHAR pbInput, PUCHAR pbOutput) { (void)pbPubKey; (void)pbInput; (void)pbOutput; return 0; }
+XBAPI ULONG NTAPI XcPKDecPrivate(PUCHAR pbPrvKey, PUCHAR pbInput, PUCHAR pbOutput) { (void)pbPrvKey; (void)pbInput; (void)pbOutput; return 0; }
+XBAPI ULONG NTAPI XcPKGetKeyLen(PUCHAR pbPubKey) { (void)pbPubKey; return 0; }
+XBAPI BOOLEAN NTAPI XcVerifyPKCS1Signature(PUCHAR pbSig, PUCHAR pbPubKey, PUCHAR pbDigest) { (void)pbSig; (void)pbPubKey; (void)pbDigest; return FALSE; }
 XBAPI ULONG NTAPI XcModExp(PULONG a, PULONG b, PULONG c, PULONG d, ULONG n) { return BnModExp(a, b, c, d, n); }
 XBAPI void NTAPI XcDESKeyParity(PUCHAR k, ULONG n) { DESKeyParity(k, n); }
 XBAPI void NTAPI XcKeyTable(ULONG c, PUCHAR t, PUCHAR k) { KeyTable(c, t, k); }
 XBAPI void NTAPI XcBlockCrypt(ULONG c, PUCHAR o, PUCHAR i, PUCHAR t, ULONG op) { BlockCrypt(c, o, i, t, op); }
 XBAPI void NTAPI XcBlockCryptCBC(ULONG c, ULONG n, PUCHAR o, PUCHAR i, PUCHAR t, ULONG op, PUCHAR fb) { BlockCryptCBC(c, n, o, i, t, op, fb); }
-XBAPI ULONG NTAPI XcCryptService(ULONG, PVOID) { return 0; }
-XBAPI void NTAPI XcUpdateCrypto(CRYPTO_VECTOR *, PUCHAR pROMHash) { if (pROMHash) memset(pROMHash, 0, 64); }
+XBAPI ULONG NTAPI XcCryptService(ULONG dwOp, PVOID pArgs) { (void)dwOp; (void)pArgs; return 0; }
+XBAPI void NTAPI XcUpdateCrypto(CRYPTO_VECTOR *pNewVector, PUCHAR pROMHash) { (void)pNewVector; if (pROMHash) memset(pROMHash, 0, 64); }
 #else
-static ULONG NTAPI CryptService(ULONG, PVOID) {
+static ULONG NTAPI CryptService(ULONG dwOp, PVOID pArgs) {
+    (void)dwOp;
+    (void)pArgs;
     return 0;
 }
 
@@ -486,8 +490,8 @@ XBAPI ULONG NTAPI XcCryptService(ULONG op, PVOID args) {
 
 // Replace the non-NULL entries; the reference also returns a 64-byte "ROM hash" (not reproduced: zeros).
 XBAPI void NTAPI XcUpdateCrypto(CRYPTO_VECTOR *pNewVector, PUCHAR pROMHash) {
-    auto dst = (PVOID *)&CryptoVector;
-    auto src = (PVOID *)pNewVector;
+    PVOID *dst = (PVOID *)&CryptoVector;
+    PVOID *src = (PVOID *)pNewVector;
     for (int i = 0; pNewVector && i < 16; i++) {
         if (src[i])
             dst[i] = src[i];
@@ -496,5 +500,3 @@ XBAPI void NTAPI XcUpdateCrypto(CRYPTO_VECTOR *pNewVector, PUCHAR pROMHash) {
         memset(pROMHash, 0, 64);
 }
 #endif // !H720_BESPOKE
-
-} // namespace xk::crypto

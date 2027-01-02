@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Last words: a record in CMOS that survives a power cycle (a serial build prints it at the next boot). CMOS bytes 0x70-0x7F (free; 0x10-0x6F and 0x80-0xFF
 // hold the clock signature): 'X', vector, EIP, MCG_STATUS low, bank 1 status low and high; or 'B' and a bug check.
 #include <diagnostics/diagnostics.h>
@@ -11,27 +12,23 @@
 #include <titles/titles.h>
 #endif
 
-namespace xk::diagnostics {
-
 #if !H720_BESPOKE || H720_WATCHDOG
 static void CmosPut32(UCHAR at, ULONG v) {
     for (int i = 0; i < 4; i++)
-        hardware::chipset::WriteCmos((UCHAR)(at + i), (UCHAR)(v >> (8 * i)));
+        WriteCmos((UCHAR)(at + i), (UCHAR)(v >> (8 * i)));
 }
 
-[[maybe_unused]] static ULONG CmosGet32(UCHAR at) {
+__attribute__((unused)) static ULONG CmosGet32(UCHAR at) {
     ULONG v = 0;
     for (int i = 0; i < 4; i++)
-        v |= (ULONG)hardware::chipset::ReadCmos((UCHAR)(at + i)) << (8 * i);
+        v |= (ULONG)ReadCmos((UCHAR)(at + i)) << (8 * i);
     return v;
 }
 
 void SaveExceptionLastWords(ULONG Vector, ULONG Eip) {
     BootMarksOn = FALSE;
-    // 'X' keeps the machine-check words (0x76-0x7E); without machine-check banks the record is 'Y' with CR2 in their place (the address a page fault or the
-    // first fault of a double fault touched), so a fault that halts silently leaves its vector, EIP and CR2.
-    hardware::chipset::WriteCmos(0x70, MachineCheckBanks ? 'X' : 'Y');
-    hardware::chipset::WriteCmos(0x71, (UCHAR)Vector);
+    WriteCmos(0x70, MachineCheckBanks ? 'X' : 'Y');
+    WriteCmos(0x71, (UCHAR)Vector);
     CmosPut32(0x72, Eip);
     if (!MachineCheckBanks)
         CmosPut32(0x76, read_cr2());
@@ -39,44 +36,42 @@ void SaveExceptionLastWords(ULONG Vector, ULONG Eip) {
         CmosPut32(0x76, (ULONG)rdmsr(0x17A));
         ULONGLONG st = rdmsr(0x405);
         CmosPut32(0x7A, (ULONG)st);
-        hardware::chipset::WriteCmos(0x7E, (UCHAR)(st >> 56));
+        WriteCmos(0x7E, (UCHAR)(st >> 56));
     }
 }
 
-// Bug checks: 'B', the code (0x71), the first parameter (0x75) and the caller (0x79); for 0x1E the access violation's address (0x75) and the faulting eip
-// (0x79).
 void SaveBugCheckLastWords(ULONG Code, ULONG P1, ULONG Caller) {
     BootMarksOn = FALSE;
-    hardware::chipset::WriteCmos(0x7D, (UCHAR)LastBootStep());
-    hardware::chipset::WriteCmos(0x70, 'B');
+    WriteCmos(0x7D, (UCHAR)LastBootStep());
+    WriteCmos(0x70, 'B');
     CmosPut32(0x71, Code);
     CmosPut32(0x75, P1);
     CmosPut32(0x79, Caller);
 }
 
-void ReportLastWords() {
-    if (hardware::chipset::ReadCmos(0x70) == 'B') {
+void ReportLastWords(void) {
+    if (ReadCmos(0x70) == 'B') {
         if (CmosGet32(0x71) == 0x1E) {
-            XK_SERIAL("*** previous boot ended in bug check 0x1e: unhandled exception at eip %08lx (an access " "violation's address: %08lx)\n",
+            XK_SERIAL("*** previous boot ended in bug check 0x1e: unhandled exception at eip %08lx (an access violation's address: %08lx)\n",
                       CmosGet32(0x79), CmosGet32(0x75));
         } else {
             XK_SERIAL("*** previous boot ended in bug check %#lx (%#lx), called from %08lx\n", CmosGet32(0x71), CmosGet32(0x75), CmosGet32(0x79));
         }
-        hardware::chipset::WriteCmos(0x70, 0);
+        WriteCmos(0x70, 0);
         BootMarksOn = TRUE;
         return;
     }
-    if (hardware::chipset::ReadCmos(0x70) == 'Y') {
-        XK_SERIAL("*** previous boot ended in exception %u at eip %08lx; cr2 %08lx\n", hardware::chipset::ReadCmos(0x71), CmosGet32(0x72), CmosGet32(0x76));
-        hardware::chipset::WriteCmos(0x70, 0);
+    if (ReadCmos(0x70) == 'Y') {
+        XK_SERIAL("*** previous boot ended in exception %u at eip %08lx; cr2 %08lx\n", ReadCmos(0x71), CmosGet32(0x72), CmosGet32(0x76));
+        WriteCmos(0x70, 0);
         BootMarksOn = TRUE;
         return;
     }
-    if (hardware::chipset::ReadCmos(0x70) != 'X')
+    if (ReadCmos(0x70) != 'X')
         return;
-    XK_SERIAL("*** previous boot ended in exception %u at eip %08lx; MCG_STATUS %08lx, bank 1 status %02x..%08lx\n", hardware::chipset::ReadCmos(0x71),
-              CmosGet32(0x72), CmosGet32(0x76), hardware::chipset::ReadCmos(0x7E), CmosGet32(0x7A));
-    hardware::chipset::WriteCmos(0x70, 0);
+    XK_SERIAL("*** previous boot ended in exception %u at eip %08lx; MCG_STATUS %08lx, bank 1 status %02x..%08lx\n", ReadCmos(0x71),
+              CmosGet32(0x72), CmosGet32(0x76), ReadCmos(0x7E), CmosGet32(0x7A));
+    WriteCmos(0x70, 0);
     BootMarksOn = TRUE;
 }
 #endif // !H720_BESPOKE || H720_WATCHDOG
@@ -122,12 +117,12 @@ bool WdFallbackPath(char *Out, ULONG Cap, ULONG *FolderLen) {
     return true;
 }
 
-void WdArmForTitle() {
+void WdArmForTitle(void) {
     wd_rb_boot_enter(&H720WdRb, WD_FLAG_ARMED);
     ULONG flags = save_flags_cli();
     // #1476 Hole #1: arm H7HB immediately with 12 s LOAD limit before CallTitleEntry()
     // and clear stale WD_HB_F_LATCHED (WdBuildFullPacket already saved prior hang in H7PK).
-    WdHbArmEarly(&H720WdHb, core::WatchdogNowTicks(), (wd_u32)(ULONG)KeGetCurrentThread(), 1);
+    WdHbArmEarly(&H720WdHb, WatchdogNowTicks(), (wd_u32)(ULONG)KeGetCurrentThread(), 1);
     restore_flags(flags);
 }
 
@@ -135,19 +130,19 @@ void WdSetStage(ULONG Stage) {
     wd_rb_set_stage(&H720WdRb, (wd_u8)Stage);
 }
 
-bool WdIsArmed() {
+bool WdIsArmed(void) {
     return wd_rb_valid(&H720WdRb) && (H720WdRb.flags & WD_FLAG_ARMED) != 0;
 }
 
-bool WdIsInHandoff() {
+bool WdIsInHandoff(void) {
     return WdInHandoff != 0;
 }
 
 void WdNoteColdReset(UCHAR Kind, ULONG Code, ULONG Eip) {
-    hardware::chipset::WriteCmos(0x61, Kind);
-    hardware::chipset::WriteCmos(0x62, (UCHAR)Code);
+    WriteCmos(0x61, Kind);
+    WriteCmos(0x62, (UCHAR)Code);
     CmosPut32(0x63, Eip);
-    hardware::chipset::WriteCmos(0x67, (UCHAR)(Code >> 8));
+    WriteCmos(0x67, (UCHAR)(Code >> 8));
 }
 
 static ULONG WdCrc32(const UCHAR *p, ULONG start, ULONG end) {
@@ -173,14 +168,23 @@ static bool WdReadable(ULONG va, ULONG n) {
 static void WdPut32(UCHAR *b, ULONG off, ULONG v) { memcpy(b + off, &v, 4); }
 static void WdPut16(UCHAR *b, ULONG off, USHORT v) { memcpy(b + off, &v, 2); }
 
+static void WdCopyFloat3(UCHAR *ext, ULONG src, ULONG dst) {
+    for (ULONG i = 0; i < 3; i++) {
+        ULONG bits = *(const volatile ULONG *)(src + i * 4u);
+        if ((bits & 0x7F800000u) == 0x7F800000u)
+            bits = 0; // scrub NaN/Inf
+        WdPut32(ext, dst + i * 4u, bits);
+    }
+}
+
 // Populate full 1,536 B H7PK inside H720H7Pk (export 451) at fault time so real GPRs,
 // stack dwords, NV2A/APU/NIC/free-RAM state, and live Halo map/crumbs/coords survive warm reboot.
 static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULONG Cr2, ULONG Extra,
                               bool haveEp, wd_u32 epFlag, wd_u32 epSeq) {
     // Snapshot any registered live game context from H720H7Pk + WD_GAME_CTX_OFF before clearing body.
-    wd_game_ctx_t gctx = {};
+    wd_game_ctx_t gctx = {0};
     bool hasCtx = false;
-    auto *regCtx = (wd_game_ctx_t *)(H720H7Pk + WD_GAME_CTX_OFF);
+    wd_game_ctx_t *regCtx = (wd_game_ctx_t *)(H720H7Pk + WD_GAME_CTX_OFF);
     if (regCtx->magic == WD_GAME_CTX_MAGIC && regCtx->version == WD_GAME_CTX_VER) {
         memcpy(&gctx, regCtx, sizeof(gctx));
         hasCtx = true;
@@ -247,8 +251,8 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
     WdPut32(rec, 0x0B4, haveEp ? epSeq : 0u);
     WdPut32(rec, 0x0B8, ((*(const volatile ULONG *)0xFEF00094u & 0xFFFFu) << 16) |
                         (*(const volatile ULONG *)0xFEF00084u & 0xFFFFu));            // NIC RX|TX_CTL
-    WdPut32(rec, 0x0BC, memory::AvailablePages);                                      // free RAM pages
-    WdPut32(rec, 0x0C0, (hardware::chipset::SmcLastReason & 0xFFFFu) |
+    WdPut32(rec, 0x0BC, AvailablePages);                                              // free RAM pages
+    WdPut32(rec, 0x0C0, (SmcLastReason & 0xFFFFu) |
                         ((ULONG)KiPcr.Irql << 16) | ((WdOomCount & 0xFFu) << 24));
 
     // Prior-boot crumbs[16] oldest-first (0x0D0..0x1CF)
@@ -308,16 +312,8 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
         memcpy(ext + 0x010, "boot", 5);
     memcpy(ext + 0x030, rec + 0x024, 16); // exact build_tag mirror
     if (hasCtx && gctx.cam_va && WdReadable(gctx.cam_va, 0x2C)) {
-        auto copyF3 = [&](ULONG src, ULONG dst) {
-            for (ULONG i = 0; i < 3; i++) {
-                ULONG bits = *(const volatile ULONG *)(src + i * 4u);
-                if ((bits & 0x7F800000u) == 0x7F800000u)
-                    bits = 0; // scrub NaN/Inf
-                WdPut32(ext, dst + i * 4u, bits);
-            }
-        };
-        copyF3(gctx.cam_va, 0x040);        // cam_pos
-        copyF3(gctx.cam_va + 0x20u, 0x04C); // cam_fwd
+        WdCopyFloat3(ext, gctx.cam_va, 0x040);        // cam_pos
+        WdCopyFloat3(ext, gctx.cam_va + 0x20u, 0x04C); // cam_fwd
     }
     ULONG bsp = H720WdRb.stage;
     if (hasCtx && gctx.bsp_va && WdReadable(gctx.bsp_va, 2))
@@ -372,17 +368,18 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
     H720H7Rb[0] = WD_RB_MAGIC;
 }
 
-[[noreturn]] void WdHandoffRegs(ULONG Cause, ULONG Code, const WdFaultRegs *Regs, ULONG Cr2, ULONG Extra) {
-    cli(); WdFaultRegs local = {}; // cli-bounded: noreturn watchdog handoff into KiQuickReboot
+XK_NORETURN void WdHandoffRegs(ULONG Cause, ULONG Code, const WdFaultRegs *Regs, ULONG Cr2, ULONG Extra) {
+    cli();
+    WdFaultRegs local = {0}; // cli-bounded: noreturn watchdog handoff into KiQuickReboot
     if (Regs)
         local = *Regs;
     if (WdInHandoff) {
         WdNoteColdReset('R', Code, local.Eip);
         HalReturnToFirmware(4); // re-entrant fault during handoff: immediate fatal reset (no FS wait under cli())
     }
-    WdInHandoff = 1; BootMarksResume(); BootStep(STEP_SHUT_BEGIN); // #1053: CMOS steps survive handoff stall
-    // Read-only pre-quiesce EP fault harvest (before KiQuickRebootQuiesce halts the APU; store nothing to MMIO).
-    // Guard on NV_PAPU_EPRST == 3 (EP+DSP running): reading EP P-RAM while EPRST=0 can wedge MCPX silicon.
+    WdInHandoff = 1;
+    BootMarksResume();
+    BootStep(STEP_SHUT_BEGIN); // #1053: CMOS steps survive handoff stall
     bool haveEpFault = false;
     wd_u32 epFlag = 0, epSeq = 0, epTicks = 0;
     if (((*(const volatile wd_u32 *)WD_EP_MMIO_EPRST) & WD_EP_EPRST_RUN) == WD_EP_EPRST_RUN &&
@@ -393,7 +390,7 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
         haveEpFault = true;
     }
     if (H720WdRb.stage <= WD_STAGE_GAME_INIT && H720WdHb.magic == WD_HB_MAGIC && H720WdHb.beat > 1u)
-        wd_rb_set_stage(&H720WdRb, (wd_u8)WD_STAGE_MENU); // title already reached Present loop; reseal CRC before record_fault (#1476)
+        wd_rb_set_stage(&H720WdRb, (wd_u8)WD_STAGE_MENU);
     wd_rb_record_fault(&H720WdRb, (wd_u8)Cause, Code, local.Eip, local.Esp, Cr2, Extra);
     if (haveEpFault)
         wd_rb_store_ep_fault(&H720WdRb, epFlag, epSeq, epTicks);
@@ -406,12 +403,12 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
         if (WdFolderLen && WdFolderLen < n && H720WdRelaunchPath[WdFolderLen] == '\\')
             H720WdRelaunchPath[WdFolderLen] = ';';
     }
-    hardware::ide::SettleDisk(false);
+    SettleDisk(false);
     KiQuickReboot();
 }
 
-[[noreturn]] void WdHandoff(ULONG Cause, ULONG Code, ULONG Eip, ULONG Esp, ULONG Cr2, ULONG Extra) {
-    WdFaultRegs r = {};
+XK_NORETURN void WdHandoff(ULONG Cause, ULONG Code, ULONG Eip, ULONG Esp, ULONG Cr2, ULONG Extra) {
+    WdFaultRegs r = {0};
     r.Eip = Eip;
     r.Esp = Esp;
     r.Vector = Code;
@@ -427,5 +424,3 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
 }
 #endif
 #endif // H720_WATCHDOG
-
-} // namespace xk::diagnostics

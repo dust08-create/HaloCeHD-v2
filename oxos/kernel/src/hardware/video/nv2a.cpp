@@ -1,5 +1,6 @@
 // The NV2A graphics engine at a cold boot: brought to a valid live context, as a stock console's boot animation leaves it
 // (spec/oxos_internal/24_graphics_engine_init.md).
+#include <hardware/video/video.h>
 #include <hardware/chipset/chipset.h>
 #include <arch/arch.h>
 #include <hardware/video/gpu_context.h>

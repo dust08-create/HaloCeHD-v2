@@ -6,14 +6,15 @@
 #include <runtime/types.h>
 
 // A device on the bus: its address (0 until SET_ADDRESS), endpoint 0's packet size and its speed.
-struct USB_DEVICE {
+typedef struct _USB_DEVICE {
     UCHAR Address;
     UCHAR MaxPacket0;
     bool LowSpeed;
-};
+} USB_DEVICE;
 
-constexpr ULONG USB_HOST_PIPES = 4; // interrupt-IN pipes: one per controller port
+#define USB_HOST_PIPES ((ULONG)4)
 
+#ifdef __cplusplus
 namespace xk::hardware::usb {
 
 // --- The host controller (host_controller.cpp)
@@ -41,3 +42,14 @@ using DEVICE_FOUND = void (*)(const USB_DEVICE &Device, const UCHAR *Configurati
 void SetUpDevices(DEVICE_FOUND Found);
 
 } // namespace xk::hardware::usb
+#else
+typedef void (*DEVICE_FOUND)(const USB_DEVICE *Device, const UCHAR *Configuration, LONG Length);
+bool UsbStart(void);
+void UsbStop(void);
+ULONG UsbRootPorts(void);
+bool UsbResetPort(ULONG Port, bool *LowSpeed);
+LONG UsbControlTransfer(const USB_DEVICE *Device, UCHAR RequestType, UCHAR Request, USHORT Value, USHORT Index, USHORT Length, PVOID Data);
+bool UsbOpenPipe(ULONG Pipe, const USB_DEVICE *Device, UCHAR Endpoint, USHORT MaxPacket);
+LONG UsbReadPipe(ULONG Pipe, PVOID Data, ULONG Size);
+void UsbSetUpDevices(DEVICE_FOUND Found);
+#endif

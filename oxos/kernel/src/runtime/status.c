@@ -1,13 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // NTSTATUS -> Win32 error translation (spec/stock/13: the reference's algorithm; the table holds common codes only).
 #include <runtime/runtime.h>
 #include <runtime/types.h>
 
-namespace xk::runtime {
-
-struct RTL_STATUS_MAP {
+typedef struct _RTL_STATUS_MAP {
     ULONG Status;
     ULONG Error;
-};
+} RTL_STATUS_MAP;
 
 static const RTL_STATUS_MAP StatusToDosErrorTable[] = {
     {0x00000000, 0},    // STATUS_SUCCESS
@@ -74,13 +73,11 @@ XBAPI ULONG NTAPI RtlNtStatusToDosError(NTSTATUS Status) {
         return s & 0xFFFF;
     if ((s >> 28) == 0xD)
         s &= ~0x30000000u;
-    for (const auto &m : StatusToDosErrorTable) {
-        if (m.Status == s)
-            return m.Error;
+    for (ULONG i = 0; i < sizeof(StatusToDosErrorTable) / sizeof(StatusToDosErrorTable[0]); i++) {
+        if (StatusToDosErrorTable[i].Status == s)
+            return StatusToDosErrorTable[i].Error;
     }
     if ((s >> 16) == 0xC001)
         return s & 0xFFFF;
     return 317; // ERROR_MR_MID_NOT_FOUND
 }
-
-} // namespace xk::runtime

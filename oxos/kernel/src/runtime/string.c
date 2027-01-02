@@ -1,8 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Counted strings (ANSI OBJECT_STRING / STRING and UNICODE_STRING), as used by Ob and Io.
 #include <runtime/runtime.h>
 #include <objects/objects.h>
-
-namespace xk::runtime {
 
 XBAPI CHAR NTAPI RtlUpperChar(CHAR Character) {
     return (CHAR)toupper((UCHAR)Character);
@@ -130,15 +129,13 @@ XBAPI NTSTATUS NTAPI RtlUnicodeStringToAnsiString(PANSI_STRING DestinationString
 XBAPI void NTAPI RtlFreeAnsiString(PANSI_STRING AnsiString) {
     if (AnsiString->Buffer)
         ExFreePool(AnsiString->Buffer);
-    AnsiString->Buffer = nullptr;
+    AnsiString->Buffer = NULL;
     AnsiString->Length = AnsiString->MaximumLength = 0;
 }
 
 XBAPI void NTAPI RtlFreeUnicodeString(PUNICODE_STRING UnicodeString) {
     if (UnicodeString->Buffer)
         ExFreePool(UnicodeString->Buffer);
-    UnicodeString->Buffer = nullptr;
+    UnicodeString->Buffer = NULL;
     UnicodeString->Length = UnicodeString->MaximumLength = 0;
 }
-
-} // namespace xk::runtime
