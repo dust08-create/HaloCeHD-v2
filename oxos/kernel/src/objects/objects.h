@@ -10,7 +10,11 @@ typedef struct _OBJECT_ATTRIBUTES {
     ULONG Attributes;
 } OBJECT_ATTRIBUTES, *POBJECT_ATTRIBUTES;
 
-constexpr ULONG OBJ_INHERIT = 0x02, OBJ_PERMANENT = 0x10, OBJ_EXCLUSIVE = 0x20, OBJ_CASE_INSENSITIVE = 0x40, OBJ_OPENIF = 0x80;
+#define OBJ_INHERIT ((ULONG)0x02)
+#define OBJ_PERMANENT ((ULONG)0x10)
+#define OBJ_EXCLUSIVE ((ULONG)0x20)
+#define OBJ_CASE_INSENSITIVE ((ULONG)0x40)
+#define OBJ_OPENIF ((ULONG)0x80)
 
 #define NtCurrentThread() ((HANDLE)-2)
 #define ObDosDevicesDirectory() ((HANDLE)-3)
@@ -44,7 +48,9 @@ typedef struct _OBJECT_HEADER {
 } OBJECT_HEADER, *POBJECT_HEADER;
 XK_SIZE(OBJECT_HEADER, 0x10);
 
-constexpr ULONG OB_FLAG_NAMED_OBJECT = 1, OB_FLAG_PERMANENT_OBJECT = 2, OB_FLAG_ATTACHED_OBJECT = 4;
+#define OB_FLAG_NAMED_OBJECT ((ULONG)1)
+#define OB_FLAG_PERMANENT_OBJECT ((ULONG)2)
+#define OB_FLAG_ATTACHED_OBJECT ((ULONG)4)
 
 // 16 more bytes in front of named objects.
 typedef struct _OBJECT_HEADER_NAME_INFO {
@@ -54,7 +60,7 @@ typedef struct _OBJECT_HEADER_NAME_INFO {
 } OBJECT_HEADER_NAME_INFO, *POBJECT_HEADER_NAME_INFO;
 XK_SIZE(OBJECT_HEADER_NAME_INFO, 0x10);
 
-constexpr ULONG OB_NUMBER_HASH_BUCKETS = 11;
+#define OB_NUMBER_HASH_BUCKETS 11U
 typedef struct _OBJECT_DIRECTORY {
     POBJECT_HEADER_NAME_INFO HashBuckets[OB_NUMBER_HASH_BUCKETS];
 } OBJECT_DIRECTORY, *POBJECT_DIRECTORY;
@@ -87,9 +93,9 @@ static inline POBJECT_HEADER_NAME_INFO OBJECT_HEADER_TO_NAME_INFO(POBJECT_HEADER
 }
 
 // The object types and the handle table (exported).
-XBAPI OBJECT_TYPE ObDirectoryObjectType, ObSymbolicLinkObjectType, PsThreadObjectType, ExEventObjectType, ExMutantObjectType, ExSemaphoreObjectType,
+XBAPI_EXTERN OBJECT_TYPE ObDirectoryObjectType, ObSymbolicLinkObjectType, PsThreadObjectType, ExEventObjectType, ExMutantObjectType, ExSemaphoreObjectType,
     ExTimerObjectType;
-XBAPI OBJECT_HANDLE_TABLE ObpObjectHandleTable;
+XBAPI_EXTERN OBJECT_HANDLE_TABLE ObpObjectHandleTable;
 
 XBAPI NTSTATUS NTAPI ObCreateObject(POBJECT_TYPE ObjectType, POBJECT_ATTRIBUTES ObjectAttributes, ULONG ObjectBodySize, PVOID *Object);
 XBAPI NTSTATUS NTAPI ObInsertObject(PVOID Object, POBJECT_ATTRIBUTES ObjectAttributes, ULONG ObjectPointerBias, PHANDLE Handle);
@@ -104,28 +110,33 @@ XBAPI void NTAPI ObMakeTemporaryObject(PVOID Object);
 XBAPI NTSTATUS NTAPI NtClose(HANDLE Handle);
 XBAPI NTSTATUS NTAPI NtDuplicateObject(HANDLE SourceHandle, PHANDLE TargetHandle, ULONG Options);
 
-namespace xk::objects {
-
-void InitObjectManager();
-// OpenPathTarget: a target that goes past a device into a path must be an existing folder (IoCreateSymbolicLink, spec/stock/26 §3).
-NTSTATUS CreateSymbolicLink(POBJECT_STRING LinkName, POBJECT_STRING TargetName, bool OpenPathTarget = false);
-
 // Names as the object manager keeps them (a length and the text, no 0 needed), made from a C string; OXOS's own code passes C strings to the functions below.
-inline OBJECT_STRING ObjectName(const char *Text) {
+static inline OBJECT_STRING ObjectName(const char *Text) {
+    OBJECT_STRING s;
     USHORT length = (USHORT)strlen(Text);
-    return {length, (USHORT)(length + 1), (PCHAR)Text};
+    s.Length = length;
+    s.MaximumLength = (USHORT)(length + 1);
+    s.Buffer = (PCHAR)Text;
+    return s;
 }
-POBJECT_DIRECTORY CreateDirectory(const char *Path); // a permanent object directory (\Device, \Device\Virtual0), or null; object_manager.cpp
+
+void InitObjectManager(void);
+// OpenPathTarget: a target that goes past a device into a path must be an existing folder (IoCreateSymbolicLink, spec/stock/26 §3).
+NTSTATUS CreateSymbolicLink(POBJECT_STRING LinkName, POBJECT_STRING TargetName, bool OpenPathTarget);
+POBJECT_DIRECTORY CreateDirectory(const char *Path); // a permanent object directory (\Device, \Device\Virtual0), or null; object_manager.c
 // Waitable dispatcher header for an object (applies the type's DefaultObject rule).
 PVOID GetWaitableObject(PVOID Object);
 
-} // namespace xk::objects
-
-constexpr NTSTATUS STATUS_OBJECT_NAME_EXISTS = 0x40000000, STATUS_INVALID_HANDLE = (NTSTATUS)0xC0000008, STATUS_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024,
-                   STATUS_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033, STATUS_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
-                   STATUS_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, STATUS_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A,
-                   STATUS_INSUFFICIENT_RESOURCES_OB = (NTSTATUS)0xC000009A, STATUS_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
-                   STATUS_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023;
+#define STATUS_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000)
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+#define STATUS_OBJECT_TYPE_MISMATCH ((NTSTATUS)0xC0000024)
+#define STATUS_OBJECT_NAME_INVALID ((NTSTATUS)0xC0000033)
+#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
+#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035)
+#define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xC000003A)
+#define STATUS_INSUFFICIENT_RESOURCES_OB ((NTSTATUS)0xC000009A)
+#define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001A)
+#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023)
 
 // Executive objects and Ps (spec/stock/10 §5-6)
 XBAPI NTSTATUS NTAPI NtCreateEvent(PHANDLE EventHandle, POBJECT_ATTRIBUTES ObjectAttributes, EVENT_TYPE EventType, BOOLEAN InitialState);
@@ -142,25 +153,25 @@ XBAPI NTSTATUS NTAPI NtQueryDirectoryObject(HANDLE DirectoryHandle, PVOID Buffer
 XBAPI NTSTATUS NTAPI NtOpenSymbolicLinkObject(PHANDLE LinkHandle, POBJECT_ATTRIBUTES ObjectAttributes);
 XBAPI NTSTATUS NTAPI NtQuerySymbolicLinkObject(HANDLE LinkHandle, POBJECT_STRING LinkTarget, PULONG ReturnedLength);
 
-// The executive objects' query results and the timer APC (objects/handle_objects.cpp).
-struct EVENT_BASIC_INFORMATION {
+// The executive objects' query results and the timer APC (objects/handle_objects.c).
+typedef struct _EVENT_BASIC_INFORMATION {
     EVENT_TYPE EventType;
     LONG EventState;
-};
-struct MUTANT_BASIC_INFORMATION {
+} EVENT_BASIC_INFORMATION;
+typedef struct _MUTANT_BASIC_INFORMATION {
     LONG CurrentCount;
     BOOLEAN OwnedByCaller;
     BOOLEAN AbandonedState;
-};
-struct SEMAPHORE_BASIC_INFORMATION {
+} MUTANT_BASIC_INFORMATION;
+typedef struct _SEMAPHORE_BASIC_INFORMATION {
     LONG CurrentCount;
     LONG MaximumCount;
-};
+} SEMAPHORE_BASIC_INFORMATION;
 typedef void(NTAPI *PTIMER_APC_ROUTINE)(PVOID TimerContext, ULONG TimerLowValue, LONG TimerHighValue);
-struct TIMER_BASIC_INFORMATION {
+typedef struct _TIMER_BASIC_INFORMATION {
     LARGE_INTEGER RemainingTime;
     BOOLEAN TimerState;
-};
+} TIMER_BASIC_INFORMATION;
 
 XBAPI NTSTATUS NTAPI NtCreateTimer(PHANDLE TimerHandle, POBJECT_ATTRIBUTES ObjectAttributes, TIMER_TYPE TimerType);
 XBAPI NTSTATUS NTAPI NtSetTimerEx(HANDLE TimerHandle, PLARGE_INTEGER DueTime, PTIMER_APC_ROUTINE TimerApcRoutine, KPROCESSOR_MODE ApcMode, PVOID TimerContext,
@@ -175,5 +186,5 @@ XBAPI NTSTATUS NTAPI NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount);
 XBAPI NTSTATUS NTAPI NtQuerySemaphore(HANDLE SemaphoreHandle, SEMAPHORE_BASIC_INFORMATION *SemaphoreInformation);
 XBAPI NTSTATUS NTAPI NtSignalAndWaitForSingleObjectEx(HANDLE SignalHandle, HANDLE WaitHandle, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable,
                                                       PLARGE_INTEGER Timeout);
-XBAPI NTSTATUS NTAPI NtYieldExecution();
+XBAPI NTSTATUS NTAPI NtYieldExecution(void);
 XBAPI NTSTATUS NTAPI NtOpenDirectoryObject(PHANDLE DirectoryHandle, POBJECT_ATTRIBUTES ObjectAttributes);

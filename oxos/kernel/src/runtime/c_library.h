@@ -18,10 +18,6 @@
 typedef __SIZE_TYPE__ size_t;
 #endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 // Memory (memory.cpp): the compiler also calls memcpy and memset for copies and zeroing.
 void *XK_C(memcpy)(void *Destination, const void *Source, size_t Count);
 void *XK_C(memmove)(void *Destination, const void *Source, size_t Count);
@@ -60,6 +56,3 @@ int XK_C(isalnum)(int Character);
 int XK_C(snprintf)(char *Buffer, size_t Size, const char *Format, ...);
 int XK_C(vsnprintf)(char *Buffer, size_t Size, const char *Format, __builtin_va_list Args);
 
-#ifdef __cplusplus
-}
-#endif

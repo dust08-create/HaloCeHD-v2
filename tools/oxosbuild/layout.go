@@ -32,16 +32,17 @@ const (
 var (
 	titleCall  = []byte{0xff, 0x15, 0x28, 0x01, 0x01, 0x00}
 	otherCalls = [][]byte{{0xff, 0x15, 0x10, 0x00, 0x00, 0x80}, {0xff, 0x15, 0x0c, 0x00, 0x00, 0x80}}
-	// no64KCrossing: name below namespace xk -> bytes.
-	no64KCrossing = map[string]uint64{"hardware::ide::PrdTable": 33 * 8}
+	// no64KCrossing: plain C symbol name (or qualified name below xk) -> bytes.
+	no64KCrossing = map[string]uint64{"PrdTable": 33 * 8}
 
 	reBootSection = regexp.MustCompile(`^\s*([0-9a-f]{4}):[0-9a-f]{8} [0-9a-f]{8}H (\.xka|\.xkb)\S*`)
-	reXkfSection  = regexp.MustCompile(`^\s*([0-9a-f]{4}):[0-9a-f]{8} [0-9a-f]{8}H (\.xkf_(?:dvd|exf|vdv))\S*`)
+	reXkfSection  = regexp.MustCompile(`^\s*([0-9a-f]{4}):[0-9a-f]{8} [0-9a-f]{8}H (\.xkf_(?:dvd|exf|vdv|fat))\S*`)
 	// xkfAllow lists the resident/peer objects permitted to reference symbols inside each conditional .xkf_* section (guarded by XkfHas*).
 	xkfAllow = map[string][]string{
 		".xkf_exf": {"volume_exfat.obj", "directory_exfat.obj", "mount.obj", "volume.obj", "dispatch.obj", "init.obj"},
 		".xkf_vdv": {"virtual_disc.obj", "init.obj"},
 		".xkf_dvd": {"dvd_drive.obj", "xdvdfs.obj", "mount.obj", "virtual_disc.obj", "init.obj"},
+		".xkf_fat": {"volume_fatx.obj", "directory_fatx.obj", "mount.obj", "init.obj"},
 	}
 	reMapSymbol   = regexp.MustCompile(`^\s*([0-9a-f]{4}):[0-9a-f]{8}\s+(\S+)\s+[0-9a-f]{16}\s+(?:\S+\s+)*?(\S+\.obj)\s*$`)
 	reMapAddr     = regexp.MustCompile(`^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s`)
@@ -187,7 +188,7 @@ func xkfErrors(c *layoutConfig, p *pe, lines []string) ([]string, uint32, error)
 			}
 		}
 	}
-	for _, pair := range [][2]string{{"_xkf_dvd_start", "_xkf_dvd_end"}, {"_xkf_exfat_start", "_xkf_exfat_end"}, {"_xkf_vdvd_start", "_xkf_vdvd_end"}} {
+	for _, pair := range [][2]string{{"_xkf_dvd_start", "_xkf_dvd_end"}, {"_xkf_exfat_start", "_xkf_exfat_end"}, {"_xkf_vdvd_start", "_xkf_vdvd_end"}, {"_xkf_fatx_start", "_xkf_fatx_end"}} {
 		lo, ok1 := xkfBounds[pair[0]]
 		hi, ok2 := xkfBounds[pair[1]]
 		if (ok1 || ok2) && (!ok1 || !ok2 || lo&0xFFF != 0 || hi&0xFFF != 0 || hi <= lo) {
@@ -219,11 +220,19 @@ func crossingErrors(lines []string) []string {
 	found := map[string]uint64{}
 	for _, line := range lines {
 		if m := reMapAddr.FindStringSubmatch(line); m != nil {
-			if n := layoutQualifiedName(m[1]); n != "" {
-				if _, ok := no64KCrossing[n]; ok {
-					if v, err := strconv.ParseUint(m[2], 16, 64); err == nil {
-						found[n] = v
+			n := layoutQualifiedName(m[1])
+			if n != "" {
+				if _, ok := no64KCrossing[n]; !ok {
+					if i := strings.LastIndex(n, "::"); i >= 0 {
+						n = n[i+2:]
 					}
+				}
+			} else if p := rePlainName.FindStringSubmatch(m[1]); p != nil {
+				n = p[1]
+			}
+			if _, ok := no64KCrossing[n]; ok {
+				if v, err := strconv.ParseUint(m[2], 16, 64); err == nil {
+					found[n] = v
 				}
 			}
 		}

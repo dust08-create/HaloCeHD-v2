@@ -1,7 +1,8 @@
-// The drive's UDMA mode on request (H720 #786, D-arch-271). Pure checks on plain integers, so the disk driver (hard_disk.cpp) and its host test
+// The drive's UDMA mode on request (H720 #786, D-arch-271). Pure checks on plain integers, so the disk driver (hard_disk.c) and its host test
 // (tests/unit/disk_udma_sim.cpp) compile the same code. The kernel starts every title at UDMA 2 and never raises the mode by itself: a running title asks for
 // UDMA 0 to 6 (SET FEATURES 0xEF, feature 0x03, count 0x40 + N through the IDE pass-through request), and the driver sends it only if the drive lists it.
 #pragma once
+#include <stdbool.h>
 
 #ifndef H720_UDMA
 #define H720_UDMA H720_PROBE1 // on in the probe kernel; -DH720_UDMA=0 leaves the request out
@@ -27,13 +28,18 @@ static inline bool UdmaStepDown(unsigned char IcrcCount, unsigned char Mode) {
 // controller with timing registers from 0x50 and UDMA up to mode 5. There the UDMA timing of drive N (channel * 2 + device, the hard disk is the primary master:
 // 0) is the byte at 0x60 + (3 - N), so the hard disk's is 0x63 and the DVD drive's (the primary slave) 0x62. The byte is 0xC0 ORed with a code for the cycle:
 // UDMA 0 (120 ns) 2, 1 (80 ns) 1, 2 (60 ns) 0, 3 (45 ns) 4, 4 (30 ns) 5, and 5 (20 ns) 6, which that driver sets as a special case. Mode 2 = 0xC0 is what the
-// kernel has written to all four bytes since the first boot (chipset.cpp), which fits. The codes of modes 3 to 5 come from that source; 0 to 2 agree with it in
+// kernel has written to all four bytes since the first boot (chipset.c), which fits. The codes of modes 3 to 5 come from that source; 0 to 2 agree with it in
 // two of its clock cases. UDMA 6 (#790, D-arch-291) is MEASURED on the console's drive, not taken from a table (probes 15d to 15e): the drive at UDMA 6 with the
 // controller byte 0xC6 (the UDMA 5 timing) writes fastest; every other byte, 0xC7 included, made writes slower, and bits 3 to 5 of the byte never stick. So UDMA 6
 // is the drive at 6 with the controller at the UDMA 5 timing, and 0xC6 stands for both modes 5 and 6 below.
-constexpr unsigned char UDMA_CTL_BYTE_PCI = 0x63; // the hard disk's UDMA timing byte in the IDE function's configuration space (bus 0, device 9, function 0)
-constexpr unsigned char UDMA_CTL_SAFE = 0xC0;     // UDMA 2: what the kernel sets at every start, and what the controller falls back to when a mode change failed
-constexpr unsigned char UDMA_CTL_TOP = 6;         // the fastest mode there is
+#define UDMA_CTL_BYTE_PCI ((unsigned char)0x63)
+#define UDMA_CTL_SAFE ((unsigned char)0xC0)
+#define UDMA_CTL_TOP ((unsigned char)6)
+#define UDMA_STATS_KEPT_END 0x161U
+#define IDE_ST_BSY ((unsigned char)0x80)
+#define IDE_ST_DRDY ((unsigned char)0x40)
+#define IDE_ST_DRQ ((unsigned char)0x08)
+#define UDMA_START_TRIES 3U
 
 // The mode the controller can follow: a request above 6 becomes 6 (the callers refuse it before, UdmaChangeMode).
 static inline unsigned char UdmaClampMode(unsigned char Mode) {
@@ -65,47 +71,50 @@ static inline unsigned char UdmaCtlAfter(bool DriveAccepted, unsigned char Mode,
 }
 
 // The whole change in one place, so the driver and its host test (tests/unit/disk_udma_sim.cpp) run the same steps. The caller is at the channel's IRQL with the
-// channel idle (nothing in flight on the bus): the drive is told first, then the controller follows it. Env supplies:
-//   bool Listed(unsigned char Mode)      the drive's IDENTIFY data lists the mode (and there is IDENTIFY data)
-//   bool Send(unsigned char Mode)        SET FEATURES transfer mode, true when the drive accepted it
-//   void Accepted(unsigned char Mode)    the mode in use is now Mode
-//   void Refused()                       the drive did not accept it (counted)
-//   unsigned char Current()              the mode in use before this change (the drive stays in it when it refuses)
-//   bool SetController(unsigned char Byte)  the controller's timing byte, written and read back; false when the read-back is not what was written
-//   void Mismatch()                      the read-back differed (counted)
-// True when a command was sent (the caller waits for the drive to be ready again); *Worked says whether drive and controller are both in the mode now. A mode the
-// drive refuses leaves it in its previous mode and puts the controller at the slower of that and UDMA 2 (UdmaCtlAfter). A controller byte that does not read
-// back as written (the write did not stick) is counted, the controller goes to UDMA 2 and the drive is sent back to UDMA 2 too, so the two still agree.
-template <class Env>
-static inline bool UdmaChangeMode(Env &E, unsigned char Mode, bool *Worked) {
+// channel idle (nothing in flight on the bus): the drive is told first, then the controller follows it.
+typedef struct _UDMA_ENV {
+    bool (*Listed)(unsigned char Mode);
+    bool (*Send)(unsigned char Mode);
+    void (*Accepted)(unsigned char Mode);
+    void (*Refused)(void);
+    unsigned char (*Current)(void);
+    bool (*SetController)(unsigned char Byte);
+    void (*Mismatch)(void);
+} UDMA_ENV;
+
+static inline bool UdmaChangeModeEnv(const UDMA_ENV *E, unsigned char Mode, bool *Worked) {
     if (Worked)
         *Worked = false;
     if (Mode > 6)
         return false;
     Mode = UdmaClampMode(Mode);
-    if (!E.Listed(Mode))
+    if (!E->Listed(Mode))
         return false;
-    unsigned char previous = E.Current();
-    bool ok = E.Send(Mode);
+    unsigned char previous = E->Current();
+    bool ok = E->Send(Mode);
     if (ok)
-        E.Accepted(Mode);
+        E->Accepted(Mode);
     else
-        E.Refused();
-    if (!E.SetController(UdmaCtlAfter(ok, Mode, previous))) {
-        E.Mismatch();
+        E->Refused();
+    if (!E->SetController(UdmaCtlAfter(ok, Mode, previous))) {
+        E->Mismatch();
         ok = false;
-        if (!E.SetController(UDMA_CTL_SAFE))
-            E.Mismatch();
-        if (E.Current() != 2) { // the drive may be faster than the controller we can be sure of
-            if (E.Send(2))
-                E.Accepted(2);
+        if (!E->SetController(UDMA_CTL_SAFE))
+            E->Mismatch();
+        if (E->Current() != 2) { // the drive may be faster than the controller we can be sure of
+            if (E->Send(2))
+                E->Accepted(2);
             else
-                E.Refused();
+                E->Refused();
         }
     }
     if (Worked)
         *Worked = ok;
     return true;
+}
+
+static inline bool UdmaChangeMode(const UDMA_ENV *E, unsigned char Mode, bool *Worked) {
+    return UdmaChangeModeEnv(E, Mode, Worked);
 }
 
 // The request the first command of a start sends (UdmaAsk, mode + 1 or 0 for none): after a quick restart the drive may be in any mode (a title raised it, an
@@ -129,15 +138,11 @@ static inline bool UdmaStatsKept(bool MagicOk, unsigned int Size, unsigned int M
     return MagicOk && Size >= MinSize && Size <= NowSize && IdentifyValid;
 }
 
-// The end of the last field a block of an older build is kept up to (offsetof(UdmaMode) + 1, asserted in hard_disk.cpp); the block's offsets up to here never change.
-constexpr unsigned UDMA_STATS_KEPT_END = 0x161;
-
 // #790 (probe 15c, after 15 and 15b froze on a restart from a drive above UDMA 2): every start, quick or through the loader, begins with the same steps, whatever the
 // previous kernel left the drive doing: stop the bus master, clear its status, put the controller at UDMA 2, reset the channel (SRST), wait for the drive to be idle,
 // then SET FEATURES (PIO 4, UDMA 2) and IDENTIFY. So drive and controller start equal, and nothing of the old state (a half-done DMA command, a data request, a
 // mode above 2) is left to meet the first command. A drive is idle when it is not busy and has no data request (DRQ): not-busy and ready alone also holds for a
 // command half done with DRQ set.
-constexpr unsigned char IDE_ST_BSY = 0x80, IDE_ST_DRDY = 0x40, IDE_ST_DRQ = 0x08;
 static inline bool IdeStartIdle(unsigned char Status) {
     return (Status & (IDE_ST_BSY | IDE_ST_DRQ)) == 0;
 }
@@ -146,7 +151,6 @@ static inline bool IdeStartReady(unsigned char Status, bool GraceOver) {
     return IdeStartIdle(Status) && ((Status & IDE_ST_DRDY) || GraceOver);
 }
 // The attempts at the start-up (reset, SET FEATURES, IDENTIFY): a failed one is counted and tried again after a new reset; only the last failing is fatal.
-constexpr unsigned UDMA_START_TRIES = 3;
 static inline bool UdmaStartRetry(unsigned Tried) {
     return Tried < UDMA_START_TRIES;
 }

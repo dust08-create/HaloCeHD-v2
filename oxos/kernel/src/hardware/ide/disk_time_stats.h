@@ -2,11 +2,12 @@
 // (tests/unit/disk_time_stats_sim.cpp) compile the same code. Times are PM timer ticks (3.375 MHz, 3375 per ms). Sums are 32 bits: they wrap after 1272 s of
 // summed time (one level load is far below that; poke StatsReset between measurements).
 #pragma once
+#include <stdbool.h>
 
 // One stage: how many times it was measured, the sum, the worst.
-struct H720_STAGE {
+typedef struct _H720_STAGE {
     unsigned int Count, Sum, Max;
-};
+} H720_STAGE;
 
 // The stages of one request (a disk read or write the file system sent), in the order the request passes them.
 enum H720_STAGE_ID {
@@ -22,11 +23,15 @@ enum H720_STAGE_ID {
     H720_ST_COUNT = 9
 };
 
-static inline void H720StageAdd(H720_STAGE &S, unsigned int Ticks) {
-    S.Count++;
-    S.Sum += Ticks;
-    if (Ticks > S.Max)
-        S.Max = Ticks;
+static inline void H720StageAddPtr(H720_STAGE *S, unsigned int Ticks) {
+    S->Count++;
+    S->Sum += Ticks;
+    if (Ticks > S->Max)
+        S->Max = Ticks;
+}
+
+static inline void H720StageAdd(H720_STAGE *S, unsigned int Ticks) {
+    H720StageAddPtr(S, Ticks);
 }
 
 // The wake histogram (completion call to the thread running): under 0.1, 0.25, 0.5, 1, 2, 5, 10 ms, 10 ms and over.
@@ -35,13 +40,13 @@ static inline unsigned int H720WakeBucket(unsigned int Ticks) {
 }
 
 // Everything the request counters keep for one direction. 0x98 bytes: stages at +0 (12 bytes each), HistWake +0x6C, Wakes +0x8C, SamePrio +0x90, BoostLost +0x94.
-struct H720_DIR_TIMES {
+typedef struct _H720_DIR_TIMES {
     H720_STAGE Stage[H720_ST_COUNT];
     unsigned int HistWake[8];
     unsigned int Wakes;       // completions that woke a waiting thread and were timed
     unsigned int SamePrio;    // of those: another thread of the woken thread's base priority was running at the completion
     unsigned int BoostLost;   // of those: the woken thread was readied without its boost (the quantum charge ran out in the same wake)
-};
+} H720_DIR_TIMES;
 
 // The completion's view of the woken thread and the thread that was running (all small plain values, so the decision is testable).
 // SameBase: a thread other than the woken one, not the idle thread, whose base priority is the woken thread's.

@@ -5,42 +5,9 @@
 #include <runtime/types.h>
 #include <diagnostics/wd_rb.h>
 
-namespace xk::diagnostics {
-
-// --- Start-up marks (boot_marks.cpp). Until the title starts, every log point leaves its address in CMOS 0x70-0x76
-// ('P', address, count) through XK_MARK / XK_SERIAL (below); a start-up that stalls for 3 s gets a watchdog record ('W', 0x77-0x7D) from the clock interrupt.
-
-#if H720_BESPOKE && !H720_WATCHDOG
-inline void BootMark(const char *) {}
-inline void BootMarkCallback(const char *) {}
-inline ULONG LastBootStep() { return 0; }
-inline void BootMarkWatchdog(ULONG, UCHAR, bool) {}
-inline void BootMarksDone() {}
-inline void TakePreviousBootMarks() {}
-inline void ReportPreviousBootMarks() {}
-inline void BootStep(ULONG) {}
-inline void BootMarksResume() {}
-inline void SaveExceptionLastWords(ULONG, ULONG) {}
-inline void SaveBugCheckLastWords(ULONG, ULONG, ULONG) {}
-inline void ReportLastWords() {}
-#else
-void BootMark(const char *Format);
-void BootMarkCallback(const char *Routine); // a shutdown callback's address: counts while the shutdown accepts only step marks
-ULONG LastBootStep();                       // the last named step + 1 (0 = none)
-void BootMarkWatchdog(ULONG Eip, UCHAR Irql, bool Idle); // each clock interrupt: the interrupted EIP and IRQL, and whether the idle thread was running
-void BootMarksDone();                         // the title is starting: the marks stop ('T')
-// At kernel entry, before the first mark: the previous boot's mark and watchdog records are kept for the report, and the marks turned on unless a last-words
-// record still waits to be reported.
-void TakePreviousBootMarks();
-void ReportPreviousBootMarks(); // serial builds: where the previous boot's start-up stopped
-extern volatile BOOLEAN BootMarksOn;
-#endif
-
-// --- The hang block (boot_marks.cpp): what the previous starts left in CMOS, copied into the persisted section so the PC can read it with `xbx peek` (probe
+// --- The hang block (boot_marks.c): what the previous starts left in CMOS, copied into the persisted section so the PC can read it with `xbx peek` (probe
 // 4, #792). Little endian, offsets in the comments. The PC writes nothing but the two switch bytes.
-constexpr ULONG H720_HANG_MAGIC = 0x31483748; // "H7H1"
-
-struct H720_HANG_RECORD {
+typedef struct _H720_HANG_RECORD {
     ULONG Seq;  // +0x00 BootSeq of the start that copied this record (that start came after the one the record describes); 0 = empty slot
     ULONG Kind; // +0x04 'P' (0x50) a start-up that did not finish; 'X' (0x58) an exception with the machine-check words; 'Y' (0x59) an exception with CR2;
                 //       'B' (0x42) a bug check
@@ -48,10 +15,10 @@ struct H720_HANG_RECORD {
                 //       last mark. X: vector (3 = NMI task, 8 = double-fault task), EIP, MCG_STATUS low, bank 1 status low, bank 1 status high byte.
                 //       Y: vector, EIP, CR2. B: bug check code, parameter 1, caller (for 0x1E: the access violation's address, the faulting EIP), the last
                 //       named step + 1 (0 = none; STEP_* + 1).
-};
-static_assert(sizeof(H720_HANG_RECORD) == 0x20);
+} H720_HANG_RECORD;
+XK_SIZE(H720_HANG_RECORD, 0x20);
 
-struct H720_HANG_BLOCK {
+typedef struct _H720_HANG_BLOCK {
     ULONG Magic;         // 0x00
     ULONG Size;          // 0x04
     UCHAR SuspendOn;     // 0x08 switch (a), default 0: suspend the other title threads before the shutdown callbacks (poke 1 = on)
@@ -95,13 +62,32 @@ struct H720_HANG_BLOCK {
     // samples off 0x7D and 0x7E. [0] and [1] CMOS 0x0E and 0x0F, [2 + n] CMOS 0x60 + n for n = 0 to 15.
     UCHAR CmosFreeBad[18]; // 0xC4 the bits that do not hold (0 = all hold)
     UCHAR CmosFreePad[2];  // 0xD6
-};
-static_assert(sizeof(H720_HANG_BLOCK) == 0xD8);
-extern H720_HANG_BLOCK H720Hang; // XK_PERSIST; zero at a cold start (except what TakePreviousBootMarks copies from CMOS)
+} H720_HANG_BLOCK;
+XK_SIZE(H720_HANG_BLOCK, 0xD8);
 
-// Named start-up steps: a step's mark is the address H720StepMarks + step, so a hang names the step by that address (see the map for H720StepMarks).
-extern "C" const char H720StepMarks[48];
-enum : ULONG {
+typedef struct _WdFaultRegs {
+    ULONG Eax, Ebx, Ecx, Edx, Esi, Edi, Ebp, Esp, Eip, EFlags;
+    USHORT Cs, Ss, Ds, Es, Fs, Gs;
+    ULONG Vector, ErrCode;
+} WdFaultRegs;
+
+#if H720_BESPOKE && !H720_WATCHDOG
+static inline void BootMark(const char *Format) { (void)Format; }
+static inline void BootMarkCallback(const char *Routine) { (void)Routine; }
+static inline ULONG LastBootStep(void) { return 0; }
+static inline void BootMarkWatchdog(ULONG Eip, UCHAR Irql, bool Idle) { (void)Eip; (void)Irql; (void)Idle; }
+static inline void BootMarksDone(void) {}
+static inline void TakePreviousBootMarks(void) {}
+static inline void ReportPreviousBootMarks(void) {}
+static inline void BootStep(ULONG Step) { (void)Step; }
+static inline void BootMarksResume(void) {}
+static inline void SaveExceptionLastWords(ULONG Vector, ULONG Eip) { (void)Vector; (void)Eip; }
+static inline void SaveBugCheckLastWords(ULONG Code, ULONG P1, ULONG Caller) { (void)Code; (void)P1; (void)Caller; }
+static inline void ReportLastWords(void) {}
+#endif
+
+#define H720_HANG_MAGIC ((ULONG)0x31483748)
+enum {
     STEP_ENTRY,           // 0 kernel entry, record of the previous start taken
     STEP_STALL_CAL,       // 1 stall calibration (PM timer)
     STEP_DRAM,            // 2 DRAM refresh check
@@ -147,116 +133,91 @@ enum : ULONG {
     STEP_DISK_IDENTIFY_DONE, // 42 the 256 words are read
     STEP_COUNT
 };
+
+// --- Start-up marks (boot_marks.c)
 #if !H720_BESPOKE || H720_WATCHDOG
+void BootMark(const char *Format);
+void BootMarkCallback(const char *Routine); // a shutdown callback's address: counts while the shutdown accepts only step marks
+ULONG LastBootStep(void);                   // the last named step + 1 (0 = none)
+void BootMarkWatchdog(ULONG Eip, UCHAR Irql, bool Idle); // each clock interrupt: the interrupted EIP and IRQL, and whether the idle thread was running
+void BootMarksDone(void);                   // the title is starting: the marks stop ('T')
+void TakePreviousBootMarks(void);
+void ReportPreviousBootMarks(void);         // serial builds: where the previous boot's start-up stopped
+extern volatile BOOLEAN BootMarksOn;
 void BootStep(ULONG Step);   // BootMark(&H720StepMarks[Step])
-void BootMarksResume();      // HalReturnToFirmware(2): the marks start again for the shutdown and the next start (not over a last-words record)
+void BootMarksResume(void);  // HalReturnToFirmware(2): the marks start again for the shutdown and the next start (not over a last-words record)
 
-// --- Last words (last_words.cpp): a record in CMOS that survives a power cycle.
-
-// An exception that stops the kernel: 'X', the vector, EIP, and the machine-check status (unexpected exceptions, the NMI and double-fault tasks).
+// --- Last words (last_words.c): a record in CMOS that survives a power cycle.
 void SaveExceptionLastWords(ULONG Vector, ULONG Eip);
-// A bug check: 'B', the code, a parameter and the caller (and, in CMOS 0x7D, the last named step + 1).
 void SaveBugCheckLastWords(ULONG Code, ULONG P1, ULONG Caller);
-void ReportLastWords(); // serial builds: the previous boot's record, then the marks go on again
+void ReportLastWords(void); // serial builds: the previous boot's record, then the marks go on again
 #endif
 
+extern H720_HANG_BLOCK H720Hang; // XK_PERSIST; zero at a cold start (except what TakePreviousBootMarks copies from CMOS)
+extern const char H720StepMarks[48];
+
 // --- Watchdog #763 Slice 1: L0 Recovery Block (XK_PERSIST, export 448 oxos_wd_rb) and L1 exception / bugcheck handoff.
-// Kernel builds with H720_WATCHDOG=1 only (dev/playtest; omitted from release per #763 / D-arch-305 update 2026-12-19).
 #if H720_WATCHDOG
 extern wd_rb_t H720WdRb;
-extern ULONG H720H7Rb[4];     // XK_PERSIST (boot_marks.cpp), export 450 oxos_h7rb (16 B H7RB carrier)
-extern UCHAR H720H7Pk[2048];  // XK_PERSIST (boot_marks.cpp), export 451 oxos_h7pk (2048 B H7PK carrier)
+extern ULONG H720H7Rb[4];     // XK_PERSIST (boot_marks.c), export 450 oxos_h7rb (16 B H7RB carrier)
+extern UCHAR H720H7Pk[2048];  // XK_PERSIST (boot_marks.c), export 451 oxos_h7pk (2048 B H7PK carrier)
+extern wd_hb_t H720WdHb;      // XK_PERSIST (boot_marks.c); WdHbBootInit at kernel entry, export 449 oxos_wd_hb
 #if H720_PROBE1
-struct WdFaultRegs {
-    ULONG Eax, Ebx, Ecx, Edx, Esi, Edi, Ebp, Esp, Eip, EFlags;
-    USHORT Cs, Ss, Ds, Es, Fs, Gs;
-    ULONG Vector, ErrCode;
-};
 extern char H720WdRelaunchPath[160];
 extern volatile ULONG WdOomCaller, WdOomBytes, WdOomCount;
 void WdNoteOom(ULONG Caller, ULONG Bytes);
 void WdNoteTitleLoaded(ULONG FolderLength);
-void WdArmForTitle();
+void WdArmForTitle(void);
 void WdSetStage(ULONG Stage);
-bool WdIsArmed();
-bool WdIsInHandoff();
+bool WdIsArmed(void);
+bool WdIsInHandoff(void);
 void WdNoteColdReset(UCHAR Kind, ULONG Code, ULONG Eip);
 bool WdFallbackPath(char *Out, ULONG Cap, ULONG *FolderLen);
-[[noreturn]] void WdHandoffRegs(ULONG Cause, ULONG Code, const WdFaultRegs *Regs, ULONG Cr2, ULONG Extra);
-[[noreturn]] void WdHandoff(ULONG Cause, ULONG Code, ULONG Eip, ULONG Esp, ULONG Cr2, ULONG Extra);
+XK_NORETURN void WdHandoffRegs(ULONG Cause, ULONG Code, const WdFaultRegs *Regs, ULONG Cr2, ULONG Extra);
+XK_NORETURN void WdHandoff(ULONG Cause, ULONG Code, ULONG Eip, ULONG Esp, ULONG Cr2, ULONG Extra);
 #endif
 #endif
 
-// --- Watchdog #763 Slice 2: the H7HB heartbeat block (wd_rb.h, wd_hb_t) beside H7RB, and the 1 kHz heartbeat watchdog (core/clock.cpp WatchdogTick).
-// Kernel builds with H720_WATCHDOG=1 only. The game reaches the block by the data export oxos_wd_hb (WD_HB_ORDINAL), added to exports.txt together with
-// the pin of such a kernel; C linkage so that line can name it.
-#if H720_WATCHDOG
-extern wd_hb_t H720WdHb; // XK_PERSIST (boot_marks.cpp); WdHbBootInit at kernel entry (TakePreviousBootMarks), export 449 oxos_wd_hb
-#endif
-
-// --- Boot reports (boot_reports.cpp)
-
-// At kernel entry: DRAM refresh (NV2A PFB 0x100210 bit 31) switched on if it is off (spec/oxos_internal/20).
-void CheckDramRefresh();
-// Before the memory manager unmaps page 2: the boot loader's refresh and GPU clock records (serial builds); a quick reboot has none.
+// --- Boot reports (boot_reports.c)
+void CheckDramRefresh(void);
 void TakeBootLoaderRecords(bool Quick);
-void ReportMachineChecksAtBoot(bool Quick);     // the CPU signature, microcode and machine-check banks (cleared at a cold boot)
-void ReportMachineCheckBanks(const char *When); // the banks that hold an error
+void ReportMachineChecksAtBoot(bool Quick);
+void ReportMachineCheckBanks(const char *When);
 #if XK_DEBUG_SERIAL
-void ReportPadCalibration(); // the 2BL's NV2A pad calibration and the pad registers now
+void ReportPadCalibration(void);
 #endif
-void ReportRefresh();                           // DRAM refresh that was off, a GPU clock the 2BL put back
-extern ULONG MachineCheckBanks;                 // the CPU's machine-check banks (0: none)
+void ReportRefresh(void);
+extern ULONG MachineCheckBanks;
 
-// --- The debug log (serial_log.cpp): the kernel's, titles' (DbgPrint, OutputDebugString) and extensions' (oxos_log) debug lines, to the in-memory ring and
-// the debug serial port; SERIAL=1 builds only (a release kernel's LogLine does nothing)
-
-// One line, Format as for vsnprintf (at most 255 characters): its start-up mark, then the ring and the serial port.
+// --- The debug log (serial_log.c)
 void LogLine(const char *Format, ...);
-void LogLineArgs(const char *Format, __builtin_va_list Args); // the same, for a caller holding a va_list (DbgPrint)
+void LogLineArgs(const char *Format, __builtin_va_list Args);
 #if XK_DEBUG_SERIAL
-extern char DebugLog[XK_BOOT_SELFTEST ? 8192 : 256];           // the ring, readable from the emulator monitor
-extern volatile ULONG DebugLogPosition;                        // characters written so far; the next goes at this % sizeof(DebugLog)
-// A capture: while one is open, log lines go into Buffer (what does not fit is dropped) instead of the ring and the serial port, to be printed later at a
-// low priority with PrintLogText (the hang dump: a snapshot taken quickly, printed slowly).
+extern char DebugLog[XK_BOOT_SELFTEST ? 8192 : 256];
+extern volatile ULONG DebugLogPosition;
 void StartLogCapture(char *Buffer, ULONG Size);
-ULONG StopLogCapture(); // the characters captured
-void PrintLogText(const char *Text, ULONG Length); // to the ring and the serial port, interrupts enabled between bytes
+ULONG StopLogCapture(void);
+void PrintLogText(const char *Text, ULONG Length);
 #endif
 
-// --- Log files (file_log.cpp)
-
-// Appends one line (Format as for vsnprintf, at most 253 characters, then CR LF) to C:\OXOS\log\LogName.log, creating the folder and the file when they are
-// missing; a log that would pass 10 MB is rotated first (LogName_1.log the newest old part, spec/oxos_internal/35). PASSIVE_LEVEL only (it does nothing at a
-// raised IRQL); nothing is written when the disk has no C: or refuses.
+// --- Log files (file_log.c)
 void AppendLogLine(const char *LogName, const char *Format, ...);
-// C:\OXOS, C:\OXOS\log, C:\OXOS\extensions and C:\OXOS\cache, created when missing: at every cold boot (titles::LaunchAtColdBoot), and by AppendLogLine
-// when its log cannot be opened.
-void CreateOXOSFolders();
-
-} // namespace xk::diagnostics
+void CreateOXOSFolders(void);
 
 // --- Log points in kernel code
 
-// Start-up marks (boot_marks.cpp): until the title starts, every log point also leaves an address of its own in CMOS 0x70-0x76 ('P', address, count), in every
-// build. A console that freezes during start-up with no log (a release build) names the last log point it passed at the next boot (a serial build reports it).
-// With the serial log the address is the format string's; without it (release builds) the text is not needed, so each log point has a one-byte mark instead,
-// named in the map after the function that holds it (the strings would take about 5 KB of resident memory, spec/oxos_internal/18_boot_memory.md).
-#define XK_MARK_ID() ([] { static const char XkMark = 0; return &XkMark; }())
+#define XK_MARK_ID() ({ static const char XkMark = 0; &XkMark; })
+#define XK_DIAG_NS(fn) fn
 #if XK_DEBUG_SERIAL
-// A start-up mark that is never printed (hot paths: each disk transfer, each SMBus transaction).
-#define XK_MARK(Label) ::xk::diagnostics::BootMark(Label)
-// A line of the kernel's own in the debug log (LogLine).
-#define XK_SERIAL(...) ::xk::diagnostics::LogLine(__VA_ARGS__)
-// The same from code that only runs once a title has started (toasts, the power-off sequence): the marks have stopped by then, so it leaves none, and a
-// release build has nothing in its place (a mark's call is about 11 bytes of resident memory).
-#define XK_SERIAL_NO_MARK(...) ::xk::diagnostics::LogLine(__VA_ARGS__)
+#define XK_MARK(Label) XK_DIAG_NS(BootMark)(Label)
+#define XK_SERIAL(...) XK_DIAG_NS(LogLine)(__VA_ARGS__)
+#define XK_SERIAL_NO_MARK(...) XK_DIAG_NS(LogLine)(__VA_ARGS__)
 #elif H720_BESPOKE && !H720_WATCHDOG
 #define XK_MARK(Label) ((void)0)
 #define XK_SERIAL(Format, ...) ((void)0)
 #define XK_SERIAL_NO_MARK(Format, ...) ((void)0)
 #else
-#define XK_MARK(Label) ::xk::diagnostics::BootMark(XK_MARK_ID())
-#define XK_SERIAL(Format, ...) ::xk::diagnostics::BootMark(XK_MARK_ID())
+#define XK_MARK(Label) XK_DIAG_NS(BootMark)(XK_MARK_ID())
+#define XK_SERIAL(Format, ...) XK_DIAG_NS(BootMark)(XK_MARK_ID())
 #define XK_SERIAL_NO_MARK(Format, ...) ((void)0)
 #endif

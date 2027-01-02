@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// 8259 PIC, interrupt enable/disable, 8254 PIT and CMOS RTC (spec/stock/02 §3.3-3.6, spec/stock/06 §1, §3).
+#include <hardware/chipset/chipset.h>
+#include <arch/arch.h>
+#include <diagnostics/diagnostics.h>
+
+// --- 8259 PICs and the interrupt lines (spec/stock/06 §1)
+
+#define PIC1_CMD ((USHORT)0x20)
+#define PIC1_DATA ((USHORT)0x21)
+#define PIC2_CMD ((USHORT)0xA0)
+#define PIC2_DATA ((USHORT)0xA1)
+#define ELCR1 ((USHORT)0x4D0)
+#define ELCR2 ((USHORT)0x4D1)
+#define PIC1_VECTOR_BASE ((UCHAR)0x30)
+#define PIC2_VECTOR_BASE ((UCHAR)0x38)
+#define CASCADE_IRQ 2U
+
+static USHORT DisabledMask = 0xFFFF; // IRQs not enabled through HalEnableSystemInterrupt
+__attribute__((unused)) static USHORT PicMask = 0xFFFF; // value currently programmed into both PICs
+static USHORT Elcr;                  // bit set = level-sensitive
+
+// Dispatch IRQL per IRQ. Defaults reproduce the reference per-IRQL PIC mask table (spec/stock/07): IRQ0 (clock) 28, IRQ8 26, IRQ12 27, the cascade never, every
+// other IRQ n at 26 - n.
+static const KIRQL DefaultIrqLevel[16] = {28, 25, 0xFF, 23, 22, 21, 20, 19,
+                                          26, 17, 16, 15, 27, 13, 12, 11};
+// The current table: the defaults, except where a connected KINTERRUPT set its own IRQL.
+static KIRQL IrqLevel[16] = {28, 25, 0xFF, 23, 22, 21, 20, 19, 26, 17, 16, 15, 27, 13, 12, 11};
+
+static void WritePicMask(USHORT mask) {
+#if !H720_WATCHDOG
+    if (mask == PicMask)
+        return;
+#endif
+    PicMask = mask;
+    outb(PIC1_DATA, (UCHAR)mask);
+    outb(PIC2_DATA, (UCHAR)(mask >> 8));
+}
+
+KIRQL GetIrqLevel(ULONG irq) {
+    return IrqLevel[irq];
+}
+
+void SetIrqLevel(ULONG irq, KIRQL irql) {
+    IrqLevel[irq] = irql;
+}
+
+void ResetIrqLevel(ULONG irq) {
+    IrqLevel[irq] = DefaultIrqLevel[irq];
+}
+
+// IRQs dispatched at or below `irql` must not interrupt it.
+static USHORT LevelMask(KIRQL irql) {
+    USHORT mask = 0;
+    for (ULONG irq = 0; irq < 16; irq++) {
+        if (IrqLevel[irq] <= irql)
+            mask |= (USHORT)(1u << irq);
+    }
+    return mask;
+}
+
+void SetIrqlMask(KIRQL irql) {
+    USHORT mask = (USHORT)(DisabledMask | LevelMask(irql));
+#if H720_WATCHDOG
+    if (!(DisabledMask & 1u))
+        mask &= (USHORT)~1u; // #1476 Hole B: keep PIT IRQ0 unmasked at IRQL >= CLOCK_LEVEL; KiDispatchHardwareInterrupt defers ClockInterrupt
+#endif
+    if ((mask & 0xFF00u) != 0xFF00u)
+        mask &= (USHORT)~(1u << CASCADE_IRQ); // keep the cascade open while any slave IRQ is live
+    WritePicMask(mask);
+}
+
+void InitPic(void) {
+    ULONG flags = save_flags_cli();
+    static const struct { USHORT cmd, data; UCHAR base, icw3; } pics[2] = {
+        {PIC1_CMD, PIC1_DATA, PIC1_VECTOR_BASE, 0x04}, // slave on IRQ2
+        {PIC2_CMD, PIC2_DATA, PIC2_VECTOR_BASE, 0x02}, // cascade identity
+    };
+    for (ULONG i = 0; i < 2; i++) {
+        outb(pics[i].cmd, 0x11);     // ICW1: edge, cascade, ICW4 needed
+        outb(pics[i].data, pics[i].base);  // ICW2
+        outb(pics[i].data, pics[i].icw3);  // ICW3
+        outb(pics[i].data, 0x01);    // ICW4: 8086 mode
+        outb(pics[i].data, 0xFF);    // OCW1: mask all
+    }
+    PicMask = 0xFFFF;
+    DisabledMask = 0xFFFF;
+    Elcr = (USHORT)(inb(ELCR1) | ((USHORT)inb(ELCR2) << 8));
+    // As the reference (0x80013F98): returns with interrupts enabled whatever the caller had. Every line is masked here, so nothing arrives until a driver
+    // enables its line.
+    (void)flags;
+    sti();
+}
+
+void SendEoi(ULONG irq) {
+    if (irq >= 8)
+        outb(PIC2_CMD, 0x20);
+    outb(PIC1_CMD, 0x20);
+}
+
+// IRQ7/IRQ15 may be spurious: the in-service bit is then clear.
+bool IsSpuriousIrq(ULONG irq) {
+    if (irq != 7 && irq != 15)
+        return false;
+    USHORT cmd = irq == 7 ? PIC1_CMD : PIC2_CMD;
+    outb(cmd, 0x0B); // OCW3: read ISR
+    bool inService = (inb(cmd) & 0x80u) != 0;
+    if (!inService && irq == 15)
+        outb(PIC1_CMD, 0x20); // the master still saw the cascade
+    return !inService;
+}
+
+XBAPI ULONG NTAPI HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql) {
+    ULONG vector = BusInterruptLevel + HAL_IRQ_BASE_VECTOR;
+    if (vector < HAL_IRQ_BASE_VECTOR || vector > 0x4A)
+        return 0;
+    *Irql = (KIRQL)(0x4A - vector);
+    return vector;
+}
+
+XBAPI void NTAPI HalEnableSystemInterrupt(ULONG BusInterruptLevel, KINTERRUPT_MODE InterruptMode) {
+    USHORT bit = (USHORT)(1u << BusInterruptLevel);
+    ULONG flags = save_flags_cli();
+    if (InterruptMode == LevelSensitive)
+        Elcr |= bit;
+    else
+        Elcr &= (USHORT)~bit;
+    outb(ELCR1, (UCHAR)Elcr);
+    outb(ELCR2, (UCHAR)(Elcr >> 8));
+    DisabledMask &= (USHORT)~bit;
+    SetIrqlMask(KiPcr.Irql); /* cli-bounded: 16-iter mask calc + 2 PIC outb */
+    restore_flags(flags);
+}
+
+XBAPI void NTAPI HalDisableSystemInterrupt(ULONG BusInterruptLevel) {
+#if H720_WATCHDOG
+    if (BusInterruptLevel == 0)
+        return; // #1476 Hole B: never allow masking the PIT watchdog tick
+#endif
+    ULONG flags = save_flags_cli();
+    DisabledMask |= (USHORT)(1u << BusInterruptLevel);
+    SetIrqlMask(KiPcr.Irql); /* cli-bounded: 16-iter mask calc + 2 PIC outb */
+    restore_flags(flags);
+}
+
+// --- CMOS RTC: register A = 0x2D, register B keeps DST bit and selects 24-hour BCD.
+
+#define CMOS_INDEX ((USHORT)0x70)
+#define CMOS_DATA ((USHORT)0x71)
+
+// The index and data ports are a pair: the clock tick writes CMOS bytes too (the hang record), so a pair it interrupts would read or write the wrong byte. Probe
+// kernel only; the others keep the bare pair.
+UCHAR ReadCmos(UCHAR reg) {
+#if H720_PROBE1
+    ULONG flags = save_flags_cli();
+#endif
+    outb(CMOS_INDEX, reg);
+    UCHAR value = inb(CMOS_DATA);
+#if H720_PROBE1
+    restore_flags(flags);
+#endif
+    return value;
+}
+
+void WriteCmos(UCHAR reg, UCHAR v) {
+#if H720_PROBE1
+    ULONG flags = save_flags_cli();
+#endif
+    outb(CMOS_INDEX, reg);
+    outb(CMOS_DATA, v);
+#if H720_PROBE1
+    restore_flags(flags);
+#endif
+}
+
+// Cold boot only (InitHalPhase0's cold branch): boot-only code, freed before the first title (spec/oxos_internal/18 §2).
+#pragma code_seg(".xkb")
+
+void InitRtc(void) {
+#if H720_PROBE1
+    ReadCmos(0x0C); // the probe kernel writes no RTC register: the host kernel set them up (reading clears a pending flag)
+    ReadCmos(0x0D);
+    return;
+#else
+    ULONG flags = save_flags_cli();
+    WriteCmos(0x0A, 0x2D); /* cli-bounded: O(1) CMOS port I/O */
+    WriteCmos(0x0B, (UCHAR)((ReadCmos(0x0B) & 0x01u) | 0x02u)); /* cli-bounded: O(1) CMOS port I/O */
+    ReadCmos(0x0C); /* cli-bounded: O(1) CMOS port I/O */
+    ReadCmos(0x0D); /* cli-bounded: O(1) CMOS port I/O */
+    restore_flags(flags);
+#endif
+}
+
+void InitRtcLate(void) {
+#if H720_PROBE1
+    ReadCmos(0x0C);
+    return;
+#else
+    ULONG flags = save_flags_cli();
+    WriteCmos(0x0B, (UCHAR)((ReadCmos(0x0B) & 0x01u) | 0x02u)); /* cli-bounded: O(1) CMOS port I/O */
+    ReadCmos(0x0C); /* cli-bounded: O(1) CMOS port I/O */
+    restore_flags(flags);
+#endif
+}
+
+// --- PIT channel 0: mode 2, count 1125 => 1 kHz from the Xbox's 1.125 MHz clock.
+
+void InitPit(void) {
+    enum { PIT_COUNT = 1125 };
+    outb(0x43, 0x34);
+    outb(0x40, PIT_COUNT & 0xFF);
+    outb(0x40, PIT_COUNT >> 8);
+}
+
+#if !H720_PROBE1
+#pragma code_seg()
+#endif
+
+// --- Real-time clock (BCD; century in register 0x7F). Cold-boot only under H720_PROBE1 (quick reboot uses KiKeptTime).
+
+static UCHAR FromBcd(UCHAR v) {
+    return (UCHAR)((v >> 4) * 10 + (v & 15));
+}
+
+#if !H720_PROBE1
+static UCHAR ToBcd(ULONG v) {
+    return (UCHAR)(((v / 10) << 4) | (v % 10));
+}
+#endif
+
+static void WaitRtcStable(void) {
+    for (int i = 0; i < 100000 && (ReadCmos(0x0A) & 0x80u); i++) {
+        // Wait while the RTC's update is in progress (bounded).
+    }
+}
+
+void QueryRealTimeClock(TIME_FIELDS *t) {
+    ULONG flags = save_flags_cli();
+    WaitRtcStable(); /* cli-bounded: bounded to 100000 CMOS 0x0A polls */
+    t->Milliseconds = 500;
+    t->Second = FromBcd(ReadCmos(0x00)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Minute = FromBcd(ReadCmos(0x02)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Hour = FromBcd(ReadCmos(0x04)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Weekday = FromBcd(ReadCmos(0x06)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Day = FromBcd(ReadCmos(0x07)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Month = FromBcd(ReadCmos(0x08)); /* cli-bounded: O(1) CMOS read + BCD */
+    USHORT year = (USHORT)(FromBcd(ReadCmos(0x09)) + FromBcd(ReadCmos(0x7F)) * 100); /* cli-bounded: O(1) CMOS read + BCD */
+    if (year > 1899 && year < 1920)
+        year += 100;
+    t->Year = (SHORT)year;
+    restore_flags(flags);
+}
+
+void ReadRtcRaw(UCHAR Out[16]) {
+    ULONG flags = save_flags_cli();
+    WaitRtcStable(); /* cli-bounded: bounded to 100000 CMOS 0x0A polls */
+    for (UCHAR reg = 0; reg <= 0x0D; reg++)
+        Out[reg] = ReadCmos(reg); /* cli-bounded: O(1) CMOS port I/O (14 regs) */
+    Out[14] = ReadCmos(0x7F); /* cli-bounded: O(1) CMOS port I/O */
+    Out[15] = 0;
+    restore_flags(flags);
+}
+
+// The "clock has been set" signature in the second CMOS bank (spec/stock/05 §1): checked before the first title launch (cold boot).
+static bool CmosPattern(UCHAR first, ULONG count, bool write) {
+    ULONG flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags));
+    UCHAR expect = 0x55;
+    bool ok = true;
+    for (ULONG i = 0; i < count && ok; i++, expect = (UCHAR)~expect) {
+        __asm__ volatile("outb %0, $0x72" ::"a"((UCHAR)(first + i)));
+        if (write) {
+            __asm__ volatile("outb %0, $0x71" ::"a"(expect));
+        } else {
+            UCHAR v;
+            __asm__ volatile("inb $0x71, %0" : "=a"(v));
+            ok = v == expect;
+        }
+    }
+    __asm__ volatile("pushl %0; popfl" ::"r"(flags) : "cc");
+    return ok;
+}
+
+bool CmosSignatureValid(void) {
+    return CmosPattern(0x10, 0x60, false) && CmosPattern(0x80, 0x80, false);
+}
+
+#if H720_PROBE1
+#pragma code_seg()
+#endif
+
+void SetRealTimeClock(const TIME_FIELDS *t) {
+#if H720_PROBE1
+    (void)t;
+    return; // the probe kernel never changes the console clock: NtSetSystemTime changes the kernel's time only
+#else
+    ULONG flags = save_flags_cli();
+    WaitRtcStable(); /* cli-bounded: bounded to 100000 CMOS 0x0A polls */
+    WriteCmos(0x00, ToBcd((ULONG)t->Second)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x02, ToBcd((ULONG)t->Minute)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x04, ToBcd((ULONG)t->Hour)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x06, ToBcd((ULONG)t->Weekday)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x07, ToBcd((ULONG)t->Day)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x08, ToBcd((ULONG)t->Month)); /* cli-bounded: O(1) CMOS write + BCD */
+    ULONG year = t->Year > 9999 ? 9999 : (ULONG)t->Year;
+    WriteCmos(0x7F, ToBcd(year / 100)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x09, ToBcd(year % 100)); /* cli-bounded: O(1) CMOS write + BCD */
+    restore_flags(flags);
+#endif
+}
+
+void WriteCmosSignature(void) {
+#if H720_PROBE1
+    return;
+#else
+    CmosPattern(0x10, 0x60, true);
+    CmosPattern(0x80, 0x80, true);
+#endif
+}

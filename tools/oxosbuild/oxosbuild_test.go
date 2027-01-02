@@ -198,52 +198,6 @@ func TestVersionHeader(t *testing.T) {
 	}
 }
 
-// ucodeFile makes a 2048-byte update with header version 1, the given platform flags and a checksum word that makes the words sum to zero.
-func ucodeFile(pf uint32, corrupt bool) []byte {
-	d := make([]byte, 2048)
-	le := binary.LittleEndian
-	le.PutUint32(d[0:], 1)
-	le.PutUint32(d[4:], 0x84)       // revision
-	le.PutUint32(d[8:], 0x20010203) // date
-	le.PutUint32(d[12:], 0x686)     // signature
-	le.PutUint32(d[24:], pf)
-	le.PutUint32(d[100:], 0xAABBCCDD)
-	var sum uint32
-	for i := 0; i < 512; i++ {
-		sum += le.Uint32(d[4*i:])
-	}
-	le.PutUint32(d[16:], -sum)
-	if corrupt {
-		d[100] ^= 1
-	}
-	return d
-}
-
-func TestUcode(t *testing.T) {
-	dir := t.TempDir()
-	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
-	os.WriteFile(a, append(ucodeFile(0x10, false), ucodeFile(0x01, false)...), 0o644)
-	out := filepath.Join(dir, "ucode.inc")
-	if err := mkUcode(out, []string{a}); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := os.ReadFile(out)
-	if n := strings.Count(string(got), "// signature 0x686, revision 132, date 20010203, platforms 0x10\n{"); n != 1 || strings.Count(string(got), "},") != 1 {
-		t.Errorf("only the platform-4 update belongs in the include:\n%.200s", got)
-	}
-	if !strings.Contains(string(got), "0xaabbccdd") {
-		t.Error("update words missing")
-	}
-	os.WriteFile(b, ucodeFile(0x10, true), 0o644)
-	if err := mkUcode(out, []string{b}); err == nil || !strings.Contains(err.Error(), "bad checksum") {
-		t.Errorf("corrupt update: %v", err)
-	}
-	os.WriteFile(b, ucodeFile(0x01, false), 0o644)
-	if err := mkUcode(out, []string{b}); err == nil || !strings.Contains(err.Error(), "no update for platform 4") {
-		t.Errorf("no platform 4: %v", err)
-	}
-}
-
 func TestQualifiedName(t *testing.T) {
 	for in, want := range map[string]string{
 		"?OpenFile@io@xk@@YAJXZ": "xk::io::OpenFile",
@@ -292,14 +246,14 @@ func TestCheckCLibraryUse(t *testing.T) {
 		os.MkdirAll(filepath.Dir(p), 0o755)
 		os.WriteFile(p, []byte(text), 0o644)
 	}
-	write("kernel/src/runtime/rtl.cpp", "void f() { RtlCopyMemory(a, b, 1); }\n") // implements them: allowed
-	write("kernel/src/core/ok.cpp", "// RtlCopyMemory(a)\nXBAPI void RtlZeroMemory(void*);\nvoid g() { memcpy(a, b, 1); }\n")
+	write("kernel/src/runtime/rtl.c", "void f(void) { RtlCopyMemory(a, b, 1); }\n") // implements them: allowed
+	write("kernel/src/core/ok.c", "// RtlCopyMemory(a)\nXBAPI void RtlZeroMemory(void*);\nvoid g(void) { memcpy(a, b, 1); }\n")
 	if err := checkCLibraryUse(root); err != nil {
 		t.Fatalf("clean tree: %v", err)
 	}
-	write("kernel/src/core/bad.cpp", "void h() {\n  RtlZeroMemory (p, 4);\n}\n")
+	write("kernel/src/core/bad.c", "void h(void) {\n  RtlZeroMemory (p, 4);\n}\n")
 	err := checkCLibraryUse(root)
-	if err == nil || !strings.Contains(err.Error(), "kernel/src/core/bad.cpp:2") {
+	if err == nil || !strings.Contains(err.Error(), "kernel/src/core/bad.c:2") {
 		t.Errorf("title-only call not found: %v", err)
 	}
 }

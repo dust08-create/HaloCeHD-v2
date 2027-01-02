@@ -8,140 +8,117 @@
 #pragma once
 #include <runtime/types.h>
 
-constexpr ULONG PAGE_SIZE = 0x1000, PAGE_SHIFT = 12;
-constexpr ULONG MM_LOW_PAGES = 0x4000; // 64 MB: a retail console's RAM; contiguous memory stays in it
-constexpr ULONG MM_MAX_PAGES = 0x8000; // 128 MB: development kits and upgraded consoles
-constexpr ULONG MM_GPU_INSTANCE_FIRST_PFN = 0x3FE0, MM_PAGE_TABLES_FIRST_PFN = 0x3FF0;
-constexpr ULONG MM_HIGHEST_CONTIGUOUS_PFN = 0x3FDF; // the top of contiguous memory on a 64 MB console, and for a title held to 64 MB (as the stock kernel's)
-// With 128 MB, a title that is not held to 64 MB (AllowUpperMemory) may also have contiguous memory in the upper half, up to the page below its GPU instance
-// memory (0x7FE0-0x7FEF), as the low half stops below its own.
-constexpr ULONG MM_HIGHEST_UPPER_CONTIGUOUS_PFN = MM_HIGHEST_CONTIGUOUS_PFN + MM_LOW_PAGES;
-// The highest page a contiguous request may use now: the upper half's when the title may use it (UpperAllowed) and the RAM reaches it, else the low half's.
-constexpr ULONG ContiguousHighestPfn(bool UpperAllowed, ULONG HighestPhysicalPageOfRam) {
+#define PAGE_SIZE ((ULONG)0x1000)
+#define PAGE_SHIFT ((ULONG)12)
+#define MM_LOW_PAGES ((ULONG)0x4000)
+#define MM_MAX_PAGES ((ULONG)0x8000)
+#define MM_GPU_INSTANCE_FIRST_PFN ((ULONG)0x3FE0)
+#define MM_PAGE_TABLES_FIRST_PFN ((ULONG)0x3FF0)
+#define MM_HIGHEST_CONTIGUOUS_PFN ((ULONG)0x3FDF)
+#define MM_HIGHEST_UPPER_CONTIGUOUS_PFN (MM_HIGHEST_CONTIGUOUS_PFN + MM_LOW_PAGES)
+
+static inline ULONG ContiguousHighestPfn(bool UpperAllowed, ULONG HighestPhysicalPageOfRam) {
     return UpperAllowed && HighestPhysicalPageOfRam >= MM_HIGHEST_UPPER_CONTIGUOUS_PFN ? MM_HIGHEST_UPPER_CONTIGUOUS_PFN : MM_HIGHEST_CONTIGUOUS_PFN;
 }
-constexpr ULONG MM_SYSTEM_PHYSICAL_MAP = 0x80000000;
-constexpr ULONG MM_SYSTEM_PTE_BASE = 0xD0000000, MM_SYSTEM_PTE_END = 0xF0000000;
-// Kept code (extension images, trainers): 4 MB just below the code segment's limit (0xBFFFFFFF, spec/stock/23 §6.4: system memory at 0xD0000000 cannot run),
-// one page table, emptied at every boot; its pages are movable, as system memory (spec/oxos_internal/34 §8.2).
-constexpr ULONG MM_CODE_WINDOW = 0xBFC00000, MM_CODE_WINDOW_PDE = MM_CODE_WINDOW >> 22;
+
+#define MM_SYSTEM_PHYSICAL_MAP ((ULONG)0x80000000)
+#define MM_SYSTEM_PTE_BASE ((ULONG)0xD0000000)
+#define MM_SYSTEM_PTE_END ((ULONG)0xF0000000)
+#define MM_CODE_WINDOW ((ULONG)0xBFC00000)
+#define MM_CODE_WINDOW_PDE (MM_CODE_WINDOW >> 22)
 
 // Win32 protection flags accepted by the Mm APIs (others fail, as in the reference).
-constexpr ULONG PAGE_READONLY = 0x02, PAGE_READWRITE = 0x04, PAGE_NOCACHE = 0x200, PAGE_WRITECOMBINE = 0x400;
+#define PAGE_READONLY ((ULONG)0x02)
+#define PAGE_READWRITE ((ULONG)0x04)
+#define PAGE_NOCACHE ((ULONG)0x200)
+#define PAGE_WRITECOMBINE ((ULONG)0x400)
 
 // PTE bits. Bit 9 marks the last page of an allocation; bit 10 marks persistent pages.
-constexpr ULONG PTE_PRESENT = 0x01, PTE_WRITE = 0x02, PTE_PWT = 0x08, PTE_PCD = 0x10, PTE_ACCESSED = 0x20, PTE_DIRTY = 0x40, PTE_LARGE = 0x80,
-                PTE_END_OF_ALLOCATION = 0x200, PTE_PERSIST = 0x400;
+#define PTE_PRESENT ((ULONG)0x01)
+#define PTE_WRITE ((ULONG)0x02)
+#define PTE_PWT ((ULONG)0x08)
+#define PTE_PCD ((ULONG)0x10)
+#define PTE_ACCESSED ((ULONG)0x20)
+#define PTE_DIRTY ((ULONG)0x40)
+#define PTE_LARGE ((ULONG)0x80)
+#define PTE_END_OF_ALLOCATION ((ULONG)0x200)
+#define PTE_PERSIST ((ULONG)0x400)
 
-namespace xk::memory {
+#define PTE_ADDRESS_OF(va) ((ULONG)(0xC0000000UL + (((ULONG)(va) >> 12) << 2)))
 
-// The address of va's PTE as a number: a constant, so tables the kernel fills at build time can use it (static initialisers may not call a function).
-constexpr ULONG PteAddressOf(ULONG va) {
-    return 0xC0000000 + ((va >> 12) << 2);
+static inline ULONG PteAddressOf(ULONG va) {
+    return PTE_ADDRESS_OF(va);
 }
 
-inline ULONG *PteAddress(ULONG va) {
-    return (ULONG *)PteAddressOf(va);
+static inline ULONG *PteAddress(ULONG va) {
+    return (ULONG *)PTE_ADDRESS_OF(va);
 }
 
-inline ULONG *PdeAddress(ULONG va) {
-    return (ULONG *)(0xC0300000 + ((va >> 22) << 2));
+static inline ULONG *PdeAddress(ULONG va) {
+    return (ULONG *)(0xC0300000UL + ((va >> 22) << 2));
 }
 
-inline void InvalidatePage(ULONG va) {
+static inline void InvalidatePage(ULONG va) {
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
 }
 
-inline void FlushCaches() {
+static inline void FlushCaches(void) {
     __asm__ volatile("wbinvd" ::: "memory");
 }
 
-void InitMemoryManager(bool QuickReboot = false);
-void InitializeVirtualMemory();
+void InitMemoryManager(bool QuickReboot);
+void InitializeVirtualMemory(void);
 bool ProtectToPte(ULONG protect, ULONG *pteBits);
 
-} // namespace xk::memory
-
-// Physical pages (spec/stock/09 §7). The PTE array at 0x83FF0000 is also the page database, in the reference's format: a present entry maps the page at
-// 0x80000000|PA (kernel image, contiguous memory); a free page holds its colour list links; any other page in use holds a busy entry with its usage and lock
-// count.
-enum MMPFN_USAGE : ULONG {
+// Physical pages (spec/stock/09 §7).
+enum MMPFN_USAGE {
     MmUnknownUsage, MmStackUsage, MmVirtualPageTableUsage, MmSystemPageTableUsage, MmPoolUsage,
     MmVirtualMemoryUsage, MmSystemMemoryUsage, MmImageUsage, MmFsCacheUsage, MmContiguousUsage, MmDebuggerUsage,
     MmMaximumUsage
 };
-namespace xk::memory {
+
+typedef struct _H720_XKF_STATS {
+    ULONG Magic;
+    ULONG ReclaimedMask;  // bit 0 = .xkf_exfat, bit 1 = .xkf_vdvd, bit 2 = .xkf_dvd, bit 3 = .xkf_fatx
+    ULONG ReclaimedPages; // total 4 KB pages returned to physical free pool
+    ULONG RangePfn[4][2]; // {firstPfn, endPfn} freed per region (0,0 if kept)
+} H720_XKF_STATS;
+
+#define H720_XKF_MAGIC ((ULONG)0x4B583748)
 
 extern ULONG AllocatedPagesByUsage[MmMaximumUsage];
 extern ULONG AvailablePages, NumberOfPhysicalPages;
 extern ULONG HighestPhysicalPage; // MM_LOW_PAGES - 1, or MM_MAX_PAGES - 1 with 128 MB
-// Lets the running title's allocations use the upper 64 MB: its free pages count as available from now until the next quick reboot (the XBE loader calls it for
-// an XBE without the 64 MB limit flag). Nothing to do with 64 MB.
-void AllowUpperMemory();
-bool IsKernelOwnedPage(ULONG Pfn); // page 0, the page directory, GPU instance memory, page tables: never freed through MmFreeContiguousMemory
-// With 128 MB the GPU uses the instance memory at the top of RAM, so the lower copy (below the page tables) is spare: a title's MmClaimGpuInstanceMemory frees all
-// of it, and it is ordinary memory (IsKernelOwnedPage false) until the next boot. Every boot, a quick reboot included, takes the whole reserve again.
+void AllowUpperMemory(void);
+bool IsKernelOwnedPage(ULONG Pfn);
 extern bool GpuLowerCopyReleased;
-// Opt-in for the running title's contiguous memory above 64 MB (the XBE loader decides per title, and every boot starts with it off): the cap rises only when
-// this is on as well as AllowUpperMemory, so every other title keeps the stock kernel's cap.
 void AllowUpperContiguousMemory(bool Allowed);
-// The highest page MmAllocateContiguousMemoryEx may use for the running title now: MM_HIGHEST_CONTIGUOUS_PFN, or with 128 MB, the upper half allowed
-// (AllowUpperMemory) and the opt-in (AllowUpperContiguousMemory) MM_HIGHEST_UPPER_CONTIGUOUS_PFN. Never above the pages the GPU instance memory and the page
-// tables hold.
-ULONG HighestContiguousPfn();
-// Pages for code kept while a title runs, in MM_CODE_WINDOW: movable (a title's contiguous request moves them away, as the stock kernel's pool pages), never
-// in its way. Null when the window or the memory is full. FreeCodePages gives them back.
+ULONG HighestContiguousPfn(void);
 PVOID AllocateCodePages(ULONG Bytes);
 void FreeCodePages(PVOID Base, ULONG Bytes);
 #if XK_DEBUG_SERIAL
-// The pages the kernel keeps that no request can move (present: contiguous or persisted) from the stock kernel's image end (0x61000) to the top of the
-// contiguous memory, Allowed's block left out (the saved display, which titles free): counted and logged just before a title is entered. It must be 0
-// (spec/oxos_internal/34 §8.2; test_extensions checks it).
 extern volatile ULONG UnmovablePagesForTitle;
 void CountUnmovablePagesForTitle(PVOID Allowed);
 #endif
-// A page for `usage`, mapped by *ownerPte (or, for a user page table, by a user PDE): zeroed unless asked not to. The caller writes the mapping. Returns the
-// PFN, or 0 when no page is free.
-ULONG AllocatePage(ULONG usage, ULONG *ownerPte, bool zero = true);
+ULONG AllocatePage(ULONG usage, ULONG *ownerPte, bool zero);
 void FreePage(ULONG pfn);
-// Contiguous run inside [lowPfn, highPfn]: the highest one that is free or can be freed by moving pages that are in use but not locked. The pages are mapped at
-// 0x80000000|PA with pteBits, the last one marked; returns the first PFN.
-bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG alignPages, ULONG pteBits, ULONG *firstPfn, bool moveBusy = true);
-// Contiguous memory for the kernel's own use while titles run, at 0x80000000|PA. Lowest..Highest as MmAllocateContiguousMemoryEx's; freed with
-// MmFreeContiguousMemory; null when no run fits. BeforeTitle: the launch's title is not loaded yet, so the pages in use there are the kernel's own, which may
-// be moved; otherwise free pages only: a title's pages are never moved under it (the stock kernel moves none; spec/oxos_internal/34 §8.2).
-PVOID AllocateKeptMemory(ULONG Bytes, ULONG Lowest, ULONG Highest, ULONG Protect, bool BeforeTitle = false);
+bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG alignPages, ULONG pteBits, ULONG *firstPfn, bool moveBusy);
+PVOID AllocateKeptMemory(ULONG Bytes, ULONG Lowest, ULONG Highest, ULONG Protect, bool BeforeTitle);
 void FreeContiguousPage(ULONG pfn);
-// A title's image is about to load: the free pages below 0x61000 are given out last from now until the next boot (spec/oxos_internal/34 §8.2).
-void QueueKeptPagesLast();
+void QueueKeptPagesLast(void);
 #if XK_DEBUG_SERIAL
-void LogKeptPages(const char *When); // the debug log: the free pages below 0x61000 and their longest run
+void LogKeptPages(const char *When);
 #endif
-// Frees the boot-only pages (the image's discardable sections) except those overlapping [KeepStart, KeepEnd), once; quick reboots keep them free. Returns the
-// number of pages freed.
 ULONG FreeBootPages(ULONG_PTR KeepStart, ULONG_PTR KeepEnd);
-// True until FreeBootPages has run: during a cold boot, before the first title starts. Code that may also run later asks it before it calls boot-only code
-// (spec/oxos_internal/18 §2).
-bool BootPagesPresent();
+bool BootPagesPresent(void);
 
-// Boot-time conditional 4 KB page-reclaim sections (.xkf_exfat, .xkf_vdvd, .xkf_dvd) (#1413).
-// Guards start at 1 on cold boot; cleared to 0 and physical pages returned to the free pool once boot detects unused storage media.
-extern volatile UCHAR XkfHasExfat, XkfHasVdvd, XkfHasDvd;
-constexpr ULONG H720_XKF_MAGIC = 0x4B583748; // "H7XK"
-struct H720_XKF_STATS {
-    ULONG Magic;
-    ULONG ReclaimedMask;  // bit 0 = .xkf_exfat, bit 1 = .xkf_vdvd, bit 2 = .xkf_dvd
-    ULONG ReclaimedPages; // total 4 KB pages returned to physical free pool
-    ULONG RangePfn[3][2]; // {firstPfn, endPfn} freed per region (0,0 if kept)
-};
+extern volatile UCHAR XkfHasExfat, XkfHasVdvd, XkfHasDvd, XkfHasFatx;
 extern H720_XKF_STATS H720XkfStats;
 ULONG ReclaimUnusedXkfPages(bool IsExfatDisk, bool IsVdvdMounted, bool IsDvdBoot, bool IsDashboard);
 
 // System PTE range 0xD0000000-0xEFFFFFFF
 PVOID ReserveSystemPtes(ULONG count);
 void ReleaseSystemPtes(PVOID va, ULONG count);
-
-} // namespace xk::memory
 
 XBAPI PVOID NTAPI MmAllocateContiguousMemory(ULONG NumberOfBytes);
 XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG LowestAcceptableAddress, ULONG HighestAcceptableAddress, ULONG Alignment,
@@ -168,20 +145,31 @@ XBAPI PVOID NTAPI ExAllocatePool(SIZE_T NumberOfBytes);
 XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag);
 XBAPI void NTAPI ExFreePool(PVOID P);
 XBAPI ULONG NTAPI ExQueryPoolBlockSize(PVOID PoolBlock);
-namespace xk::memory {
-
-void InitPool();
-
-} // namespace xk::memory
+void InitPool(void);
 
 // --- Title virtual memory (spec/stock/09 §6)
-constexpr ULONG MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_DECOMMIT = 0x4000, MEM_RELEASE = 0x8000, MEM_FREE = 0x10000, MEM_PRIVATE = 0x20000,
-                MEM_RESET = 0x80000, MEM_TOP_DOWN = 0x100000, MEM_NOZERO = 0x800000;
-constexpr ULONG PAGE_NOACCESS = 0x01, PAGE_WRITECOPY = 0x08, PAGE_EXECUTE = 0x10, PAGE_EXECUTE_READ = 0x20, PAGE_EXECUTE_READWRITE = 0x40,
-                PAGE_EXECUTE_WRITECOPY = 0x80, PAGE_GUARD = 0x100;
-constexpr ULONG MM_LOWEST_USER_ADDRESS = 0x00010000, MM_HIGHEST_USER_ADDRESS = 0x7FFDFFFF;
-constexpr ULONG ALLOCATION_GRANULARITY = 0x10000;
-constexpr ULONG PTE_COMMITTED_NOACCESS = 0x800; // software bit: committed page with PAGE_NOACCESS
+#define MEM_COMMIT ((ULONG)0x1000)
+#define MEM_RESERVE ((ULONG)0x2000)
+#define MEM_DECOMMIT ((ULONG)0x4000)
+#define MEM_RELEASE ((ULONG)0x8000)
+#define MEM_FREE ((ULONG)0x10000)
+#define MEM_PRIVATE ((ULONG)0x20000)
+#define MEM_RESET ((ULONG)0x80000)
+#define MEM_TOP_DOWN ((ULONG)0x100000)
+#define MEM_NOZERO ((ULONG)0x800000)
+
+#define PAGE_NOACCESS ((ULONG)0x01)
+#define PAGE_WRITECOPY ((ULONG)0x08)
+#define PAGE_EXECUTE ((ULONG)0x10)
+#define PAGE_EXECUTE_READ ((ULONG)0x20)
+#define PAGE_EXECUTE_READWRITE ((ULONG)0x40)
+#define PAGE_EXECUTE_WRITECOPY ((ULONG)0x80)
+#define PAGE_GUARD ((ULONG)0x100)
+
+#define MM_LOWEST_USER_ADDRESS ((ULONG)0x00010000)
+#define MM_HIGHEST_USER_ADDRESS ((ULONG)0x7FFDFFFF)
+#define ALLOCATION_GRANULARITY ((ULONG)0x10000)
+#define PTE_COMMITTED_NOACCESS ((ULONG)0x800)
 
 typedef struct _MEMORY_BASIC_INFORMATION {
     PVOID BaseAddress;
@@ -211,46 +199,36 @@ XBAPI NTSTATUS NTAPI NtQueryVirtualMemory(PVOID BaseAddress, PMEMORY_BASIC_INFOR
 XBAPI NTSTATUS NTAPI NtProtectVirtualMemory(PVOID *BaseAddress, PSIZE_T RegionSize, ULONG NewProtect, PULONG OldProtect);
 XBAPI NTSTATUS NTAPI MmQueryStatistics(PMM_STATISTICS Statistics);
 
-namespace xk::memory {
+// Game-agnostic compacted XBE page loader (zero-fragmentation dead-section reclamation; memory/virtual.c).
+XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, const UCHAR *DeadPageBitmap, ULONG BitmapPages);
 
-// Used outside the memory manager (memory/memory.cpp, memory/virtual.cpp, memory/pool.cpp).
 PVOID AllocateMappedPages(ULONG pages, ULONG pteBits, bool guardPage, ULONG usage);
 NTSTATUS CommitImageMemory(PVOID *BaseAddress, PSIZE_T RegionSize);
-extern volatile ULONG PoolPages, PoolLargePages, PoolBlocks; // pool statistics (memory/pool.cpp)
-extern volatile ULONG PteListDamaged; // diagnostics: the system PTE free list failed its checks
-extern volatile ULONG PteDoubleFrees; // diagnostics: releases that overlapped free system PTEs (refused)
-extern volatile ULONG Relocations;    // diagnostics: pages moved for contiguous requests
-extern volatile ULONG CommitFailures; // diagnostics: commits refused for lack of pages
-extern volatile ULONG RamProbe; // 1 = 64 MB, 2 = memory above 64 MB (128 MB), 3 = unclear (64 MB is used)
-extern volatile ULONG GpuSizeBefore, GpuSizeAfter; // diagnostics: PFB 0x10020C before / after the set-up
-
-} // namespace xk::memory
+extern volatile ULONG PoolPages, PoolLargePages, PoolBlocks;
+extern volatile ULONG PteListDamaged;
+extern volatile ULONG PteDoubleFrees;
+extern volatile ULONG Relocations;
+extern volatile ULONG CommitFailures;
+extern volatile ULONG RamProbe;
+extern volatile ULONG GpuSizeBefore, GpuSizeAfter;
 
 // The reference's free-page region (MmGlobalData->RetailPfnRegion, memory/init.cpp): per-colour list heads, then the page count.
-constexpr ULONG MM_COLORS = 32;
-struct MMPFNFREE {
+#define MM_COLORS 32U
+typedef struct _MMPFNFREE {
     USHORT PackedPfnFlink, PackedPfnBlink;
-};
-struct MMPFNREGION {
+} MMPFNFREE;
+typedef struct _MMPFNREGION {
     MMPFNFREE FreePagesByColor[MM_COLORS];
     ULONG AvailablePages;
-};
-namespace xk::memory {
-
+} MMPFNREGION;
 extern MMPFNREGION RetailPfnRegion;
 
-} // namespace xk::memory
-
 // A range of system PTEs and its free runs (memory/init.cpp, MmGlobalData->SystemPteRange).
-struct MMPTERANGE {
+typedef struct _MMPTERANGE {
     ULONG Head; // as a run's first PTE: the first free run
     ULONG *FirstCommittedPte, *LastCommittedPte, *LastPte;
     ULONG *AvailablePages;
     ULONG (*AllocatePageTable)(ULONG usage, ULONG *ownerPte, bool zero);
-};
-namespace xk::memory {
-
+} MMPTERANGE;
 extern MMPTERANGE SystemPteRange;
-
-} // namespace xk::memory
 

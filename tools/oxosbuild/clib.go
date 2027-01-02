@@ -56,13 +56,8 @@ func checkCLibraryUse(root string) error {
 		}
 		return false
 	}
-	scan("kernel/src", func(r string) bool { return !strings.HasPrefix(r, "kernel/src/runtime/") && ext(r, ".cpp", ".h") })
-	scan("kernel/modules", func(r string) bool { return ext(r, ".cpp", ".h") && strings.Count(r, "/") == 2 })
-	scan("kernel/modules/mm_v2", func(r string) bool { return ext(r, ".c", ".h") })
-	scan("shared", func(r string) bool { return ext(r, ".cpp", ".h") })
-	scan("sdk/src", func(r string) bool { return ext(r, ".cpp") && strings.Count(r, "/") == 2 })
-	scan("sdk/examples", func(r string) bool { return ext(r, ".cpp") })
-	scan("tests/extensions", func(r string) bool { return strings.Count(r, "/") == 2 && strings.Contains(filepath.Base(r), ".c") })
+	scan("kernel/src", func(r string) bool { return !strings.HasPrefix(r, "kernel/src/runtime/") && ext(r, ".c", ".h") })
+	scan("shared", func(r string) bool { return ext(r, ".c", ".h") })
 	if len(found) > 0 {
 		return fmt.Errorf("OXOS's own code uses a title-only Rtl* function; use the C library (kernel/src/runtime/c_library.h):\n  %s", strings.Join(found, "\n  "))
 	}

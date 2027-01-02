@@ -3,11 +3,7 @@
 #pragma once
 #include <runtime/types.h>
 
-namespace xk::hardware::chipset {
-
-constexpr ULONG H720_THERMAL_MAGIC = 0x31543748; // "H7T1"
-
-struct H720_THERMAL_BLOCK {
+typedef struct _H720_THERMAL_BLOCK {
     ULONG Magic;        // 0x00 'H7T1'
     ULONG Size;         // 0x04 sizeof(H720_THERMAL_BLOCK) = 0x30 (48 B)
     UCHAR CpuC;         // 0x08 latest CPU die temp (C; ADM1032 0x98/0x01 or SMC 0x20/0x09; 0 = unread)
@@ -32,14 +28,13 @@ struct H720_THERMAL_BLOCK {
     ULONG SmbErrors;    // 0x24 total SMBus thermal errors
     ULONG BusySkips;    // 0x28 SMBus-busy skips
     ULONG Flags;        // 0x2C bit 0 = valid temp, bit 1 = valid SMART, bit 2 = failsafe seen, bit 3 = ADM1032 (0x98)
-};
-static_assert(sizeof(H720_THERMAL_BLOCK) == 0x30);
+} H720_THERMAL_BLOCK;
+XK_SIZE(H720_THERMAL_BLOCK, 0x30);
 
 static inline UCHAR ThermalClampU8(UCHAR v, UCHAR lo, UCHAR hi) {
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-// Linear ramp from floor at (target - 6 C) to 100% (duty 50) at (target + 6 C), reaching midpoint (70% for 40% floor) at target.
 static inline UCHAR ThermalSensorDemand(UCHAR temp, UCHAR target, UCHAR floor) {
     if (!temp)
         return floor;
@@ -53,20 +48,19 @@ static inline UCHAR ThermalSensorDemand(UCHAR temp, UCHAR target, UCHAR floor) {
     return (UCHAR)(floor + ((ULONG)(temp - start) * (50u - floor) + span / 2) / span);
 }
 
-// Compute next commanded SMC duty (0..50) with immediate ramp-up, 2 C / 4% hysteresis, and -2% per tick ramp-down.
-static inline UCHAR ThermalComputeDuty(H720_THERMAL_BLOCK &b, UCHAR cpuC, UCHAR boardC, UCHAR hddC) {
-    UCHAR floor = ThermalClampU8(b.FloorDuty ? b.FloorDuty : 20, 10, 50);
-    UCHAR tCpu = ThermalClampU8(b.TargetCpuC ? b.TargetCpuC : 60, 40, 75);
-    UCHAR tBoard = ThermalClampU8(b.TargetBoardC ? b.TargetBoardC : 55, 35, 70);
-    UCHAR tHdd = ThermalClampU8(b.TargetHddC ? b.TargetHddC : 50, 35, 60);
-    bool crit = b.ConsecErrs >= 5 || (cpuC && cpuC >= tCpu + 12) || (boardC && boardC >= tBoard + 10) || (hddC && hddC >= tHdd + 10);
+static inline UCHAR ThermalComputeDutyPtr(H720_THERMAL_BLOCK *b, UCHAR cpuC, UCHAR boardC, UCHAR hddC) {
+    UCHAR floor = ThermalClampU8(b->FloorDuty ? b->FloorDuty : 20, 10, 50);
+    UCHAR tCpu = ThermalClampU8(b->TargetCpuC ? b->TargetCpuC : 60, 40, 75);
+    UCHAR tBoard = ThermalClampU8(b->TargetBoardC ? b->TargetBoardC : 55, 35, 70);
+    UCHAR tHdd = ThermalClampU8(b->TargetHddC ? b->TargetHddC : 50, 35, 60);
+    bool crit = b->ConsecErrs >= 5 || (cpuC && cpuC >= tCpu + 12) || (boardC && boardC >= tBoard + 10) || (hddC && hddC >= tHdd + 10);
     if (crit) {
-        b.Mode = 2;
-        b.Flags |= 4u;
+        b->Mode = 2;
+        b->Flags |= 4u;
         return 50;
     }
-    if (b.Mode == 2 && b.ConsecErrs == 0 && cpuC < tCpu + 8 && boardC < tBoard + 6 && hddC < tHdd + 6)
-        b.Mode = 1;
+    if (b->Mode == 2 && b->ConsecErrs == 0 && cpuC < tCpu + 8 && boardC < tBoard + 6 && hddC < tHdd + 6)
+        b->Mode = 1;
     UCHAR dCpu = ThermalSensorDemand(cpuC, tCpu, floor);
     UCHAR dBoard = ThermalSensorDemand(boardC, tBoard, floor);
     UCHAR dHdd = ThermalSensorDemand(hddC, tHdd, floor);
@@ -75,12 +69,11 @@ static inline UCHAR ThermalComputeDuty(H720_THERMAL_BLOCK &b, UCHAR cpuC, UCHAR 
         want = dHdd;
     if (want < floor)
         want = floor;
-    UCHAR prev = b.FanCmd;
+    UCHAR prev = b->FanCmd;
     UCHAR next = (prev < floor || want > prev) ? want : (want + 2 <= prev ? (UCHAR)(prev - 1) : prev);
     return ThermalClampU8(next, floor, 50);
 }
 
-// Parse 512-byte ATA SMART READ DATA (0xB0/0xD0) sector: verify checksum mod 256 == 0, prefer attr 194 (0xC2), fallback 190 (0xBE).
 static inline UCHAR SmartParseTempC(const UCHAR sector[512]) {
     UCHAR sum = 0;
     for (ULONG i = 0; i < 512; i++)
@@ -99,4 +92,7 @@ static inline UCHAR SmartParseTempC(const UCHAR sector[512]) {
     return t194 ? t194 : t190;
 }
 
-} // namespace xk::hardware::chipset
+#define H720_THERMAL_MAGIC ((ULONG)0x31543748)
+static inline UCHAR ThermalComputeDuty(H720_THERMAL_BLOCK *b, UCHAR cpuC, UCHAR boardC, UCHAR hddC) {
+    return ThermalComputeDutyPtr(b, cpuC, boardC, hddC);
+}

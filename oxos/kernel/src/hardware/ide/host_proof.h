@@ -12,11 +12,7 @@
 #define H720_START_LEVEL2 0
 #endif
 
-namespace xk::hardware::ide {
-
-// What the PC reads (xbx peek, the symbol H720HostProof in the map): the host's values and the reason per partition, kept over our own quick restarts like the
-// proof itself. A cold start writes it afresh.
-struct H720_HOST_PROOF {
+typedef struct _H720_HOST_PROOF {
     ULONG Magic;         // 0x00 "H7HP" once written
     UCHAR RecordVersion; // 0x04 the hand-over record's version taken at this cold start (0: none)
     UCHAR Table;         // 0x05 0 the record held no table, 1 table taken, 2 table malformed
@@ -31,19 +27,20 @@ struct H720_HOST_PROOF {
     UCHAR RawFlags[8];   // 0xD8 per partition number: the loader's own flags word (HOST_PART_*: 1 length, 2 start, 4 sum, 8 opened and answered)
     UCHAR Ran;           // 0xE0 1 when the record's table shows the loader's query ran (any status or flag set), 0 when every entry is empty
     UCHAR Pad2[7];
-};
-static_assert(sizeof(H720_HOST_PROOF) == 0xE8);
+} H720_HOST_PROOF;
+XK_SIZE(H720_HOST_PROOF, 0xE8);
+
+#if !H720_PROBE1
+static inline void HostProofClear(void) {}
+static inline void HostProofTake(const volatile ULONG *Record) { (void)Record; }
+#endif
 
 #if H720_PROBE1
 extern H720_HOST_PROOF H720HostProof;
-void HostProofClear();                                // cold start, boot-only: nothing known
-void HostProofTake(const volatile ULONG *Record);     // cold start, boot-only: the table of a version 3 record
-bool HostProofHasTable();                             // true when a valid host hand-over partition table was taken (#922)
-void HostAdoptLayout(ULONGLONG DiskSectors, bool (*CheckFatx)(ULONGLONG, ULONGLONG, void *), void *Ctx); // adopt or restore host partitions (#922)
-void HostProofAfterLayout();                          // the layout was just read (under its lock): decide write level, then writes may start
-#else
-static inline void HostProofClear() {}
-static inline void HostProofTake(const volatile ULONG *) {}
+void HostProofClear(void);
+void HostProofTake(const volatile ULONG *Record);
+bool HostProofHasTable(void);
+void HostAdoptLayout(ULONGLONG DiskSectors, bool (*CheckFatx)(ULONGLONG, ULONGLONG, void *), void *Ctx);
+void HostProofAfterLayout(void);
 #endif
 
-} // namespace xk::hardware::ide

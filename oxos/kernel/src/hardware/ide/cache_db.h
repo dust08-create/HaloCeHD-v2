@@ -1,4 +1,4 @@
-// The title cache database on a FATX disk under the probe kernel (H720 #691, #772). Pure checks on plain integers, so the disk driver (hard_disk.cpp) and its
+// The title cache database on a FATX disk under the probe kernel (H720 #691, #772). Pure checks on plain integers, so the disk driver (hard_disk.c) and its
 // host test (tests/unit/cache_db_sim.cpp) compile the same code.
 //
 // XAPI keeps the table of which title owns which cache partition (X:, Y:, Z:) in disk sector 4 (Partition0 bytes 0x800-0x9FF; XapiSelectCachePartition reads
@@ -14,21 +14,22 @@
 //     one, ran a title or a dashboard in between and may have formatted a partition a copy gives to a title), every copy is stale and the real sector is
 //     the table again, until the next write.
 #pragma once
+#include <stdbool.h>
 
-namespace xk::hardware::ide {
+#define XK_CDB_AT 0x800U
+#define XK_CDB_BYTES 0x200U
+#define XK_CDB_COPY_AT 0x800U
+#define XK_CDB_MAGIC 0x44433748U
+#define XK_CDB_VERSION 1U
 
-constexpr unsigned int CACHE_DB_AT = 0x800, CACHE_DB_BYTES = 0x200; // the Partition0 bytes XAPI reads and writes: sector 4
-constexpr unsigned int CACHE_DB_COPY_AT = 0x800;                    // where a copy lives in X:, Y: and Z: (two sectors of the FATX header's padding)
-constexpr unsigned int CACHE_DB_MAGIC = 0x44433748, CACHE_DB_VERSION = 1; // "H7CD"
-
-struct CACHE_DB_COPY {                         // two sectors
-    unsigned char Table[CACHE_DB_BYTES];       // the table as the title wrote it
+typedef struct _CACHE_DB_COPY {                // two sectors
+    unsigned char Table[XK_CDB_BYTES];         // the table as the title wrote it
     unsigned int Magic, Version, Generation;   // Generation: one above the copy it replaced
     unsigned int RealSum;                      // CacheDbSum of the disk's own sector 4 when this copy was made
     unsigned int TableSum;                     // CacheDbSum of Table
-    unsigned char Pad[CACHE_DB_BYTES - 20];
-};
-static_assert(sizeof(CACHE_DB_COPY) == 2 * CACHE_DB_BYTES, "a copy is two sectors");
+    unsigned char Pad[XK_CDB_BYTES - 20];
+} CACHE_DB_COPY;
+_Static_assert(sizeof(CACHE_DB_COPY) == 2 * XK_CDB_BYTES, "a copy is two sectors");
 
 // FNV-1a over Length bytes.
 static inline unsigned int CacheDbSum(const unsigned char *Data, unsigned int Length) {
@@ -41,29 +42,42 @@ static inline unsigned int CacheDbSum(const unsigned char *Data, unsigned int Le
 // A Partition0 transfer is the cache database sector, whole: the only access served from the copies. Any other transfer (one that also covers other sectors)
 // goes to the disk as before (a write there stays refused).
 static inline bool CacheDbIsAccess(long long Offset, unsigned long Length) {
-    return Offset == CACHE_DB_AT && Length == CACHE_DB_BYTES;
+    return Offset == XK_CDB_AT && Length == XK_CDB_BYTES;
 }
 
-static inline bool CacheDbCopyValid(const CACHE_DB_COPY &Copy) {
-    return Copy.Magic == CACHE_DB_MAGIC && Copy.Version == CACHE_DB_VERSION && Copy.TableSum == CacheDbSum(Copy.Table, CACHE_DB_BYTES);
+static inline bool CacheDbCopyValidPtr(const CACHE_DB_COPY *Copy) {
+    return Copy->Magic == XK_CDB_MAGIC && Copy->Version == XK_CDB_VERSION && Copy->TableSum == CacheDbSum(Copy->Table, XK_CDB_BYTES);
 }
 
 // Copy, just read from a partition, replaces the best one so far (Have, BestGeneration): valid, made from the real sector as it is now, and newer.
-static inline bool CacheDbNewer(const CACHE_DB_COPY &Copy, unsigned int RealSum, bool Have, unsigned int BestGeneration) {
-    return CacheDbCopyValid(Copy) && Copy.RealSum == RealSum && (!Have || (int)(Copy.Generation - BestGeneration) > 0);
+static inline bool CacheDbNewerPtr(const CACHE_DB_COPY *Copy, unsigned int RealSum, bool Have, unsigned int BestGeneration) {
+    return CacheDbCopyValidPtr(Copy) && Copy->RealSum == RealSum && (!Have || (int)(Copy->Generation - BestGeneration) > 0);
 }
 
 // The copy a write of Table keeps.
-static inline void CacheDbMake(CACHE_DB_COPY &Copy, const unsigned char *Table, unsigned int Generation, unsigned int RealSum) {
-    for (unsigned int i = 0; i < CACHE_DB_BYTES; i++)
-        Copy.Table[i] = Table[i];
-    for (unsigned int i = 0; i < sizeof(Copy.Pad); i++)
-        Copy.Pad[i] = 0xFF; // as a format leaves the header
-    Copy.Magic = CACHE_DB_MAGIC;
-    Copy.Version = CACHE_DB_VERSION;
-    Copy.Generation = Generation;
-    Copy.RealSum = RealSum;
-    Copy.TableSum = CacheDbSum(Copy.Table, CACHE_DB_BYTES);
+static inline void CacheDbMakePtr(CACHE_DB_COPY *Copy, const unsigned char *Table, unsigned int Generation, unsigned int RealSum) {
+    for (unsigned int i = 0; i < XK_CDB_BYTES; i++)
+        Copy->Table[i] = Table[i];
+    for (unsigned int i = 0; i < sizeof(Copy->Pad); i++)
+        Copy->Pad[i] = 0xFF; // as a format leaves the header
+    Copy->Magic = XK_CDB_MAGIC;
+    Copy->Version = XK_CDB_VERSION;
+    Copy->Generation = Generation;
+    Copy->RealSum = RealSum;
+    Copy->TableSum = CacheDbSum(Copy->Table, XK_CDB_BYTES);
 }
 
-} // namespace xk::hardware::ide
+#define CACHE_DB_AT XK_CDB_AT
+#define CACHE_DB_BYTES XK_CDB_BYTES
+#define CACHE_DB_COPY_AT XK_CDB_COPY_AT
+#define CACHE_DB_MAGIC XK_CDB_MAGIC
+#define CACHE_DB_VERSION XK_CDB_VERSION
+static inline bool CacheDbCopyValid(const CACHE_DB_COPY *Copy) {
+    return CacheDbCopyValidPtr(Copy);
+}
+static inline bool CacheDbNewer(const CACHE_DB_COPY *Copy, unsigned int RealSum, bool Have, unsigned int BestGeneration) {
+    return CacheDbNewerPtr(Copy, RealSum, Have, BestGeneration);
+}
+static inline void CacheDbMake(CACHE_DB_COPY *Copy, const unsigned char *Table, unsigned int Generation, unsigned int RealSum) {
+    CacheDbMakePtr(Copy, Table, Generation, RealSum);
+}

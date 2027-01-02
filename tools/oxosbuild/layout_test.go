@@ -67,6 +67,12 @@ func TestLayoutXkfReclaimRules(t *testing.T) {
 	if sum, err := runLayout(t, okExe, okMap, nil, ""); err != nil || !strings.Contains(sum, "1 reclaimable .xkf_* pages") {
 		t.Fatalf("aligned .xkf_dvd failed: %v\n%s", err, sum)
 	}
+	// Aligned .xkf_fat passes symmetrically.
+	fatExe := layoutKernel(withTitleCall, synthSection{name: ".xkf_fat", va: 0x1000, vsize: 0x1000, raw: 0x1000, fill: 0x90})
+	fatMap := layoutMapOK + " 0003:00000000 00001000H .xkf_fat$a              CODE\n 0003:00000000       _xkf_fatx_start 0000000080011000     xkf_sections.obj\n 0003:00001000       _xkf_fatx_end 0000000080012000     xkf_sections.obj\n"
+	if sum, err := runLayout(t, fatExe, fatMap, nil, ""); err != nil || !strings.Contains(sum, "1 reclaimable .xkf_* pages") {
+		t.Fatalf("aligned .xkf_fat failed: %v\n%s", err, sum)
+	}
 	// Unaligned .xkf_dvd and page-sharing with .data both fail closed.
 	badExe := layoutKernel(withTitleCall, synthSection{name: ".xkf_dvd", va: 0x620, vsize: 0x1000, raw: 0x1000, fill: 0x90})
 	if _, err := runLayout(t, badExe, layoutMapOK, nil, ""); err == nil || !strings.Contains(err.Error(), "not 4 KB page-aligned") || !strings.Contains(err.Error(), "shares a 4 KB page") {

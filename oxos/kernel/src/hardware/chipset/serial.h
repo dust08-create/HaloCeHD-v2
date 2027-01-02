@@ -4,12 +4,8 @@
 #include <runtime/types.h>
 
 #if XK_DEBUG_SERIAL
-namespace xk::hardware::chipset {
-void InitSerial();                                // finds the SuperIO and sets the UART up; SerialPresent says whether one answered
-void WriteSerial(const char *Text, ULONG Length); // Length bytes, a CR before each LF; gives up (SerialPresent false) when the UART stops taking them
-// As WriteSerial, with interrupts enabled except while each byte goes in (a byte takes 87 us at 115200 baud): for long text printed at low priority (the
-// hang dump), which then holds no interrupt up. A line an interrupt logs meanwhile can land inside it.
+void InitSerial(void);
+void WriteSerial(const char *Text, ULONG Length);
 void WriteSerialWithInterruptsOn(const char *Text, ULONG Length);
 extern volatile BOOLEAN SerialPresent;
-} // namespace xk::hardware::chipset
 #endif

@@ -3,40 +3,38 @@
 #pragma once
 #include <core/core.h>
 
-namespace xk::core {
+#if !(H720_WATCHDOG && !defined(XK_HOST_TEST))
+static inline void WdCheckPassiveIf(ULONG Tag) { (void)Tag; }
+#endif
 
 // --- Interrupts and the clock (interrupts.cpp, clock.cpp, deferred_calls.cpp)
 
 void ClockInterrupt(KIRQL interruptedIrql);
-void CheckTimers();
+void CheckTimers(void);
 #if XK_DEBUG_SERIAL
-void DumpTimers(); // the hang dump (interrupts.cpp): the timer list and the expiry DPC
-#if XK_DEBUG_SERIAL
-void StartHangDumps(); // serial builds: starts the hang dump's thread (interrupts.cpp), before the first title
+void DumpTimers(void); // the hang dump (interrupts.cpp): the timer list and the expiry DPC
+void StartHangDumps(void); // serial builds: starts the hang dump's thread (interrupts.cpp), before the first title
 extern PKTHREAD TitleMainThread; // serial builds: the thread that entered the running title, one of the title threads the hang detector watches
 #endif
-#endif
-void DispatchInterrupt();
-void RetireDpcList();
-void DeliverSoftwareInterrupts();          // interrupts disabled on entry and exit
+void DispatchInterrupt(void);
+void RetireDpcList(void);
+void DeliverSoftwareInterrupts(void);      // interrupts disabled on entry and exit
 void UpdateRunTime(KIRQL interruptedIrql); // run-time accounting (scheduler.cpp)
 
 // --- Scheduling (scheduler.cpp, thread.cpp)
 
-void ReadyThread(PKTHREAD Thread, bool PreemptEqual = false);
+void ReadyThread(PKTHREAD Thread, bool PreemptEqual);
 void SetPriorityThread(PKTHREAD Thread, SCHAR Priority);
 bool SelectYieldThread(PKTHREAD Current);
-LONG SwapThread(); // caller at DISPATCH_LEVEL with its wait state set up
-void InitializeProcesses();
+LONG SwapThread(void); // caller at DISPATCH_LEVEL with its wait state set up
+void InitializeProcesses(void);
 #if H720_WATCHDOG && !defined(XK_HOST_TEST)
 void WdCheckPassiveIf(ULONG Tag); // #1476 Hole F: trap title/kernel cli leaks (IF=0) at passive waits/yields/switches
-#else
-static inline void WdCheckPassiveIf(ULONG) {}
 #endif
 void InitializeThread(PKTHREAD Thread, PVOID KernelStack, ULONG KernelStackSize, ULONG TlsDataSize, PKSYSTEM_ROUTINE SystemRoutine, PVOID StartRoutine,
                       PVOID StartContext, PKPROCESS Process);
 // Terminated threads whose kernel stacks are freed after the switch away from them.
-void ReapDeadThreads();
+void ReapDeadThreads(void);
 
 // --- Waits, APCs, queues and timers (wait.cpp, async_calls.cpp, queue.cpp, timer.cpp)
 
@@ -44,10 +42,10 @@ void WaitTest(DISPATCHER_HEADER *Object, LONG Increment);
 void UnwaitThread(PKTHREAD Thread, LONG WaitStatus, LONG Increment);
 extern LIST_ENTRY WaitInListHead;
 bool InsertQueueApc(PKAPC Apc, LONG Increment);
-void DeliverApc();
-void ExecuteUserApcs();
-void NTAPI SuspendNop(PKAPC, PKNORMAL_ROUTINE *, PVOID *, PVOID *, PVOID *); // the suspension APC (async_calls.cpp)
-void NTAPI SuspendThread(PVOID, PVOID, PVOID);
+void DeliverApc(void);
+void ExecuteUserApcs(void);
+void NTAPI SuspendNop(PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext, PVOID *SystemArgument1, PVOID *SystemArgument2); // the suspension APC (async_calls.cpp)
+void NTAPI SuspendThread(PVOID NormalContext, PVOID SystemArgument1, PVOID SystemArgument2);
 void ActivateWaiterQueue(PKQUEUE Queue);
 LONG InsertQueue(PKQUEUE Queue, PLIST_ENTRY Entry, bool Head);
 bool InsertTimerRelative(PKTIMER Timer, LONGLONG DueTime);
@@ -55,9 +53,8 @@ void RemoveTimerIfInserted(PKTIMER Timer);
 
 // --- The FPU (float_state.cpp): lazy switching and each thread's save area
 
-void InitializeNpx();
+void InitializeNpx(void);
 void InitializeNpxArea(PKTHREAD t);
 void NpxPrepareSwitch(PKTHREAD next);
 void NpxRelease(PKTHREAD t);
 
-} // namespace xk::core

@@ -16,7 +16,7 @@ typedef char SCHAR;
 
 // --- Dispatcher objects (spec/stock/06)
 
-enum KOBJECTS : UCHAR {
+enum KOBJECTS {
     EventNotificationObject = 0,
     EventSynchronizationObject = 1,
     MutantObject = 2,
@@ -201,7 +201,9 @@ typedef struct _KDEVICE_QUEUE_ENTRY {
 } KDEVICE_QUEUE_ENTRY, *PKDEVICE_QUEUE_ENTRY;
 XK_SIZE(KDEVICE_QUEUE_ENTRY, 0x10);
 
-enum KTHREAD_STATE : UCHAR { Initialized, Ready, Running, Standby, Terminated, Waiting };
+enum KTHREAD_STATE {
+    Initialized, Ready, Running, Standby, Terminated, Waiting
+};
 
 typedef struct _KTHREAD {
     DISPATCHER_HEADER Header;      // 0x00
@@ -261,8 +263,9 @@ XK_OFFSET(KTHREAD, SuspendSemaphore, 0xF0);
 XK_OFFSET(KTHREAD, ThreadListEntry, 0x104);
 XK_SIZE(KTHREAD, 0x110);
 
-constexpr ULONG NPX_FRAME_LENGTH = 0x210;
-constexpr UCHAR NPX_STATE_LOADED = 0, NPX_STATE_NOT_LOADED = 0x0A;
+#define NPX_FRAME_LENGTH ((ULONG)0x210)
+#define NPX_STATE_LOADED ((UCHAR)0)
+#define NPX_STATE_NOT_LOADED ((UCHAR)0x0A)
 
 typedef struct _KPRCB {
     PKTHREAD CurrentThread;      // +0x00
@@ -321,35 +324,33 @@ typedef struct _XBOX_HARDWARE_INFO {
     UCHAR Unknown4;
 } XBOX_HARDWARE_INFO;
 
-extern KPCR KiPcr;
-namespace xk::core {
+XBAPI_EXTERN KPCR KiPcr;
 extern KTHREAD IdleThreadObject;
-} // namespace xk::core
 
 // --- Exported data (ordinals in oxoskrnl.def)
-XBAPI volatile ULONG KeTickCount;
-XBAPI volatile KSYSTEM_TIME KeInterruptTime;
-XBAPI volatile KSYSTEM_TIME KeSystemTime;
-XBAPI ULONG KeTimeIncrement;
-XBAPI XBOX_KRNL_VERSION XboxKrnlVersion;
+XBAPI_EXTERN volatile ULONG KeTickCount;
+XBAPI_EXTERN volatile KSYSTEM_TIME KeInterruptTime;
+XBAPI_EXTERN volatile KSYSTEM_TIME KeSystemTime;
+XBAPI_EXTERN ULONG KeTimeIncrement;
+XBAPI_EXTERN XBOX_KRNL_VERSION XboxKrnlVersion;
 
 // --- Exported routines
-XBAPI KIRQL NTAPI KeGetCurrentIrql();
+XBAPI KIRQL NTAPI KeGetCurrentIrql(void);
 XBAPI KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql);
 // Software interrupts (core/interrupts.cpp): a DPC or APC level request, delivered when the IRQL drops below it.
 XBAPI void FASTCALL HalRequestSoftwareInterrupt(KIRQL RequestIrql);
 XBAPI void FASTCALL HalClearSoftwareInterrupt(KIRQL RequestIrql);
 XBAPI void FASTCALL KfLowerIrql(KIRQL NewIrql);
-XBAPI KIRQL NTAPI KeRaiseIrqlToDpcLevel();
-XBAPI KIRQL NTAPI KeRaiseIrqlToSynchLevel();
+XBAPI KIRQL NTAPI KeRaiseIrqlToDpcLevel(void);
+XBAPI KIRQL NTAPI KeRaiseIrqlToSynchLevel(void);
 XBAPI void NTAPI KeStallExecutionProcessor(ULONG MicroSeconds);
-XBAPI ULONGLONG NTAPI KeQueryInterruptTime();
+XBAPI ULONGLONG NTAPI KeQueryInterruptTime(void);
 XBAPI void NTAPI KeQuerySystemTime(PLARGE_INTEGER CurrentTime);
 
 XBAPI void NTAPI KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine, PVOID DeferredContext);
 XBAPI BOOLEAN NTAPI KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
 XBAPI BOOLEAN NTAPI KeRemoveQueueDpc(PKDPC Dpc);
-XBAPI BOOLEAN NTAPI KeIsExecutingDpc();
+XBAPI BOOLEAN NTAPI KeIsExecutingDpc(void);
 
 XBAPI void NTAPI KeInitializeTimerEx(PKTIMER Timer, TIMER_TYPE Type);
 XBAPI BOOLEAN NTAPI KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc);
@@ -378,10 +379,14 @@ typedef LONG KPRIORITY;
 #define KernelMode 0
 #define UserMode 1
 
-constexpr NTSTATUS STATUS_WAIT_0 = 0, STATUS_ABANDONED = 0x80, STATUS_USER_APC = 0xC0, STATUS_KERNEL_APC = 0x100, STATUS_ALERTED = 0x101,
-                   STATUS_TIMEOUT = 0x102;
+#define STATUS_WAIT_0 ((NTSTATUS)0)
+#define STATUS_ABANDONED ((NTSTATUS)0x80)
+#define STATUS_USER_APC ((NTSTATUS)0xC0)
+#define STATUS_KERNEL_APC ((NTSTATUS)0x100)
+#define STATUS_ALERTED ((NTSTATUS)0x101)
+#define STATUS_TIMEOUT ((NTSTATUS)0x102)
 
-XBAPI PKTHREAD NTAPI KeGetCurrentThread();
+XBAPI PKTHREAD NTAPI KeGetCurrentThread(void);
 XBAPI void NTAPI KeBugCheck(ULONG BugCheckCode) __attribute__((noreturn));
 XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, ULONG_PTR P3, ULONG_PTR P4)
     __attribute__((noreturn));
@@ -398,8 +403,8 @@ XBAPI LONG NTAPI KeSetPriorityThread(PKTHREAD Thread, LONG Priority);
 XBAPI void NTAPI KeInitializeApc(PKAPC Apc, PKTHREAD Thread, PKKERNEL_ROUTINE KernelRoutine, PKRUNDOWN_ROUTINE RundownRoutine, PKNORMAL_ROUTINE NormalRoutine,
                                  KPROCESSOR_MODE ApcMode, PVOID NormalContext);
 XBAPI BOOLEAN NTAPI KeInsertQueueApc(PKAPC Apc, PVOID SystemArgument1, PVOID SystemArgument2, LONG Increment);
-XBAPI void NTAPI KeEnterCriticalRegion();
-XBAPI void NTAPI KeLeaveCriticalRegion();
+XBAPI void NTAPI KeEnterCriticalRegion(void);
+XBAPI void NTAPI KeLeaveCriticalRegion(void);
 XBAPI BOOLEAN NTAPI KeTestAlertThread(KPROCESSOR_MODE AlertMode);
 XBAPI BOOLEAN NTAPI KeAlertThread(PKTHREAD Thread, KPROCESSOR_MODE AlertMode);
 XBAPI ULONG NTAPI KeAlertResumeThread(PKTHREAD Thread);
@@ -465,25 +470,22 @@ static inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY h) {
 #define CONTAINING_RECORD(addr, type, field) ((type *)((UCHAR *)(addr) - __builtin_offsetof(type, field)))
 
 // --- Internal
-namespace xk::core {
 extern volatile ULONG BootStage;
 extern KPROCESS IdleProcess, SystemProcess;
-} // namespace xk::core
 XBAPI void KiSystemStartup(ULONG arg0, const UCHAR *bootKeys, ULONG handOverRecord);
-namespace xk::core {
-void InitializeProcessor();
-void InitializeTimers();
+void InitializeProcessor(void);
+void InitializeTimers(void);
 void InitializeScheduler(PVOID bootStackTop, PVOID bootStackLimit);
-void IdleLoop() __attribute__((noreturn));
-} // namespace xk::core
+void IdleLoop(void) __attribute__((noreturn));
 // The dispatcher's unlock: a pending thread switch happens when the IRQL drops (exported; core/scheduler.cpp).
 XBAPI void FASTCALL KiUnlockDispatcherDatabase(KIRQL OldIrql);
 
 // Thread creation (Ps* exports wrap this once the object manager exists).
 typedef void(NTAPI *PKSYSTEM_ROUTINE)(PVOID StartRoutine, PVOID StartContext);
-namespace xk::core {
+#define FLOOR_RAISED ((ULONG)1)
+#define FLOOR_BUSY ((ULONG)2)
 PKTHREAD CreateSystemThread(void(NTAPI *StartRoutine)(PVOID), PVOID Context, ULONG StackSize, LONG Priority);
-void TerminateThread() __attribute__((noreturn));
+void TerminateThread(void) __attribute__((noreturn));
 // The calling thread sleeps for Milliseconds (a wait in kernel mode that nothing alerts; 0 yields): the kernel's own pauses, in one place.
 void SleepMilliseconds(ULONG Milliseconds);
 // The kernel's own waits and signals, in one place each (a call with one argument where the exports take five and three): a wait for Object with no
@@ -491,30 +493,31 @@ void SleepMilliseconds(ULONG Milliseconds);
 NTSTATUS WaitForObject(PVOID Object);
 void SignalEvent(PKEVENT Event);
 // The priority floor of the file system lock's owner (thread.cpp, priority_floor.h); callers are at DISPATCH_LEVEL.
-constexpr ULONG FLOOR_RAISED = 1; // the floor changed the thread's priorities
-constexpr ULONG FLOOR_BUSY = 2;   // refused: another thread has the floor (its owner never reached Leave)
 ULONG FloorEnter(PKTHREAD Thread, SCHAR Level);  // FLOOR_ flags
 ULONG FloorEnsure(PKTHREAD Thread, SCHAR Level); // Enter unless the thread has the floor already
 void FloorLeave(PKTHREAD Thread);
 SCHAR FloorRealBase(PKTHREAD Thread); // the base priority the thread really has
-} // namespace xk::core
-extern "C" void KiThreadReturned(); // a system thread's routine returned instead of terminating the thread
+XBAPI void KiThreadReturned(void); // a system thread's routine returned instead of terminating the thread
 
-struct OXOS_TRAP_FRAME; // oxos_sdk.h: the same layout as KTRAP_FRAME_XK
+#define OXOS_KEPT_MEMORY_HIGHEST 0x00060FFF
 
-// Entered from the interrupt and exception stubs (arch).
-namespace xk::core {
+typedef struct OXOS_SECTOR_RUN {
+    ULONGLONG FirstSector;
+    ULONG Sectors;
+} OXOS_SECTOR_RUN;
+
+typedef struct OXOS_TRAP_FRAME {
+    ULONG Edi, Esi, Ebp, EspIgnored, Ebx, Edx, Ecx, Eax;
+    ULONG Vector, ErrorCode;
+    ULONG Eip, SegCs, EFlags;
+} OXOS_TRAP_FRAME;
+
 // The frame KiTrapCommon (arch/interrupt_stubs.S) builds for KiDispatchTrap: pushal, the vector and error code, then the CPU's frame.
-struct KTRAP_FRAME_XK {
+typedef struct _KTRAP_FRAME_XK {
     ULONG Edi, Esi, Ebp, EspIgnored, Ebx, Edx, Ecx, Eax;
     ULONG Vector, ErrorCode;
     ULONG Eip, SegCs, EFlags; // the faulting ESP is &EFlags + 1 (no privilege change)
-};
-
-// An extension's trap handler (export oxos_trap_handler, spec/oxos_internal/50 §4.1): page faults and debug traps reach it first, before the debugger; TRUE
-// when the trap was its own (the frame resumes). One at a time; forgotten when the extensions end.
-NTSTATUS SetTrapHandler(BOOLEAN (*Handler)(OXOS_TRAP_FRAME *Frame, void *Context), void *Context);
-void ForgetTrapHandler();
+} KTRAP_FRAME_XK;
 
 // A thread's processor state, as exception handlers see it (spec/stock/14).
 typedef struct _CONTEXT {
@@ -525,55 +528,53 @@ typedef struct _CONTEXT {
 XK_SIZE(CONTEXT, 0x238);
 XK_OFFSET(CONTEXT, Eip, 0x224);
 
-extern "C" void KiContinueContext(PCONTEXT Context) __attribute__((noreturn)); // arch/exceptions.S: resume with Context, at its stack pointer
-} // namespace xk::core
+// Entered from the interrupt and exception stubs (arch).
+extern const char KernelVersionText[16];
+void ShowBugCheckStatus(const char *Line1, const char *Line2);
+XK_NORETURN void FatalErrorHalt(ULONG Code);
+
+// An extension's trap handler (export oxos_trap_handler, spec/oxos_internal/50 §4.1): page faults and debug traps reach it first, before the debugger; TRUE
+// when the trap was its own (the frame resumes). One at a time; forgotten when the extensions end.
+NTSTATUS SetTrapHandler(BOOLEAN (*Handler)(OXOS_TRAP_FRAME *Frame, void *Context), void *Context);
+void ForgetTrapHandler(void);
+void KiContinueContext(PCONTEXT Context) __attribute__((noreturn)); // arch/exceptions.S: resume with Context, at its stack pointer
 XBAPI void KiDispatchHardwareInterrupt(ULONG irq);
 XBAPI void UnexpectedException(ULONG vector, ULONG errorCode, ULONG eip);
 
 // Clock, time and the performance counter (core/clock.cpp); run-time accounting (core/scheduler.cpp).
-XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter();
-XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceFrequency();
-namespace xk::core {
-void InitializeSystemTime();
+XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(void);
+XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceFrequency(void);
+void InitializeSystemTime(void);
 #if H720_WATCHDOG
-ULONG WatchdogNowTicks(); // #1476: strictly monotonic 1 kHz IRQ0 counter (never goes backwards when ClockInterrupt is deferred)
+ULONG WatchdogNowTicks(void); // #1476: strictly monotonic 1 kHz IRQ0 counter (never goes backwards when ClockInterrupt is deferred)
 #endif
 extern LONGLONG HandedSystemTime; // the host kernel's system time from a version 4 hand-over record (titles/kernel_from_disk.cpp); 0 = none
-void PerfCounterOverflow();
-void CalibrateStall(); // H720 probe 1b: measure the stall loop against the PM timer (clock.cpp)
-} // namespace xk::core
+void PerfCounterOverflow(void);
+void CalibrateStall(void); // H720 probe 1b: measure the stall loop against the PM timer (clock.cpp)
 XBAPI NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER PreviousTime);
 
-namespace xk::core {
 // DPC set-up (core/deferred_calls.cpp) and yielding the processor (core/scheduler.cpp, NtYieldExecution).
-void InitializeDpcs();
-NTSTATUS YieldExecution();
-} // namespace xk::core
+void InitializeDpcs(void);
+NTSTATUS YieldExecution(void);
 XBAPI void NTAPI KeSetEventBoostPriority(PKEVENT Event, PKTHREAD *Thread);
 
 // The FPU: lazy switching, each thread's save area, and kernel code's use of it (core/float_state.cpp). The caller's 0x18-byte block for
 // KeSaveFloatingPointState holds {flags, ..., +8 save buffer, +0x14 thread}.
-struct KFLOATING_SAVE_ {
+typedef struct _KFLOATING_SAVE_ {
     UCHAR Flags, Irql, Reserved[6];
     PVOID Buffer;
     ULONG Reserved2[2];
     PKTHREAD Thread;
-};
-static_assert(sizeof(KFLOATING_SAVE_) == 0x18);
-extern "C" void KiNpxNotAvailable(); // the device-not-available trap (#NM)
+} KFLOATING_SAVE_;
+XK_SIZE(KFLOATING_SAVE_, 0x18);
+XBAPI void KiNpxNotAvailable(void); // the device-not-available trap (#NM)
 XBAPI NTSTATUS NTAPI KeSaveFloatingPointState(KFLOATING_SAVE_ *FloatSave);
 XBAPI NTSTATUS NTAPI KeRestoreFloatingPointState(KFLOATING_SAVE_ *FloatSave);
 
-namespace xk::core {
-// Start-up (core/processor.cpp): the microcode loaded.
-extern ULONG MicrocodeRevision;
-} // namespace xk::core
-
 // Quick reboot (spec/stock/02 §1): the flag and count (core/startup.cpp); the restart itself is in arch/arch.h.
-extern "C" volatile UCHAR KiQuickRebootFlag;
-extern "C" volatile ULONG KiQuickRebootCount;
+XBAPI_EXTERN volatile UCHAR KiQuickRebootFlag;
+XBAPI_EXTERN volatile ULONG KiQuickRebootCount;
 
-namespace xk::core {
 // Diagnostics: the last fatal exception (core/startup.cpp), interrupt counts (core/interrupts.cpp), a title's debug output (core/debug.cpp). The debug log
 // itself, the start-up marks and the last-words records are in diagnostics/diagnostics.h.
 extern volatile ULONG LastExceptionVector, LastExceptionCode, LastExceptionEip, LastExceptionEsp;
@@ -587,7 +588,6 @@ extern volatile ULONG LastExceptionHasFrame;
 #endif
 extern volatile ULONG IrqCounts[16];
 void PrintDebugString(const char *Text, ULONG Length);
-} // namespace xk::core
 XBAPI ULONG __cdecl DbgPrint(const char *Format, ...);
 
 // --- System threads as executive objects (core/system_threads.cpp; spec/stock/07, spec/stock/10 §5)
@@ -608,15 +608,15 @@ XK_SIZE(ETHREAD, 0x140);
 XK_OFFSET(ETHREAD, UniqueThread, 0x12C);
 XK_OFFSET(ETHREAD, IrpList, 0x134);
 
-static inline PETHREAD PsGetCurrentThread() {
+static inline PETHREAD PsGetCurrentThread(void) {
     return (PETHREAD)KeGetCurrentThread();
 }
 
-struct PS_STATISTICS {
+typedef struct _PS_STATISTICS {
     ULONG Length;
     ULONG ThreadCount;
     ULONG HandleCount;
-};
+} PS_STATISTICS;
 
 XBAPI NTSTATUS NTAPI PsQueryStatistics(PS_STATISTICS *ProcessStatistics);
 

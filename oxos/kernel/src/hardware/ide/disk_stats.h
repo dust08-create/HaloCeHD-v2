@@ -6,18 +6,14 @@
 #include <runtime/runtime.h>
 #include <hardware/ide/disk_time_stats.h>
 
-namespace xk::hardware::ide {
-
-constexpr ULONG H720_STATS_MAGIC = 0x31423748; // "H7B1"
-
 // One class of file system lock acquisitions (#790 probe 17): how many, the time they waited in all, the worst wait, and how many waited 10 us or more.
-struct H720_LOCK_CLASS {
+typedef struct _H720_LOCK_CLASS {
     ULONG Count, Sum, Max, Waited;
-};
+} H720_LOCK_CLASS;
 
 // The block is only ever added to at the end: offsets up to and including UdmaMode (0x160) are frozen (a block of an older build is kept up to there,
 // UdmaStatsKept, UDMA_STATS_KEPT_END); a field there never changes its meaning or place.
-struct H720_DISK_STATS {
+typedef struct _H720_DISK_STATS {
     ULONG Magic;           // 0x00
     ULONG Size;            // 0x04
     UCHAR SplitOn;         // 0x08 switch (a): split reads (direct whole sectors, cache for head and tail), default 1
@@ -139,40 +135,34 @@ struct H720_DISK_STATS {
     ULONG AllocNoBarrier; // 0x430 allocations whose new FAT entries and the link share one sector: linked without the drive flush before it
     ULONG PublishRdWorst; // 0x434 worst wait (PM ticks) of a shared acquisition that queued behind the sweeper's publish (approximate)
     ULONG PublishTimeouts; // 0x438 shutdown publishes (HDDFSPublishAll) the sweeper did not answer within the wait: the tail is left to the next mount
-};
-static_assert(sizeof(H720_DIR_TIMES) == 0x98 && __builtin_offsetof(H720_DISK_STATS, Rd) == 0x168 && __builtin_offsetof(H720_DISK_STATS, Wr) == 0x200 &&
-              __builtin_offsetof(H720_DISK_STATS, LockCount) == 0x298);
-static_assert(__builtin_offsetof(H720_DISK_STATS, FloorOn) == 0x2A8 && __builtin_offsetof(H720_DISK_STATS, Grant) == 0x2AC &&
-              __builtin_offsetof(H720_DISK_STATS, GrantHist) == 0x2B8 && __builtin_offsetof(H720_DISK_STATS, Hold) == 0x2D8 &&
-              __builtin_offsetof(H720_DISK_STATS, FloorHandOvers) == 0x2E4 && __builtin_offsetof(H720_DISK_STATS, CtlUdma) == 0x2EC);
-static_assert(__builtin_offsetof(H720_DISK_STATS, FloorBusy) == 0x2F0);
-static_assert(__builtin_offsetof(H720_DISK_STATS, CtlMismatch) == 0x2F4);
-static_assert(__builtin_offsetof(H720_DISK_STATS, TimeUsed) == 0x2FC && __builtin_offsetof(H720_DISK_STATS, TimeBuild) == 0x31C &&
-              __builtin_offsetof(H720_DISK_STATS, RtcRaw) == 0x324);
-static_assert(__builtin_offsetof(H720_DISK_STATS, UdmaSpare) == 0x334 && __builtin_offsetof(H720_DISK_STATS, DmaOk) == 0x338 &&
-              __builtin_offsetof(H720_DISK_STATS, DmaErr) == 0x354 && __builtin_offsetof(H720_DISK_STATS, DmaBmErr) == 0x370 &&
-              __builtin_offsetof(H720_DISK_STATS, DmaTimeout) == 0x38C && __builtin_offsetof(H720_DISK_STATS, DmaIcrc) == 0x3A8);
-static_assert(__builtin_offsetof(H720_DISK_STATS, StartTries) == 0x3C4 && __builtin_offsetof(H720_DISK_STATS, StartStatus) == 0x3C7);
-static_assert(__builtin_offsetof(H720_DISK_STATS, DashCaller) == 0x3C8 && __builtin_offsetof(H720_DISK_STATS, PrevFwCaller) == 0x3DC && __builtin_offsetof(H720_DISK_STATS, DashCount) == 0x3E3);
-static_assert(__builtin_offsetof(H720_DISK_STATS, CtlOverride) == 0x3E4);
-static_assert(__builtin_offsetof(H720_DISK_STATS, SharedOn) == 0x3E8 && __builtin_offsetof(H720_DISK_STATS, GrowKb) == 0x3EC &&
-              __builtin_offsetof(H720_DISK_STATS, LockRd) == 0x3F4 && __builtin_offsetof(H720_DISK_STATS, LockWr) == 0x404 &&
-              __builtin_offsetof(H720_DISK_STATS, SharedPeak) == 0x414 && __builtin_offsetof(H720_DISK_STATS, AllocNoBarrier) == 0x430);
-static_assert(__builtin_offsetof(H720_DISK_STATS, PublishRdWorst) == 0x434 && __builtin_offsetof(H720_DISK_STATS, PublishTimeouts) == 0x438);
-static_assert(sizeof(H720_DISK_STATS) == 0x43C);
-// Everything from StatsReset on is #790 and was added at the end: the offsets before it are unchanged.
-// Read by the OXOS mod through export 446 (oxos_disk_stats, the address of H720Stats): it checks Magic and Size, then reads CmdRetries (ULONG) and IcrcCount (UCHAR).
-static_assert(__builtin_offsetof(H720_DISK_STATS, CmdRetries) == 0x34 && sizeof(H720_DISK_STATS::CmdRetries) == 4);
-static_assert(__builtin_offsetof(H720_DISK_STATS, IcrcCount) == 0x163 && sizeof(H720_DISK_STATS::IcrcCount) == 1);
-static_assert(__builtin_offsetof(H720_DISK_STATS, Cmds) == 0x30 && __builtin_offsetof(H720_DISK_STATS, HistSize) == 0x70 &&
-              __builtin_offsetof(H720_DISK_STATS, RdCalls) == 0xE0 && __builtin_offsetof(H720_DISK_STATS, DirectCmds) == 0x110 &&
-              __builtin_offsetof(H720_DISK_STATS, SgReads) == 0x150 && __builtin_offsetof(H720_DISK_STATS, WritesOn) == 0x158);
+} H720_DISK_STATS;
+XK_STATIC_ASSERT(sizeof(H720_DIR_TIMES) == 0x98 && __builtin_offsetof(H720_DISK_STATS, Rd) == 0x168 && __builtin_offsetof(H720_DISK_STATS, Wr) == 0x200 &&
+                 __builtin_offsetof(H720_DISK_STATS, LockCount) == 0x298, "H720_DISK_STATS Rd/Wr/LockCount");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, FloorOn) == 0x2A8 && __builtin_offsetof(H720_DISK_STATS, Grant) == 0x2AC &&
+                 __builtin_offsetof(H720_DISK_STATS, GrantHist) == 0x2B8 && __builtin_offsetof(H720_DISK_STATS, Hold) == 0x2D8 &&
+                 __builtin_offsetof(H720_DISK_STATS, FloorHandOvers) == 0x2E4 && __builtin_offsetof(H720_DISK_STATS, CtlUdma) == 0x2EC, "H720_DISK_STATS Floor");
+XK_OFFSET(H720_DISK_STATS, FloorBusy, 0x2F0);
+XK_OFFSET(H720_DISK_STATS, CtlMismatch, 0x2F4);
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, TimeUsed) == 0x2FC && __builtin_offsetof(H720_DISK_STATS, TimeBuild) == 0x31C &&
+                 __builtin_offsetof(H720_DISK_STATS, RtcRaw) == 0x324, "H720_DISK_STATS Time");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, UdmaSpare) == 0x334 && __builtin_offsetof(H720_DISK_STATS, DmaOk) == 0x338 &&
+                 __builtin_offsetof(H720_DISK_STATS, DmaErr) == 0x354 && __builtin_offsetof(H720_DISK_STATS, DmaBmErr) == 0x370 &&
+                 __builtin_offsetof(H720_DISK_STATS, DmaTimeout) == 0x38C && __builtin_offsetof(H720_DISK_STATS, DmaIcrc) == 0x3A8, "H720_DISK_STATS Dma");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, StartTries) == 0x3C4 && __builtin_offsetof(H720_DISK_STATS, StartStatus) == 0x3C7, "H720_DISK_STATS Start");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, DashCaller) == 0x3C8 && __builtin_offsetof(H720_DISK_STATS, PrevFwCaller) == 0x3DC && __builtin_offsetof(H720_DISK_STATS, DashCount) == 0x3E3, "H720_DISK_STATS Dash");
+XK_OFFSET(H720_DISK_STATS, CtlOverride, 0x3E4);
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, SharedOn) == 0x3E8 && __builtin_offsetof(H720_DISK_STATS, GrowKb) == 0x3EC &&
+                 __builtin_offsetof(H720_DISK_STATS, LockRd) == 0x3F4 && __builtin_offsetof(H720_DISK_STATS, LockWr) == 0x404 &&
+                 __builtin_offsetof(H720_DISK_STATS, SharedPeak) == 0x414 && __builtin_offsetof(H720_DISK_STATS, AllocNoBarrier) == 0x430, "H720_DISK_STATS Shared");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, PublishRdWorst) == 0x434 && __builtin_offsetof(H720_DISK_STATS, PublishTimeouts) == 0x438, "H720_DISK_STATS Publish");
+XK_SIZE(H720_DISK_STATS, 0x43C);
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, CmdRetries) == 0x34 && sizeof(((H720_DISK_STATS *)0)->CmdRetries) == 4, "CmdRetries");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, IcrcCount) == 0x163 && sizeof(((H720_DISK_STATS *)0)->IcrcCount) == 1, "IcrcCount");
+XK_STATIC_ASSERT(__builtin_offsetof(H720_DISK_STATS, Cmds) == 0x30 && __builtin_offsetof(H720_DISK_STATS, HistSize) == 0x70 &&
+                 __builtin_offsetof(H720_DISK_STATS, RdCalls) == 0xE0 && __builtin_offsetof(H720_DISK_STATS, DirectCmds) == 0x110 &&
+                 __builtin_offsetof(H720_DISK_STATS, SgReads) == 0x150 && __builtin_offsetof(H720_DISK_STATS, WritesOn) == 0x158, "H720_DISK_STATS base");
 
-constexpr ULONG H720_GAME_MAGIC = 0x31474837; // "7HG1"
-
-// Level 2 and the drive flushes, read by the PC with `xbx peek` (the symbol H720Game in the map); a block of its own, so H720Stats keeps its size. Zero at every
-// start of the kernel, then set by the kernel only.
-struct H720_GAME_STATUS {
+typedef struct _H720_GAME_STATUS {
     ULONG Magic;       // 0x00 H720_GAME_MAGIC
     UCHAR GamePart;    // 0x04 the partition of the XBE path the kernel really started (1, 3 to 7), 0 = none: level 2 writes X, Y, Z and this one only
     UCHAR LastPath;    // 0x05 what the last launch's path was: its partition number, 0xFF = a path that names no usable partition (a disc, C:, the network), 0 = none yet
@@ -183,37 +173,18 @@ struct H720_GAME_STATUS {
     ULONG FlushErrors; // 0x10 flushes that failed or timed out (the error went up to the caller)
     ULONG FlushTicksMax; // 0x14 the slowest flush, PM timer ticks (3.375 MHz)
     ULONG CreateFlushLost; // 0x18 creates that worked although the flush that closed the call failed (the create returned success; the flush is counted in FlushErrors too)
-};
-static_assert(sizeof(H720_GAME_STATUS) == 0x1C);
-extern H720_GAME_STATUS H720Game;
+} H720_GAME_STATUS;
+XK_SIZE(H720_GAME_STATUS, 0x1C);
 
-// hard_disk.cpp; XK_PERSIST: the IDENTIFY words, IdentifyValid, LookAheadState, WritesOn, WroteDisk and ProvenMask survive a quick reboot, the rest restarts at 0
-extern H720_DISK_STATS H720Stats;
-extern ULONG H720IssueTick, H720IrqTick; // PM timer at the start of the command in flight, and at its interrupt
-void H720InitDiskStats();
-#if H720_PROBE1
-// #790 request time stamps (hard_disk.cpp). The I/O manager and the file system call these; each is a few PM timer reads and adds.
-extern ULONG H720FsMark, H720ReqStart; // file system lock taken or last request back (0 = none); the request being built started
-extern PVOID H720ReqIrp;               // the request IRP the stamp belongs to
-void H720NoteRequestStart(ULONG Major); // IoSynchronousFsdRequest begins
-void H720NoteRequestBack();             // IoSynchronousFsdRequest returns
-void H720NoteLock(ULONG Ticks, bool Shared, ULONG SharedPeak, ULONG SharedOverlap); // the file system lock was taken (shared or not) after Ticks of waiting
-void H720NoteGrantRun(ULONG Ticks);     // the lock was handed to a waiter Ticks ago and its owner runs now
-void H720NoteHold(ULONG Ticks);         // the lock is released after being held Ticks
-void H720NoteFloor(bool HandOver, ULONG Flags); // the floor was put on a thread (hand-over or the owner's own call); Flags = core FLOOR_RAISED, FLOOR_BUSY
-void H720NoteWakeRun(PVOID Irp);        // the completion APC of a disk request starts: its thread runs again
-#endif
-void H720LookAheadAfterReset(); // after a channel reset the drive is back to its power-on look-ahead (hard_disk.cpp)
-
-static inline ULONG H720Now() {
+static inline ULONG H720Now(void) {
     return inl(0x8008); // the ACPI PM timer, 32 bits
 }
 
-static inline void H720AddTicks(ULONG &low, ULONG &high, ULONG ticks) {
-    ULONG old = low;
-    low = old + ticks;
-    if (low < old)
-        high = high + 1;
+static inline void H720AddTicksPtr(ULONG *low, ULONG *high, ULONG ticks) {
+    ULONG old = *low;
+    *low = old + ticks;
+    if (*low < old)
+        *high = *high + 1;
 }
 
 static inline ULONG H720SizeBucket(ULONG bytes) {
@@ -224,7 +195,6 @@ static inline ULONG H720ReadSizeBucket(ULONG bytes) {
     return bytes <= 512 ? 0 : bytes <= 2048 ? 1 : bytes <= 4096 ? 2 : bytes <= 8192 ? 3 : bytes <= 16384 ? 4 : bytes <= 32768 ? 5 : bytes <= 65536 ? 6 : 7;
 }
 
-// Command time in ticks (3375 per ms).
 static inline ULONG H720TimeBucket(ULONG ticks) {
     static const ULONG limit[11] = {1688, 3375, 6750, 13500, 20250, 27000, 33750, 40500, 54000, 81000, 162000};
     ULONG i = 0;
@@ -237,4 +207,26 @@ static inline ULONG H720DpcBucket(ULONG ticks) {
     return ticks < 68 ? 0 : ticks < 338 ? 1 : ticks < 1688 ? 2 : ticks < 6750 ? 3 : ticks < 33750 ? 4 : 5;
 }
 
-} // namespace xk::hardware::ide
+#define H720_STATS_MAGIC ((ULONG)0x31423748)
+#define H720_GAME_MAGIC ((ULONG)0x31474837)
+static inline void H720AddTicks(ULONG *low, ULONG *high, ULONG ticks) {
+    H720AddTicksPtr(low, high, ticks);
+}
+
+extern H720_GAME_STATUS H720Game;
+extern H720_DISK_STATS H720Stats;
+extern ULONG H720IssueTick, H720IrqTick;
+void H720InitDiskStats(void);
+#if H720_PROBE1
+extern ULONG H720FsMark, H720ReqStart;
+extern PVOID H720ReqIrp;
+void H720NoteRequestStart(ULONG Major);
+void H720NoteRequestBack(void);
+void H720NoteLock(ULONG Ticks, bool Shared, ULONG SharedPeak, ULONG SharedOverlap);
+void H720NoteGrantRun(ULONG Ticks);
+void H720NoteHold(ULONG Ticks);
+void H720NoteFloor(bool HandOver, ULONG Flags);
+void H720NoteWakeRun(PVOID Irp);
+#endif
+void H720LookAheadAfterReset(void);
+

@@ -24,64 +24,46 @@ XBAPI ULONG NTAPI HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql);
 XBAPI void NTAPI HalEnableSystemInterrupt(ULONG BusInterruptLevel, KINTERRUPT_MODE InterruptMode);
 XBAPI void NTAPI HalDisableSystemInterrupt(ULONG BusInterruptLevel);
 
-namespace xk::hardware::chipset {
-void InitHalPhase0(bool coldBoot);
-void InitPic();
-void InitRtc();
-void InitRtcLate();
-void InitPit();
-void InitPci();
-void IdleVideoOverlay();   // the video overlay stopped (cold boot and quick reboot)
-void PowerCycle();         // the console powered off and on through the SMC (smbus.cpp); any IRQL; does not return
-NTSTATUS ResetConsole(ULONG Kind); // exported as oxos_console_reset (spec/oxos_internal/34 §7.3): 1 power cycle, 2 the SMC's reset
-extern volatile LONG ConsoleStopping; // an extension's launch or reset (oxos_title_launch, oxos_console_reset) is under way: the first one wins
-void InitAcpiPm();
-void Pulse();
-void DetectHardware();
-} // namespace xk::hardware::chipset
+#define HAL_IRQ_BASE_VECTOR ((ULONG)0x30)
 
-// PIC: the effective mask is (disabled IRQs) | (IRQs whose IRQL <= current IRQL). See spec/stock/06 §1.
-constexpr ULONG HAL_IRQ_BASE_VECTOR = 0x30;
-namespace xk::hardware::chipset {
-KIRQL GetIrqLevel(ULONG irq);            // IRQL an IRQ is dispatched at
-void SetIrqLevel(ULONG irq, KIRQL irql); // a connected KINTERRUPT overrides the default
+void InitHalPhase0(bool coldBoot);
+void InitPic(void);
+void InitRtc(void);
+void InitRtcLate(void);
+void InitPit(void);
+void InitPci(void);
+void IdleVideoOverlay(void);
+void PowerCycle(void);
+NTSTATUS ResetConsole(ULONG Kind);
+extern volatile LONG ConsoleStopping;
+void InitAcpiPm(void);
+void Pulse(void);
+void DetectHardware(void);
+
+KIRQL GetIrqLevel(ULONG irq);
+void SetIrqLevel(ULONG irq, KIRQL irql);
 void ResetIrqLevel(ULONG irq);
 void SetIrqlMask(KIRQL irql);
 void SendEoi(ULONG irq);
 bool IsSpuriousIrq(ULONG irq);
-} // namespace xk::hardware::chipset
 
-namespace xk::hardware::chipset {
-// CMOS and the real-time clock (interrupts_timers.cpp); the signature that marks the clock as set.
 UCHAR ReadCmos(UCHAR reg);
 void WriteCmos(UCHAR reg, UCHAR v);
 void QueryRealTimeClock(TIME_FIELDS *t);
-void ReadRtcRaw(UCHAR Out[16]); // #805: the chip's bytes 0x00 to 0x0D into Out[0..13], 0x7F (century) into Out[14], Out[15] = 0; as they stand, nothing is written
+void ReadRtcRaw(UCHAR Out[16]);
 void SetRealTimeClock(const TIME_FIELDS *t);
-void WriteCmosSignature();
-bool CmosSignatureValid();
-} // namespace xk::hardware::chipset
+void WriteCmosSignature(void);
+bool CmosSignatureValid(void);
 
-namespace xk::hardware::chipset {
-// Thin typed wrappers over HalReadWritePCISpace.
 UCHAR ReadPci8(ULONG bus, ULONG dev, ULONG reg);
 ULONG ReadPci32(ULONG bus, ULONG dev, ULONG reg);
 void WritePci8(ULONG bus, ULONG dev, ULONG reg, UCHAR v);
 void WritePci16(ULONG bus, ULONG dev, ULONG reg, USHORT v);
 void WritePci32(ULONG bus, ULONG dev, ULONG reg, ULONG v);
-} // namespace xk::hardware::chipset
 
-// SMBus, the SMC and firmware return (smbus.cpp, spec/stock/12).
-XBAPI NTSTATUS NTAPI HalReadSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN ReadWordValue, PULONG DataValue);
-XBAPI NTSTATUS NTAPI HalWriteSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN WriteWordValue, ULONG DataValue);
-namespace xk::hardware::chipset {
-} // namespace xk::hardware::chipset
-XBAPI NTSTATUS NTAPI HalReadSMCTrayState(PULONG TrayState, PULONG TrayStateChangeCount);
-XBAPI void NTAPI HalReturnToFirmware(ULONG Routine);
-namespace xk::hardware::chipset {
-extern volatile ULONG H720FwLast[2]; // XK_PERSIST: the routine and the caller of the last HalReturnToFirmware (#790, read into the statistics block at the next start)
+extern volatile ULONG H720FwLast[2];
 void InitSmcColdBoot(bool HandedOver);
-void StartSmcEvents();
+void StartSmcEvents(void);
 BOOLEAN ArmSmcEvents(BOOLEAN Dashboard);
 void HandleSmcEvents(ULONG reason);
 #if H720_PROBE1 && H720_WATCHDOG
@@ -91,12 +73,19 @@ extern volatile ULONG SmcLastReason, SmcEventCount;
 extern H720_THERMAL_BLOCK H720Thermal;
 #endif
 extern volatile ULONG BootFlags;
-void SetBootLed(UCHAR Pattern); // the front LED's boot status (spec/oxos_internal/03 §6)
-} // namespace xk::hardware::chipset
+void SetBootLed(UCHAR Pattern);
+
+void InitEeprom(void);
+
+// SMBus, the SMC and firmware return (smbus.cpp, spec/stock/12).
+XBAPI NTSTATUS NTAPI HalReadSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN ReadWordValue, PULONG DataValue);
+XBAPI NTSTATUS NTAPI HalWriteSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN WriteWordValue, ULONG DataValue);
+XBAPI NTSTATUS NTAPI HalReadSMCTrayState(PULONG TrayState, PULONG TrayStateChangeCount);
+XBAPI void NTAPI HalReturnToFirmware(ULONG Routine);
 
 // Exported data: the console's hardware (init.cpp) and the EEPROM key, always zero (D-arch-314; eeprom.cpp).
-XBAPI XBOX_HARDWARE_INFO XboxHardwareInfo;
-XBAPI UCHAR XboxEEPROMKey[16];
+XBAPI_EXTERN XBOX_HARDWARE_INFO XboxHardwareInfo;
+XBAPI_EXTERN UCHAR XboxEEPROMKey[16];
 
 // String port I/O exports (port_io.cpp).
 XBAPI void NTAPI READ_PORT_BUFFER_UCHAR(PUCHAR Port, PUCHAR Buffer, ULONG Count);
@@ -108,11 +97,8 @@ XBAPI void NTAPI WRITE_PORT_BUFFER_ULONG(PULONG Port, PULONG Buffer, ULONG Count
 
 // --- EEPROM settings and the security section (eeprom.cpp, spec/stock/12 §3)
 
-XBAPI UCHAR XboxHDKey[16]; // exported for titles, always zero (D-arch-314: OXOS reads no security section)
+XBAPI_EXTERN UCHAR XboxHDKey[16]; // exported for titles, always zero (D-arch-314: OXOS reads no security section)
 
-namespace xk::hardware::chipset {
-void InitEeprom(); // start-up: read the EEPROM's settings (the security section stays encrypted and unread)
-} // namespace xk::hardware::chipset
 XBAPI NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength);
 XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOID Value, ULONG ValueLength);
 XBAPI NTSTATUS NTAPI ExReadWriteRefurbInfo(PULONG RefurbInfo, ULONG ValueLength, BOOLEAN DoWrite);

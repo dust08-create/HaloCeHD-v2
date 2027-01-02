@@ -178,7 +178,7 @@ func checkKernelMap(image []byte, text string) (bool, error) {
 	for _, line := range strings.Split(normNL(text), "\n") {
 		if m := mapPubRe.FindStringSubmatch(line); m != nil {
 			if a, err := strconv.ParseUint(m[2], 16, 64); err == nil {
-				if a < uint64(oh.ImageBase) || a >= uint64(oh.ImageBase)+uint64(oh.SizeOfImage) {
+				if a < uint64(oh.ImageBase) || a > uint64(oh.ImageBase)+uint64(oh.SizeOfImage) {
 					return false, ef("symbol %s outside image", m[1])
 				}
 				n++

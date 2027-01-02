@@ -3,12 +3,12 @@
 #pragma once
 #include <io/io.h>
 
-typedef BOOLEAN(NTAPI *PIDE_INTERRUPT_ROUTINE)();
-typedef void(NTAPI *PIDE_FINISHIO_ROUTINE)();
-typedef BOOLEAN(NTAPI *PIDE_POLL_RESET_COMPLETE_ROUTINE)();
-typedef void(NTAPI *PIDE_TIMEOUT_EXPIRED_ROUTINE)();
+typedef BOOLEAN(NTAPI *PIDE_INTERRUPT_ROUTINE)(void);
+typedef void(NTAPI *PIDE_FINISHIO_ROUTINE)(void);
+typedef BOOLEAN(NTAPI *PIDE_POLL_RESET_COMPLETE_ROUTINE)(void);
+typedef void(NTAPI *PIDE_TIMEOUT_EXPIRED_ROUTINE)(void);
 typedef void(NTAPI *PIDE_START_PACKET_ROUTINE)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
-typedef void(NTAPI *PIDE_START_NEXT_PACKET_ROUTINE)();
+typedef void(NTAPI *PIDE_START_NEXT_PACKET_ROUTINE)(void);
 
 // Exported as IdexChannelObject (ordinal 357). 4-byte packed: the timer sits at 0x6C.
 #pragma pack(push, 4)
@@ -42,7 +42,7 @@ XK_OFFSET(IDE_CHANNEL_OBJECT, FinishDpc, 0x50);
 XK_OFFSET(IDE_CHANNEL_OBJECT, Timer, 0x6C);
 XK_OFFSET(IDE_CHANNEL_OBJECT, InterruptObject, 0x94);
 
-XBAPI IDE_CHANNEL_OBJECT IdexChannelObject;
+XBAPI_EXTERN IDE_CHANNEL_OBJECT IdexChannelObject;
 
 typedef struct _PARTITION_INFORMATION {
     LARGE_INTEGER StartingOffset;
@@ -74,10 +74,16 @@ typedef struct _DISK_GEOMETRY {
 } DISK_GEOMETRY, *PDISK_GEOMETRY;
 XK_SIZE(DISK_GEOMETRY, 0x18);
 
-constexpr ULONG IOCTL_DISK_GET_DRIVE_GEOMETRY = 0x70000, IOCTL_DISK_VERIFY = 0x70014, IOCTL_DISK_GET_PARTITION_INFO = 0x74004, IOCTL_IDE_PASS_THROUGH = 0x4D028,
-                IOCTL_CDROM_CHECK_VERIFY = 0x24800;
-constexpr NTSTATUS STATUS_IO_DEVICE_ERROR = (NTSTATUS)0xC0000185, STATUS_IO_TIMEOUT = (NTSTATUS)0xC00000B5, STATUS_DEVICE_NOT_READY = (NTSTATUS)0xC00000A3,
-                   STATUS_BUFFER_TOO_SMALL_IO = (NTSTATUS)0xC0000023, STATUS_DISK_RESET_FAILED = (NTSTATUS)0xC000016B;
+#define IOCTL_DISK_GET_DRIVE_GEOMETRY ((ULONG)0x70000)
+#define IOCTL_DISK_VERIFY ((ULONG)0x70014)
+#define IOCTL_DISK_GET_PARTITION_INFO ((ULONG)0x74004)
+#define IOCTL_IDE_PASS_THROUGH ((ULONG)0x4D028)
+#define IOCTL_CDROM_CHECK_VERIFY ((ULONG)0x24800)
+#define STATUS_IO_DEVICE_ERROR ((NTSTATUS)0xC0000185)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5)
+#define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3)
+#define STATUS_BUFFER_TOO_SMALL_IO ((NTSTATUS)0xC0000023)
+#define STATUS_DISK_RESET_FAILED ((NTSTATUS)0xC000016B)
 
 // IOCTL_IDE_PASS_THROUGH buffer (input = output). On return the register bytes hold the drive's error (Features), count, LBA bytes and status (Command).
 typedef struct _IDEREGS {
@@ -89,65 +95,70 @@ typedef struct _ATA_PASS_THROUGH {
     PVOID DataBuffer;
 } ATA_PASS_THROUGH;
 XK_SIZE(ATA_PASS_THROUGH, 0x10);
-constexpr NTSTATUS STATUS_REQUEST_ABORTED = (NTSTATUS)0xC0000240; // the drive stayed busy: the channel was reset
+#define STATUS_REQUEST_ABORTED ((NTSTATUS)0xC0000240)
 
 // The disk's exports (spec/stock/04 §4): identity and cache partitions.
-constexpr ULONG IDE_MAX_PARTITIONS = 20; // Partition0 (the whole disk) to Partition19
-XBAPI STRING HalDiskModelNumber, HalDiskSerialNumber;
-XBAPI ULONG HalDiskCachePartitionCount;
+#define IDE_MAX_PARTITIONS 20U
+XBAPI_EXTERN STRING HalDiskModelNumber, HalDiskSerialNumber;
+XBAPI_EXTERN ULONG HalDiskCachePartitionCount;
 
 // ATA task file.
-constexpr USHORT IDE_DATA = 0x1F0, IDE_ERROR = 0x1F1, IDE_FEATURES = 0x1F1, IDE_COUNT = 0x1F2, IDE_LBA0 = 0x1F3, IDE_LBA1 = 0x1F4, IDE_LBA2 = 0x1F5,
-                 IDE_DRIVE = 0x1F6, IDE_STATUS = 0x1F7, IDE_COMMAND = 0x1F7, IDE_ALT_STATUS = 0x3F6, IDE_CONTROL = 0x3F6, IDE_BM_COMMAND = 0xFF60,
-                 IDE_BM_STATUS = 0xFF62, IDE_BM_PRDT = 0xFF64;
-constexpr UCHAR IDE_STATUS_ERR = 0x01, IDE_STATUS_DRQ = 0x08, IDE_STATUS_DF = 0x20, IDE_STATUS_DRDY = 0x40, IDE_STATUS_BSY = 0x80;
+#define IDE_DATA ((USHORT)0x1F0)
+#define IDE_ERROR ((USHORT)0x1F1)
+#define IDE_FEATURES ((USHORT)0x1F1)
+#define IDE_COUNT ((USHORT)0x1F2)
+#define IDE_LBA0 ((USHORT)0x1F3)
+#define IDE_LBA1 ((USHORT)0x1F4)
+#define IDE_LBA2 ((USHORT)0x1F5)
+#define IDE_DRIVE ((USHORT)0x1F6)
+#define IDE_STATUS ((USHORT)0x1F7)
+#define IDE_COMMAND ((USHORT)0x1F7)
+#define IDE_ALT_STATUS ((USHORT)0x3F6)
+#define IDE_CONTROL ((USHORT)0x3F6)
+#define IDE_BM_COMMAND ((USHORT)0xFF60)
+#define IDE_BM_STATUS ((USHORT)0xFF62)
+#define IDE_BM_PRDT ((USHORT)0xFF64)
+#define IDE_STATUS_ERR ((UCHAR)0x01)
+#define IDE_STATUS_DRQ ((UCHAR)0x08)
+#define IDE_STATUS_DF ((UCHAR)0x20)
+#define IDE_STATUS_DRDY ((UCHAR)0x40)
+#define IDE_STATUS_BSY ((UCHAR)0x80)
 
 // Kinds of disk device: a FATX partition (or Partition0), a folder of the exFAT volume, the exFAT volume itself, and the whole disk.
-enum : UCHAR { IDE_KIND_PARTITION, IDE_KIND_FOLDER, IDE_KIND_VOLUME, IDE_KIND_PHYSICAL };
+enum { IDE_KIND_PARTITION, IDE_KIND_FOLDER, IDE_KIND_VOLUME, IDE_KIND_PHYSICAL };
 
-namespace xk::hardware::ide {
+#if !H720_PROBE1
+static inline void SetGamePartition(const char *Path) { (void)Path; }
+static inline UCHAR ReadSmartTempIfIdle(UCHAR *OutTempC) { (void)OutTempC; return 2; }
+#endif
 
 // The channel (ide_channel.cpp).
-void InitIdeChannel();
-// A reset for the current request (upstream 4ad1527b): SRST of both devices, or with Dvd the DVD drive's DEVICE RESET; polled from the channel timer, then the
-// request's StartIo again or STATUS_DISK_RESET_FAILED. At DISPATCH_LEVEL or below.
+void InitIdeChannel(void);
 void StartIdeReset(bool Dvd);
 void NTAPI StartIdePacket(PDEVICE_OBJECT DeviceObject, PIRP Irp);
-void NTAPI StartNextIdePacket();
+void NTAPI StartNextIdePacket(void);
 bool WaitForIdeStatus(UCHAR mask, UCHAR value, ULONG timeoutUs);
 bool ProgramIdeDma(PVOID Buffer, ULONG Length);
 UCHAR IdeCompletionStatus(PUCHAR BusMasterStatus);
 
 // The hard disk (hard_disk.cpp, spec/stock/04 §4): size, addressing, security state, its devices.
-void InitDisk();
-extern ULONGLONG DiskLengthInSectors; // 64-bit: 48-bit drives (spec/oxos_internal/04_lba48.md)
-extern BOOLEAN DiskSupportsLba48;     // the drive supports 48-bit addressing
-extern volatile UCHAR DiskLastStatus; // the disk's status register at its last start-up step (diagnostics)
-void CountDiskPowerCycle();
-// "Disk: WDC WD80EB-28CGH2", the model from IDENTIFY, when the disk answered; else an empty line.
-void DiskModelLine(char *Line, ULONG Size);
-// Creates a disk device of Kind over the byte range Start, Length.
-NTSTATUS CreateDiskDevice(ULONG Number, LONGLONG Start, LONGLONG Length, PDEVICE_OBJECT *Out, UCHAR Kind = IDE_KIND_PARTITION);
-PCSZ FolderOfPartition(PDEVICE_OBJECT Device); // "E", "C", ... for a folder partition, else nullptr
-// The console is about to restart the kernel, reset or power off: no write command starts any more, the one in flight finishes (bounded), and with Flush
-// the drive's write cache is written out if anything was written since the last flush.
+void InitDisk(void);
+extern ULONGLONG DiskLengthInSectors;
+extern BOOLEAN DiskSupportsLba48;
+extern volatile UCHAR DiskLastStatus;
+NTSTATUS CreateDiskDevice(ULONG Number, LONGLONG Start, LONGLONG Length, PDEVICE_OBJECT *Out, UCHAR Kind);
+PCSZ FolderOfPartition(PDEVICE_OBJECT Device);
 void SettleDisk(bool Flush);
-// Partition Number is proven to lie at Start, Length (sectors) on the disk: level 2 of the write level (disk_write_guard.h) may then write it.
 void ProveWritePartition(ULONG Number, ULONGLONG Start, ULONGLONG Length);
-// A title is loaded from Path (null: none): the partition of that path is the one level 2 may write besides X, Y and Z (the probe kernel only).
 #if H720_PROBE1
 void SetGamePartition(const char *Path);
-UCHAR ReadSmartTempIfIdle(UCHAR *OutTempC); // 1=ok, 2=unsupported, 3=err/timeout, 4=busy
-#else
-static inline void SetGamePartition(const char *) {}
-static inline UCHAR ReadSmartTempIfIdle(UCHAR *) { return 2; }
+UCHAR ReadSmartTempIfIdle(UCHAR *OutTempC);
 #endif
 
 // The DVD drive (dvd_drive.cpp, spec/stock/04 §3), with the virtual disc driver's needs (storage/virtual_disc.cpp).
-void InitDvdDrive();
+void InitDvdDrive(void);
 extern PDEVICE_OBJECT DvdDeviceObject;
-extern volatile ULONG DvdAbsentReason; // 0: a DVD drive; else why none was found (spec/oxos_internal/08 §1): CdRom0 then acts as an empty tray
+extern volatile ULONG DvdAbsentReason;
 void EmulatedDvdSecurityReply(const UCHAR *cdb, PUCHAR data, ULONG length, NTSTATUS *status, ULONG *got);
 bool IsDvdSecurityCommand(const UCHAR *cdb, const UCHAR *data, ULONG length);
 
-} // namespace xk::hardware::ide
