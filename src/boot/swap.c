@@ -112,7 +112,7 @@ u32 swap_prepare(const struct swap_in *in, u32 *which)
     live_gather(&live, &in->env);
     rc = (u32)stage_layout(in->stage_phys, in->stage_bytes, ki.image_len, in->env.fb_lo, in->env.fb_bytes, &live, which);
     if (rc) return 16u + rc;
-    sa = (struct stage_args){ P, in->stage_phys, ki.entry, ki.image_len, 0, in->env.fb_lo, in->env.fb_bytes / 4u, in->fill_jump, in->fill_bad, in->fill_pg,
+    sa = (struct stage_args){ P, in->stage_phys, ki.base, ki.entry, ki.image_len, 0, in->env.fb_lo, in->env.fb_bytes / 4u, in->fill_jump, in->fill_bad, in->fill_pg,
                               in->game, in->game_len, in->parts, in->time_lo, in->time_hi, ex.sha };
     rc = (u32)stage_build(&sa);
     return rc ? 32u + rc : 0;
@@ -165,26 +165,33 @@ void ks_idcheck(void)
     swap_pin(&ex);
 #ifdef BOOT_SEC
     {
-        const u8 *kb = (const u8 *)0x80010000u;
-        u32 nt, ed, base_ord, nf, fn_rva, idx, rva;
-        /* #976: StellarOS strips (or unmaps) the kernel PE header at 0x80010000. Always probe via MmIsAddressValid
-         * (k_valid, imported from h7_kthunk[]) before every read; an unmapped or stripped header (empty export
-         * directory / count 0) immediately classifies as host kernel (ks_id = 3 -> KA_GO swap to OXOS). */
-        if (!kthunk[K_MMVALID] || !k_valid(0x80010000u)) { ks_id = 3; return; }
-        nt = *(const u32 *)(kb + 0x3Cu);
-        if (nt < 0x40u || nt > 0x1000u || !k_valid(0x80010000u + nt + 0x7Cu)) { ks_id = 3; return; }
-        if (*(const u32 *)(kb + nt) != 0x4550u) { ks_id = 3; return; }
-        ed = *(const u32 *)(kb + nt + 0x78u);
-        if (!ed || ed >= 0x200000u || !k_valid(0x80010000u + ed + 0x10u) || !k_valid(0x80010000u + ed + 0x20u)) { ks_id = 3; return; }
-        base_ord = *(const u32 *)(kb + ed + 0x10u);
-        nf = *(const u32 *)(kb + ed + 0x14u);
-        fn_rva = *(const u32 *)(kb + ed + 0x1Cu);
-        if (!nf || !fn_rva || fn_rva >= 0x200000u || 447u < base_ord) { ks_id = 3; return; }
-        idx = 447u - base_ord;
-        if (idx >= nf || !k_valid(0x80010000u + fn_rva + 4u * idx) || !k_valid(0x80010000u + fn_rva + 4u * idx + 3u)) { ks_id = 3; return; }
-        rva = *(const u32 *)(kb + fn_rva + 4u * idx);
-        if (!rva || rva >= 0x200000u || !k_valid(0x80010000u + rva) || !k_valid(0x80010000u + rva + 47u)) { ks_id = 3; return; }
-        b = kb + rva;
+        static const u32 bases[2] = { 0x84000000u, 0x80010000u };
+        u32 bi;
+        b = 0;
+        if (!kthunk[K_MMVALID]) { ks_id = 3; return; }
+        /* Probe Roswell 128MB base (0x84000000) then retail base (0x80010000) via MmIsAddressValid. */
+        for (bi = 0; bi < 2u; bi++) {
+            u32 base_va = bases[bi];
+            const u8 *kb = (const u8 *)base_va;
+            u32 nt, ed, base_ord, nf, fn_rva, idx, rva;
+            if (!k_valid(base_va)) continue;
+            nt = *(const u32 *)(kb + 0x3Cu);
+            if (nt < 0x40u || nt > 0x1000u || !k_valid(base_va + nt + 0x7Cu)) continue;
+            if (*(const u32 *)(kb + nt) != 0x4550u) continue;
+            ed = *(const u32 *)(kb + nt + 0x78u);
+            if (!ed || ed >= 0x400000u || !k_valid(base_va + ed + 0x10u) || !k_valid(base_va + ed + 0x20u)) continue;
+            base_ord = *(const u32 *)(kb + ed + 0x10u);
+            nf = *(const u32 *)(kb + ed + 0x14u);
+            fn_rva = *(const u32 *)(kb + ed + 0x1Cu);
+            if (!nf || !fn_rva || fn_rva >= 0x400000u || 447u < base_ord) continue;
+            idx = 447u - base_ord;
+            if (idx >= nf || !k_valid(base_va + fn_rva + 4u * idx) || !k_valid(base_va + fn_rva + 4u * idx + 3u)) continue;
+            rva = *(const u32 *)(kb + fn_rva + 4u * idx);
+            if (!rva || rva >= 0x400000u || !k_valid(base_va + rva) || !k_valid(base_va + rva + 47u)) continue;
+            b = kb + rva;
+            break;
+        }
+        if (!b) { ks_id = 3; return; }
     }
 #else
     if (!kx_has(447u)) { ks_id = 3; return; }
@@ -286,7 +293,7 @@ static const char *ksw_why(u32 c)
     switch (c) {
     case KR_SIZE: return "KERNEL SIZE DIFFERS FROM THE PIN";
     case KR_HASH: return "SHA-256 OF THE SECTION DIFFERS FROM THE PIN";
-    case KR_HEADER: return "SECTION IS NOT A KERNEL IMAGE AT 80010000";
+    case KR_HEADER: return "SECTION IS NOT A VALID KERNEL PE IMAGE";
     case KR_NOPIN: return "THIS BUILD CARRIES NO KERNEL PIN";
     case KR_FULL: return "TOO MANY LIVE RANGES TO CHECK";
     case KR_WINDOW: return "STAGING BLOCK OUTSIDE ITS WINDOW";

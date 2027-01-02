@@ -139,7 +139,8 @@ u32 gfx_init(void)
     u32 w = 0, h = 0, mode, res = 0;
     mode = gfx_mode(&w, &h);
     if (!mode) return GFX_NOMODE;
-    fb_va = k_alloc(w * h * 4u, 0, GS_HIGHEST, 0x1000u, 0x404u);
+    /* Keep temporary swap framebuffer in low 64 MB so it never overlaps 0x04000000 / 0x04800000. */
+    fb_va = k_alloc(w * h * 4u, 0, 0x03FFFFFFu, 0x1000u, 0x404u);
     if (!fb_va) return GFX_NOSCREEN;
     fb_ph = k_phys(fb_va); fb_w = w; fb_h = h; fb_s = w >= 640u ? 2u : 1u;
     for (res = 0; res < w * h; res++) ((volatile u32 *)fb_va)[res] = 0;
@@ -270,27 +271,38 @@ __asm__(
     "    rol edx, 1\n    movzx eax, byte ptr [esi]\n    add edx, eax\n    inc esi\n    dec ecx\n    jmp .Lt_sm\n"
     ".Lt_sd:\n"
     "    cmp edx, [ebx+0x4C]\n    jne .Lt_bad\n"
-    "    mov esi, 0x2000\n    mov ecx, 0x400\n"                                              /* page 2 is zero */
-    ".Lt_z:\n"
-    "    cmp dword ptr [esi], 0\n    jne .Lt_bad\n    add esi, 4\n    dec ecx\n    jnz .Lt_z\n"
-    "    mov edi, 0xF000\n    mov ecx, 0x400\n    xor eax, eax\n    rep stosd\n"             /* the page directory: 256 MB identity and at 0x80000000, itself at 0xC0300000 (entry 0x300), the NV2A, flash */
-    "    xor ecx, ecx\n"
-    ".Lt_pd:\n"
-    "    mov eax, ecx\n    shl eax, 22\n    or eax, 0xE3\n    mov [0xF000+ecx*4], eax\n    mov [0xF800+ecx*4], eax\n    inc ecx\n    cmp ecx, 0x40\n    jb .Lt_pd\n"
-    "    mov dword ptr [0xFC00], 0xF063\n"
-    "    mov dword ptr [0xFFD0], 0xFD0000FB\n    mov dword ptr [0xFFD4], 0xFD4000FB\n    mov dword ptr [0xFFD8], 0xFD8000FB\n    mov dword ptr [0xFFDC], 0xFDC000FB\n"
-    "    mov dword ptr [0xFFFC], 0xFFC000E3\n"
-    "    mov eax, [ebx+0x58]\n    call .Lt_fill\n"                                          /* the sign: the screen colour and the LED */
+    /* Roswell boot page tables (boot/nxldr/paging.c): PD at PA 0xF000, 4 low PTs at 0x07F00000,
+     * 1 transient 4 MB PSE PDE for our staging block EBX, 17 KSEG0 PTs at 0x07F04000,
+     * recursive self-map Pd[0x300]=0xF003, PCR PT at 0x07F15000 -> zeroed PA 0x30000 (16 pages). */
+    "    mov edi, 0x0000F000\n    mov ecx, 0x400\n    xor eax, eax\n    rep stosd\n"
+    "    mov edi, 0x07F00000\n    mov eax, 0x00000003\n    mov ecx, 0x1000\n"
+    ".Lt_ptl:\n    stosd\n    add eax, 0x1000\n    dec ecx\n    jnz .Lt_ptl\n"
+    "    mov dword ptr [0x0000F000], 0x07F00003\n    mov dword ptr [0x0000F004], 0x07F01003\n"
+    "    mov dword ptr [0x0000F008], 0x07F02003\n    mov dword ptr [0x0000F00C], 0x07F03003\n"
+    "    mov eax, ebx\n    shr eax, 22\n    mov edx, eax\n    shl edx, 22\n    or edx, 0xE3\n"
+    "    mov [0x0000F000+eax*4], edx\n"
+    "    mov edi, 0x07F04000\n    mov eax, 0x00000003\n    mov ecx, 0x4400\n"
+    ".Lt_ptk:\n    stosd\n    add eax, 0x1000\n    dec ecx\n    jnz .Lt_ptk\n"
+    "    mov edi, 0x0000F800\n    mov eax, 0x07F04003\n    mov ecx, 17\n"
+    ".Lt_pdk:\n    stosd\n    add eax, 0x1000\n    dec ecx\n    jnz .Lt_pdk\n"
+    "    mov dword ptr [0x0000FC00], 0x0000F003\n"
+    "    mov edi, 0x07F15000\n    mov ecx, 0x400\n    xor eax, eax\n    rep stosd\n"
+    "    mov edi, 0x07F1577C\n    mov eax, 0x00030003\n    mov ecx, 16\n"
+    ".Lt_pcr:\n    stosd\n    add eax, 0x1000\n    dec ecx\n    jnz .Lt_pcr\n"
+    "    mov dword ptr [0x0000FFFC], 0x07F15003\n"
+    "    mov edi, 0x00030000\n    mov ecx, 0x4000\n    xor eax, eax\n    rep stosd\n"
+    "    mov eax, [ebx+0x58]\n    call .Lt_fill\n"
     "    mov al, [ebx+0x6C]\n    call .Lt_led\n"
     "    mov eax, [ebx+0x70]\n    call .Lt_wait\n"
     "    mov dword ptr [ebx+0x68], 2\n"
     "    wbinvd\n"
-    "    mov eax, 0x610\n    mov cr4, eax\n"                                                  /* CR4, CR3, CR0 as the 2BL leaves them */
+    "    mov eax, 0x610\n    mov cr4, eax\n"
     "    mov eax, 0xF000\n    mov cr3, eax\n"
     "    clts\n    fninit\n"
-    "    mov eax, 0x80010031\n    mov cr0, eax\n"
-    "    push dword ptr [ebx+0x0C]\n    push dword ptr [ebx+0x08]\n    push 0x534F584F\n"
-    "    call dword ptr [ebx+0x04]\n"
+    "    mov eax, 0x80000033\n    mov cr0, eax\n"
+    "    mov eax, [ebx+0x04]\n"
+    "    mov esp, 0x001FFFF0\n"
+    "    call eax\n"
     ".Lt_halt:\n    hlt\n    jmp .Lt_halt\n"
     ".Lt_bad:\n"                                                                                /* a check failed: the failure sign, the hold, the SMC power cycle */
     "    mov dword ptr [ebx+0x68], 3\n"

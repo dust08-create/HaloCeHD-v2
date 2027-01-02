@@ -37,7 +37,7 @@
 #ifndef H7_CRASH_REC_H
 #define H7_CRASH_REC_H
 #include <stddef.h>
-#include "../../oxos/kernel/src/diagnostics/wd_rb.h"
+#include "core/wd_rb.h"
 
 #define H7_CRASH_MAGIC   0x52433748u     /* 'H7CR' little-endian */
 #define H7_CRASH_VERSION 1u

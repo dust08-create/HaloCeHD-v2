@@ -201,7 +201,8 @@ static u32 kern_rb_addr_check(u32 va, u32 vs, u32 raw, u32 flags)
 
 static volatile u32 *kern_rb_find(u32 *sec, u32 *st)
 {
-    const u8 *b = (const u8 *)0x80010000u;
+    const u8 *b = kx_base();
+    u32 base_va = (u32)b;
     u32 nt = *(const u32 *)(b + 0x3Cu), ns = *(const u16 *)(b + nt + 6u), oh = *(const u16 *)(b + nt + 0x14u), i, a, va, vs, raw, fl;
     const u8 *s = b + nt + 0x18u + oh;
     typedef u32 (__attribute__((stdcall)) *mm_valid_fn)(const void *);
@@ -221,7 +222,7 @@ static volatile u32 *kern_rb_find(u32 *sec, u32 *st)
     if (ns > 32u) return 0;
     for (i = 0; i < ns; i++, s += 40u) {
         if (!(s[0] == 'S' && s[1] == 'T' && s[2] == 'I' && s[3] == 'C' && s[4] == 'K' && s[5] == 'Y' && !s[6])) continue;
-        va = 0x80010000u + *(const u32 *)(s + 12u); vs = *(const u32 *)(s + 8u); raw = *(const u32 *)(s + 16u); fl = *(const u32 *)(s + 36u);
+        va = base_va + *(const u32 *)(s + 12u); vs = *(const u32 *)(s + 8u); raw = *(const u32 *)(s + 16u); fl = *(const u32 *)(s + 36u);
         if (sec) { sec[0] = va; sec[1] = vs; sec[2] = raw; sec[3] = fl; }
         a = kern_rb_addr_check(va, vs, raw, fl);
         if (!a) { if (st) *st = 2u; return 0; }

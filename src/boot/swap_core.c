@@ -62,21 +62,23 @@ void sha256(const u8 *p, u32 n, u8 *out)
 /* ---- the kernel file ---- */
 #define FILE_MAX 0x200000u               /* the largest kernel file taken (a stage block of it still fits one 4 MB region) */
 struct kexpect { u32 size; u8 sha[32]; };
-struct kinfo { u32 entry, image_len; };
+struct kinfo { u32 base, entry, image_len; };
 enum { KF_OK = 0, KF_SIZE = 1, KF_HASH = 2, KF_HEADER = 3 };
-/* The file is what the build pinned (size, SHA-256), and a PE image for 0x80010000 whose SizeOfImage is the file's size and whose entry point lies inside it. */
+/* The file is what the build pinned (size, SHA-256), and a flat PE image for 0x84000000 (Roswell 128MB) or 0x80010000 whose SizeOfImage == len. */
 u32 kfile_check(const u8 *f, u32 len, const struct kexpect *ex, struct kinfo *ki)
 {
-    u8 d[32]; u32 i, nt, ep;
+    u8 d[32]; u32 i, nt, base, ep;
     if (len != ex->size || len < 0x200u || len > FILE_MAX) return KF_SIZE;
     sha256(f, len, d);
     for (i = 0; i < 32u && d[i] == ex->sha[i]; i++) ;
     if (i < 32u) return KF_HASH;
     nt = sw_r32(f + 0x3C);
-    if (nt < 0x40u || nt > len - 0x58u || sw_r32(f + nt) != 0x4550u || sw_r32(f + nt + 0x34) != 0x80010000u || sw_r32(f + nt + 0x50) != len) return KF_HEADER;
+    if (nt < 0x40u || nt > len - 0x58u || sw_r32(f + nt) != 0x4550u) return KF_HEADER;
+    base = sw_r32(f + nt + 0x34);
+    if ((base != 0x84000000u && base != 0x80010000u) || sw_r32(f + nt + 0x50) != len) return KF_HEADER;
     ep = sw_r32(f + nt + 0x28);
     if (ep == 0 || ep >= len) return KF_HEADER;
-    ki->entry = 0x80010000u + ep; ki->image_len = len;
+    ki->base = base; ki->entry = base + ep; ki->image_len = len;
     return KF_OK;
 }
 
@@ -137,7 +139,7 @@ static u32 sw_hit(u32 alo, u32 ahi, u32 blo, u32 bhi) { return alo <= bhi && blo
 u32 stage_layout(u32 sph, u32 sbytes, u32 image_len, u32 fb_lo, u32 fb_bytes, const struct live *l, u32 *which)
 {
     static const struct lrange forbid[4] = { { 0, 0xFFFFF }, { 0x400000, 0x405FFF }, { 0xC00000, 0xC3FFFF }, { 0x3FE0000, 0xFFFFFFFFu } };
-    struct lrange tg[3] = { { 0x10000, 0x10000u + image_len - 1u }, { 0x2000, 0x2FFF }, { 0xF000, 0xFFFF } };
+    struct lrange tg[3] = { { 0x04000000u, 0x04000000u + image_len - 1u }, { 0x04800000u, 0x04800000u + image_len - 1u }, { 0xD000u, 0xFFFFu } };
     u32 i, shi = sph + sbytes - 1u;
     *which = 0;
     if (l->n > l->max) return LAY_FULL;
@@ -208,7 +210,7 @@ enum { STAGE_OK = 0, STAGE_TRAMP_BIG = 1, STAGE_TRAMP_COPY = 2, STAGE_BAD_GAME =
 struct host_part { u32 status, flags, start_lo, start_hi, len_lo, len_hi, sum, rsv0, number, rsv1; };   /* what the host kernel answered for a partition, 40 bytes, as the record carries it */
 #define PARTS_COUNT 8u
 struct stage_args {
-    u8 *P; u32 ph, entry, image_len, bss_len, fb_phys, fb_dwords, fill_jump, fill_bad, fill_pg;
+    u8 *P; u32 ph, base, entry, image_len, bss_len, fb_phys, fb_dwords, fill_jump, fill_bad, fill_pg;
     const char *game; u32 game_len;
     const struct host_part *parts; u32 time_lo, time_hi;
     const u8 *sha;
@@ -224,18 +226,26 @@ u32 sw_sum(const u8 *p, u32 n)
 u32 stage_build(const struct stage_args *a)
 {
     u8 *P = a->P; u32 i, n = (u32)(swap_tramp_end - swap_tramp_start), ph = a->ph;
-    u8 *R = P + ST_RECORD;
+    u8 *H7 = P + ST_ZERO;                 /* 4 KiB page -> PA 0x0000D000 (H7KernelId + H7_WARM_HDR) */
+    u8 *XB = P + ST_RECORD;               /* 4 KiB page -> PA 0x0000E000 (XB_PERSIST_SLOT) */
+    u32 dst_pa = a->base - 0x80000000u;
     if (n > TR_CODE_MAX) return STAGE_TRAMP_BIG;
     if (!a->game_len || a->game_len > 255u) return STAGE_BAD_GAME;
     for (i = 0; i < a->game_len; i++) if ((u8)a->game[i] < 0x20 || (u8)a->game[i] > 0x7E) return STAGE_BAD_GAME;
     if (!a->parts) return STAGE_NO_PARTS;
     if (!a->sha) return STAGE_NO_SHA;
-    sw_zero(P, ST_LIVE);                  /* page 0, the zero page, the record's page up to the live list (which stays) */
-    sw_w32(P + PB_MAGIC, 0x31425250u); sw_w32(P + PB_ENTRY, a->entry); sw_w32(P + PB_RECORD, ph + ST_RECORD);
-    sw_w32(P + PB_NCOPY, 2);
-    sw_w32(P + PB_COPY, ph + ST_IMAGE); sw_w32(P + PB_COPY + 4, 0x10000u); sw_w32(P + PB_COPY + 8, a->image_len);          /* the kernel to 0x10000 */
-    sw_w32(P + PB_COPY + 12, ph + ST_ZERO); sw_w32(P + PB_COPY + 16, 0x2000u); sw_w32(P + PB_COPY + 20, 0x1000u);          /* page 2 zeroed */
-    sw_w32(P + PB_BSS_DST, 0x10000u + a->image_len); sw_w32(P + PB_BSS_LEN, a->bss_len);
+    sw_zero(P, ST_IMAGE);                 /* zero pages 0..2 (params, H7 persist, XB persist); ST_LIVE no longer needed */
+    sw_w32(P + PB_MAGIC, 0x31425250u); sw_w32(P + PB_ENTRY, a->entry); sw_w32(P + PB_RECORD, 0u);
+    sw_w32(P + PB_NCOPY, 4u);
+    /* Copy 0: flat Roswell PE -> PA 0x04000000 (active kernel) */
+    sw_w32(P + PB_COPY,      ph + ST_IMAGE);  sw_w32(P + PB_COPY + 4,  dst_pa);       sw_w32(P + PB_COPY + 8,  a->image_len);
+    /* Copy 1: flat Roswell PE -> PA 0x04800000 (pristine warm-reboot backup) */
+    sw_w32(P + PB_COPY + 12, ph + ST_IMAGE);  sw_w32(P + PB_COPY + 16, 0x04800000u);  sw_w32(P + PB_COPY + 20, a->image_len);
+    /* Copy 2: H7 persist page -> PA 0x0000D000 */
+    sw_w32(P + PB_COPY + 24, ph + ST_ZERO);   sw_w32(P + PB_COPY + 28, 0x0000D000u);  sw_w32(P + PB_COPY + 32, 0x1000u);
+    /* Copy 3: XB_PERSIST_SLOT -> PA 0x0000E000 */
+    sw_w32(P + PB_COPY + 36, ph + ST_RECORD); sw_w32(P + PB_COPY + 40, 0x0000E000u);  sw_w32(P + PB_COPY + 44, 0x1000u);
+    sw_w32(P + PB_BSS_DST, 0u); sw_w32(P + PB_BSS_LEN, 0u);
     sw_w32(P + PB_SUM, sw_sum(P + ST_IMAGE, a->image_len));
     sw_w32(P + PB_FB, a->fb_phys); sw_w32(P + PB_FBDW, a->fb_dwords);
     sw_w32(P + PB_FILL_JUMP, a->fill_jump); sw_w32(P + PB_FILL_BAD, a->fill_bad); sw_w32(P + PB_FILL_PG, a->fill_pg);
@@ -247,21 +257,20 @@ u32 stage_build(const struct stage_args *a)
     for (i = 0; i < n; i++) P[TR_CODE + i] = swap_tramp_start[i];
     for (i = 0; i < n && P[TR_CODE + i] == swap_tramp_start[i]; i++) ;
     if (i < n) return STAGE_TRAMP_COPY;
-    /* the record, version 5 (the kernel's hand_over_record.h): header, the loader's text, Length, the game's path, 'OXKT', the partition table, 'OXKE', the host's time, the kernel's SHA-256 */
-    sw_w32(R, 0x464B584Fu); sw_w32(R + 4, ph + ST_RECORD); sw_w32(R + 8, 5);
-    { static const char tx[] = "H720 probe1 loader"; for (i = 0; i < sizeof tx - 1; i++) R[0x14 + i] = (u8)tx[i]; }
-    sw_w32(R + 0x3C, REC_SIZE); sw_w32(R + 0x40, a->game_len);
-    for (i = 0; i < a->game_len; i++) R[0x44 + i] = (u8)a->game[i];
-    sw_w32(R + 0x144, 0x544B584Fu); sw_w32(R + 0x148, 0x504B584Fu); sw_w32(R + 0x14C, PARTS_COUNT);
-    for (i = 1; i < PARTS_COUNT; i++) {   /* entry 0 and the two reserved words stay zero */
-        const struct host_part *h = &a->parts[i];
-        u8 *e = R + 0x150 + 40u * i;
-        sw_w32(e, h->status); sw_w32(e + 4, h->flags); sw_w32(e + 8, h->start_lo); sw_w32(e + 12, h->start_hi); sw_w32(e + 16, h->len_lo); sw_w32(e + 20, h->len_hi);
-        sw_w32(e + 24, h->sum); sw_w32(e + 32, h->number);
-    }
-    sw_w32(R + 0x290, 0x454B584Fu); sw_w32(R + 0x294, a->time_lo); sw_w32(R + 0x298, a->time_hi); sw_w32(R + 0x29C, 0x444B584Fu);
-    for (i = 0; i < 32u; i++) R[0x2A0 + i] = a->sha[i];
-    sw_w32(R + 0x2C0, 0x494B584Fu);
+    /* H7 persist page (PA 0x0000D000): +0x000 = 48 B H7KernelId ('OXKI'), +0xD00 = H7_WARM_HDR ('H7WM'). */
+    sw_w32(H7 + 0x000u, 0x494B584Fu); sw_w32(H7 + 0x004u, 48u); sw_w32(H7 + 0x008u, 1u); sw_w32(H7 + 0x00Cu, 1u);
+    for (i = 0; i < 32u; i++) H7[0x010u + i] = a->sha[i];
+    sw_w32(H7 + 0xD00u, 0x4D573748u); /* 'H7WM' */
+    sw_w32(H7 + 0xD04u, 0x04800000u); /* pristine backup PA */
+    sw_w32(H7 + 0xD08u, a->image_len);
+    sw_w32(H7 + 0xD0Cu, a->entry);
+    /* XB_PERSIST_SLOT (PA 0x0000E000): +0x000 Magic='lCxn', +0x004 HadLaunchData=0, +0x008 LDT_TITLE(0), +0x010 szLaunchPath. */
+    sw_w32(XB + 0x000u, 0x6E78436Cu);
+    sw_w32(XB + 0x004u, 0u);
+    sw_w32(XB + 0x008u, 0u);
+    sw_w32(XB + 0x00Cu, 0u);
+    for (i = 0; i < a->game_len; i++) XB[0x010u + i] = (u8)a->game[i];
+    XB[0x010u + a->game_len] = 0u;
     return STAGE_OK;
 }
 

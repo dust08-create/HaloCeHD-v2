@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  * watchdog.c - OXOS 1 kHz hardware heartbeat watchdog + Present hook (playtest & dev only; 0 B release). */
 #include "core/core.h"
-#include "../../oxos/kernel/src/diagnostics/wd_rb.h"
+#include "core/wd_rb.h"
 
 static volatile wd_hb_t *wd_blk;
 static u32 wd_looked;

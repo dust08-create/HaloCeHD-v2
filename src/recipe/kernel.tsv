@@ -1,12 +1,12 @@
 # key	value
-# Pure-C11 3-way split Xbox kernels (-watchdog 0 -kprof 0 release, -watchdog 1 -kprof 0 playtest, -watchdog 1 -kprof 1 dev).
-size	212992
-sha256	ed5bcc987a063f6cc43f621f9e4424fa126cf7f79d0cce228e532cb439a40b28
-playtest_size	237568
-playtest_sha256	bba902e6fb04e85b68a59d37d176338525f0a4673d9ba6bdb3781fe9f9d94ab3
-dev_size	262144
-dev_sha256	a920ad6189de0b7c8ac896d529721e9e53aefe1e0dc397e9a9a06b2a3040010f
-source	HaloCeHD-v2 pure-C11 oxos/ 3-way split kernels: release (-watchdog 0 -kprof 0, 37p), playtest (-watchdog 1 -kprof 0, 42p), dev (-watchdog 1 -kprof 1, 49p)
-tree	oxos/
-build	go run ./tools/oxosbuild kernel -src oxos -out DIR -probe1 1 -level2 1 -watchdog 0|1 -kprof 0|1 -version 0.6.9 -stamp "Dec 13 2026 12:00:00"
-flags	-probe1 1 -level2 1 -watchdog 0|1 -kprof 0|1
+# Clean-room XboxDev/roswell split Xbox kernels (-DH720_WATCHDOG=OFF release, -DH720_WATCHDOG=ON playtest/dev).
+size	479232
+sha256	88c2bc50f027515abebd1995105aa1ad74e97a428f193d418776249352653bce
+playtest_size	479232
+playtest_sha256	2851f3f48db5b5bc62cb630df36deda62461892ba8b3516ac0631e911c901518
+dev_size	479232
+dev_sha256	2851f3f48db5b5bc62cb630df36deda62461892ba8b3516ac0631e911c901518
+source	HaloCeHD-v2 clean-room XboxDev/roswell split kernels: release (-DH720_WATCHDOG=OFF), playtest/dev (-DH720_WATCHDOG=ON)
+tree	roswell/
+build	go run ./tools/kbuild build -src roswell -build BUILDDIR -out OUT -watchdog 0|1
+flags	-DSARCH=xbox -DARCH=i386 -DCMAKE_BUILD_TYPE=Release -DH720_WATCHDOG=OFF|ON

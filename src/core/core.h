@@ -26,10 +26,21 @@ static inline u32 pf_now(void)
 }
 #define rdtsc32 pf_now
 
-/* Kernel export table lookup (xboxkrnl PE export table at 0x80010000). */
-static inline void *kx_export(u32 ord)
+/* Kernel PE base: 0x80010000 (stock/Cerbios/64MB) or 0x84000000 (Roswell 128MB,
+ * where 0x80010000 carries a stub PE with export_dir == 0). */
+static inline u8 *kx_base(void)
 {
     u8 *b = (u8 *)0x80010000u;
+    u32 nt = *(u32 *)(b + 0x3Cu);
+    if (nt >= 0x40u && nt <= 0x1000u && *(u32 *)(b + nt) == 0x4550u && *(u32 *)(b + nt + 0x78u) != 0u)
+        return b;
+    return (u8 *)0x84000000u;
+}
+
+/* Kernel export table lookup. */
+static inline void *kx_export(u32 ord)
+{
+    u8 *b = kx_base();
     u32 nt = *(u32 *)(b + 0x3Cu);
     u32 ed = *(u32 *)(b + nt + 0x78u);
     u32 *fn = (u32 *)(b + *(u32 *)(b + ed + 0x1Cu));
@@ -38,7 +49,7 @@ static inline void *kx_export(u32 ord)
 
 static inline u32 kx_has(u32 ord)
 {
-    u8 *b = (u8 *)0x80010000u;
+    u8 *b = kx_base();
     u32 nt = *(u32 *)(b + 0x3Cu);
     u32 ed = *(u32 *)(b + nt + 0x78u);
     u32 base = *(u32 *)(b + ed + 0x10u);
