@@ -351,6 +351,9 @@ func TestKernelReceiptSchemaCompatibility(t *testing.T) {
 
 func setupKProfEnv(t *testing.T) (*cmdEnv, map[string]uint32) {
 	t.Helper()
+	oldSettle, oldWarm := kbenchSettleFrames, kbenchWarmupPasses
+	kbenchSettleFrames, kbenchWarmupPasses = 0, 0
+	t.Cleanup(func() { kbenchSettleFrames, kbenchWarmupPasses = oldSettle, oldWarm })
 	e := newCmdEnv(t)
 	e.f.mem = make([]byte, 0x4000)
 

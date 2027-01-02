@@ -44,10 +44,13 @@ const (
 )
 
 var (
-	kbenchRunTimeout = 90 * xsec
-	kbenchPollGap    = 100 * xms
-	kprofResetWait   = 500 * xms
-	kprofPollGap     = 25 * xms
+	kbenchRunTimeout   = 90 * xsec
+	kbenchPollGap      = 100 * xms
+	kprofResetWait     = 500 * xms
+	kprofPollGap       = 25 * xms
+	kbenchSettleFrames = uint32(360) // wait past intro Bink/ui.map load before ABBA timing (0 in unit tests)
+	kbenchSettleLimit  = 15 * xsec
+	kbenchWarmupPasses = 1 // discarded warm-up pass after each ABBA relaunch (0 in unit tests)
 
 	kbenchCatNames = [5]string{
 		"bulk_mem",
@@ -636,6 +639,28 @@ func (s *Session) readKProfBlock(addr uint32) (*KProfBlock, error) {
 	return decodeKProfBlock(raw)
 }
 
+func (s *Session) waitKBenchQuiet(boot uint32) error {
+	if kbenchSettleFrames == 0 {
+		return nil
+	}
+	end := xnow().Add(kbenchSettleLimit)
+	for xnow().Before(end) {
+		st, _, err := s.X.Status(stepDeadline(end))
+		if err == nil {
+			if st.Boot != boot {
+				return xef("console rebooted during kbench settle (boot %08x -> %08x)", boot, st.Boot)
+			}
+			if st.Presents >= kbenchSettleFrames {
+				return nil
+			}
+		} else if !xis(err, errTimeout) {
+			return err
+		}
+		xslp(100 * xms)
+	}
+	return nil
+}
+
 func (s *Session) runKBenchPass(catMask, pmu uint32) (*KBenchReport, error) {
 	t, err := s.Symbols()
 	if err != nil {
@@ -1077,6 +1102,10 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 							keepDeploySyms("", ftags[k], r.Hello.Tag)
 						}
 						tags[k] = r.Hello.Tag
+						mustSOK(s.waitKBenchQuiet(r.Hello.Boot))
+						for range kbenchWarmupPasses {
+							_ = mustS(s.runKBenchPass(catMask, uint32(*pmu)))
+						}
 						reps[k] = append(reps[k], mustS(s.runKBenchPass(catMask, uint32(*pmu))))
 					}
 				}
