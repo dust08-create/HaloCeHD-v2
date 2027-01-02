@@ -1,10 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // exFAT volumes: the folder partitions of an exFAT disk (spec/oxos_internal/07_exfat_driver.md, 05_exfat_storage_spec.md). Each folder partition mounts as its
 // own volume whose root is that folder; they share one EXFAT_DISK (geometry, up-case table, free count, block cache key). Here: the allocation bitmap, the
 // volume handle and size, and the mount.
 #include <filesystems/hddfs/hddfs.h>
 #include <diagnostics/diagnostics.h>
-
-namespace xk::filesystems {
 
 EXFAT_DISK *EXFATDisk; // the exFAT disk's state, in pool memory from its first mount: a FATX console never has one
 // The exFAT disk's one key in the file system cache, shared by all its folder volumes (HDDFS_VOLUME::Cache).
@@ -40,7 +39,7 @@ NTSTATUS EXFATMarkCluster(HDDFS_VOLUME *v, ULONG Cluster, bool Used) {
     if (!NT_SUCCESS(status))
         return status;
     UCHAR bit = (UCHAR)(1 << ((Cluster - 2) & 7));
-    *byte = Used ? *byte | bit : *byte & ~bit;
+    *byte = Used ? (UCHAR)(*byte | bit) : (UCHAR)(*byte & ~bit);
     return HDDFSWriteBlockRange(v, block, (ULONG)(byte - base), 1);
 }
 
@@ -110,33 +109,34 @@ NTSTATUS EXFATFreeFile(HDDFS_VOLUME *v, HDDFS_FCB *f) {
 
 // The serial and sectors per cluster of the last header written to X/Y/Z, shown by later mounts and kept across quick reboots (a title formats, starts another
 // title or the dashboard, and is started again), and across a power-off in C:\OXOS\cache\oxos_cache_partitions.cache.
-XK_PERSIST static ULONG EXFATFormatSerial[7];
-XK_PERSIST static ULONG EXFATFormatSpc[7];
+static XK_PERSIST ULONG EXFATFormatSerial[7];
+static XK_PERSIST ULONG EXFATFormatSpc[7];
 
 // --- The cache partitions' formats on the disk (spec/oxos_internal/05 §3): written after a title formats X/Y/Z, outside the driver's lock (the file is on
 // C:, a folder of the same exFAT volume); read at a cold boot (a quick reboot keeps them in the arrays above).
 
-constexpr char CACHE_PARTITIONS_FILE[] = "\\Device\\Harddisk0\\Partition2\\OXOS\\cache\\oxos_cache_partitions.cache";
-constexpr ULONG CACHE_PARTITIONS_MAGIC = 0x50434F58, CACHE_PARTITIONS_VERSION = 1; // "XOCP"
+#define CACHE_PARTITIONS_FILE "\\Device\\Harddisk0\\Partition2\\OXOS\\cache\\oxos_cache_partitions.cache"
+#define CACHE_PARTITIONS_MAGIC ((ULONG)0x50434F58) // "XOCP"
+#define CACHE_PARTITIONS_VERSION ((ULONG)1)
 
-struct CACHE_PARTITIONS {
+typedef struct _CACHE_PARTITIONS {
     ULONG Magic, Version;
     ULONG Serial[7], Spc[7]; // EXFATFormatSerial, EXFATFormatSpc
-};
+} CACHE_PARTITIONS;
 
 #pragma code_seg(".xkb")
 #pragma const_seg(".xka$y")
-void ReadCachePartitions() {
-    if (!storage::DiskHasEXFATLayout)
+void ReadCachePartitions(void) {
+    if (!DiskHasEXFATLayout)
         return;
     HANDLE file;
-    if (!NT_SUCCESS(io::OpenFile(CACHE_PARTITIONS_FILE, GENERIC_READ, FILE_SHARE_READ, FILE_NON_DIRECTORY_FILE, &file)))
+    if (!NT_SUCCESS(OpenFile(CACHE_PARTITIONS_FILE, GENERIC_READ, FILE_SHARE_READ, FILE_NON_DIRECTORY_FILE, &file)))
         return;
-    CACHE_PARTITIONS saved = {};
+    CACHE_PARTITIONS saved = {0};
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER at;
     at.QuadPart = 0;
-    bool read = NT_SUCCESS(NtReadFile(file, nullptr, nullptr, nullptr, &iosb, &saved, sizeof(saved), &at)) && iosb.Information == sizeof(saved);
+    bool read = NT_SUCCESS(NtReadFile(file, NULL, NULL, NULL, &iosb, &saved, sizeof(saved), &at)) && iosb.Information == sizeof(saved);
     NtClose(file);
     if (!read || saved.Magic != CACHE_PARTITIONS_MAGIC || saved.Version != CACHE_PARTITIONS_VERSION)
         return;
@@ -146,22 +146,24 @@ void ReadCachePartitions() {
 #pragma code_seg(".xkf_exf$m")
 #pragma const_seg(".xkf_er")
 
-static void WriteCachePartitions() {
-    CACHE_PARTITIONS saved = {CACHE_PARTITIONS_MAGIC, CACHE_PARTITIONS_VERSION, {}, {}};
+static void WriteCachePartitions(void) {
+    CACHE_PARTITIONS saved = {0};
+    saved.Magic = CACHE_PARTITIONS_MAGIC;
+    saved.Version = CACHE_PARTITIONS_VERSION;
     memcpy(saved.Serial, EXFATFormatSerial, sizeof(saved.Serial));
     memcpy(saved.Spc, EXFATFormatSpc, sizeof(saved.Spc));
     HANDLE file;
-    if (!NT_SUCCESS(io::CreateFile(CACHE_PARTITIONS_FILE, GENERIC_WRITE, 0, FILE_OVERWRITE_IF, FILE_NON_DIRECTORY_FILE, &file)))
+    if (!NT_SUCCESS(CreateFile(CACHE_PARTITIONS_FILE, GENERIC_WRITE, 0, FILE_OVERWRITE_IF, FILE_NON_DIRECTORY_FILE, &file, 0)))
         return;
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER at;
     at.QuadPart = 0;
-    NtWriteFile(file, nullptr, nullptr, nullptr, &iosb, &saved, sizeof(saved), &at);
+    NtWriteFile(file, NULL, NULL, NULL, &iosb, &saved, sizeof(saved), &at);
     NtClose(file);
 }
 
 #if XK_BOOT_SELFTEST
-void EXFATForgetCachePartitions() {
+void EXFATForgetCachePartitions(void) {
     memset(EXFATFormatSerial, 0, sizeof(EXFATFormatSerial));
     memset(EXFATFormatSpc, 0, sizeof(EXFATFormatSpc));
 }
@@ -175,7 +177,7 @@ static ULONG EXFATFormattedClusterBytes(HDDFS_VOLUME *v) {
 
 // The layout of a freshly formatted FATX volume of the reported length (as FATX mounts it: a 4 KB header, the allocation table rounded to 4 KB, then the
 // clusters, the first holding the root directory).
-static void EXFATFormattedLayout(HDDFS_VOLUME *v, ULONG *EntrySize, ULONG *RootAt, ULONG *Clusters = nullptr) {
+static void EXFATFormattedLayout(HDDFS_VOLUME *v, ULONG *EntrySize, ULONG *RootAt, ULONG *Clusters) {
     ULONG bytes = EXFATFormattedClusterBytes(v);
     ULONG entries = (ULONG)(v->ReportedLength / bytes) + 1;
     *EntrySize = entries < 0xFFF0 ? 2 : 4;
@@ -188,9 +190,9 @@ NTSTATUS EXFATVolumeTransfer(HDDFS_VOLUME *v, PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     ULONG length = s->Parameters.Read.Length;
     LONGLONG offset = s->Parameters.Read.ByteOffset.QuadPart;
-    auto buffer = (PUCHAR)Irp->UserBuffer;
+    PUCHAR buffer = (PUCHAR)Irp->UserBuffer;
     ULONG entrySize, rootAt;
-    EXFATFormattedLayout(v, &entrySize, &rootAt);
+    EXFATFormattedLayout(v, &entrySize, &rootAt, NULL);
     LONGLONG metaEnd = rootAt + EXFATFormattedClusterBytes(v);
     NTSTATUS status = STATUS_SUCCESS;
     bool formatted = false;
@@ -243,7 +245,7 @@ NTSTATUS EXFATVolumeTransfer(HDDFS_VOLUME *v, PIRP Irp) {
 // (16 KB until formatted): its clusters, less the root directory's and those the folder's files take (the exFAT folder's own directory clusters are not
 // counted).
 void EXFATVolumeSize(HDDFS_VOLUME *v, ULONG *Total, ULONG *Free, ULONG *SectorsPerUnit) {
-    constexpr ULONGLONG unit = 0x4000, cap = 2ull << 40;
+    const ULONGLONG unit = 0x4000, cap = 2ull << 40;
     ULONGLONG total = (ULONGLONG)v->EXFATDisk->ClusterCount << v->ClusterShift;
     ULONGLONG free = (ULONGLONG)v->Alloc->FreeClusters << v->ClusterShift;
     if (EXFATIsCacheFolder(v)) {
@@ -263,7 +265,7 @@ void EXFATVolumeSize(HDDFS_VOLUME *v, ULONG *Total, ULONG *Free, ULONG *SectorsP
         free = total;
     *Total = total / unit > 0xFFFFFFFF ? 0xFFFFFFFF : (ULONG)(total / unit);
     *Free = free / unit > 0xFFFFFFFF ? 0xFFFFFFFF : (ULONG)(free / unit);
-    *SectorsPerUnit = unit / v->SectorSize;
+    *SectorsPerUnit = (ULONG)(unit / v->SectorSize);
 }
 
 // --- Mount
@@ -303,8 +305,8 @@ static NTSTATUS EXFATMountDisk(HDDFS_VOLUME *v) {
     // (spec/oxos_internal/05 §2).
     UCHAR b[512];
     NTSTATUS status;
-    // The volume's offsets on the device: it may start a few sectors into it (storage::EXFATVolumeBias).
-    ULONG bias = storage::EXFATVolumeBias;
+    // The volume's offsets on the device: it may start a few sectors into it (EXFATVolumeBias).
+    ULONG bias = EXFATVolumeBias;
     if (!EXFATReadBootRegion(v, bias, b, &status)) {
         if (!NT_SUCCESS(status))
             return status;
@@ -446,8 +448,8 @@ static NTSTATUS EXFATMountDisk(HDDFS_VOLUME *v) {
                 word |= ~0u << n; // past the last cluster: not free
             if (word != ~0u) {
                 if (!x->Alloc.FreeClusters)
-                    x->Alloc.AllocationHint = done + 2 + __builtin_ctz(~word);
-                x->Alloc.FreeClusters += 32 - __builtin_popcount(word);
+                    x->Alloc.AllocationHint = done + 2 + (ULONG)__builtin_ctz(~word);
+                x->Alloc.FreeClusters += 32 - (ULONG)__builtin_popcount(word);
             }
             done += n;
         }
@@ -458,12 +460,11 @@ static NTSTATUS EXFATMountDisk(HDDFS_VOLUME *v) {
 }
 
 NTSTATUS EXFATMountVolume(PDEVICE_OBJECT Target, PCSZ Folder) {
-    PDEVICE_OBJECT disk = storage::EXFATVolumeDevice;
+    PDEVICE_OBJECT disk = EXFATVolumeDevice;
     PARTITION_INFORMATION volume, target;
-    NTSTATUS status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO, disk, nullptr, 0, &volume, sizeof(volume), nullptr, FALSE);
-    if (NT_SUCCESS(status)) {
-        status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO, Target, nullptr, 0, &target, sizeof(target), nullptr, FALSE);
-    }
+    NTSTATUS status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO, disk, NULL, 0, &volume, sizeof(volume), NULL, FALSE);
+    if (NT_SUCCESS(status))
+        status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO, Target, NULL, 0, &target, sizeof(target), NULL, FALSE);
     if (!NT_SUCCESS(status))
         return status;
     if (!EXFATDisk) {
@@ -473,7 +474,7 @@ NTSTATUS EXFATMountVolume(PDEVICE_OBJECT Target, PCSZ Folder) {
         memset(EXFATDisk, 0, sizeof(EXFAT_DISK));
     }
     PDEVICE_OBJECT dev;
-    status = IoCreateDevice(&HDDFSDriverObject, sizeof(HDDFS_VOLUME), nullptr, 8 /*FILE_DEVICE_DISK_FILE_SYSTEM*/, FALSE, &dev);
+    status = IoCreateDevice(&HDDFSDriverObject, sizeof(HDDFS_VOLUME), NULL, 8 /*FILE_DEVICE_DISK_FILE_SYSTEM*/, FALSE, &dev);
     if (!NT_SUCCESS(status))
         return status;
     dev->StackSize = (CHAR)(dev->StackSize + (disk->StackSize > Target->StackSize ? disk->StackSize : Target->StackSize));
@@ -494,7 +495,9 @@ NTSTATUS EXFATMountVolume(PDEVICE_OBJECT Target, PCSZ Folder) {
     v->PartitionLength = volume.PartitionLength.QuadPart;
     v->ReportedLength = target.PartitionLength.QuadPart;
     v->SectorSize = 512;
-    v->CacheExtension = {disk, volume.PartitionLength, 512};
+    v->CacheExtension.TargetDeviceObject = disk;
+    v->CacheExtension.PartitionLength = volume.PartitionLength;
+    v->CacheExtension.SectorSize = 512;
     EXFATDiskCache = v->CacheExtension;
     v->Cache = &EXFATDiskCache;
     EXFATInitFcb(&v->RootFcb, FCB_DIRECTORY | FCB_ROOT);
@@ -562,5 +565,3 @@ NTSTATUS EXFATMountVolume(PDEVICE_OBJECT Target, PCSZ Folder) {
 
 #pragma code_seg()
 #pragma const_seg()
-
-} // namespace xk::filesystems

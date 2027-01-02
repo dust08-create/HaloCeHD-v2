@@ -407,7 +407,7 @@ ordinal  name                                 convention  arg_bytes  kind   kern
 416      oxos_title_pause                     cdecl       -          func   PauseTitle
 445      oxos_version_text                    -           -          data   KernelVersionText
 446      oxos_disk_stats                      -           -          data   H720Stats
-447      oxos_kernel_id                       -           -          data   xk::titles::H720KernelId
+447      oxos_kernel_id                       -           -          data   H720KernelId
 448      oxos_wd_rb                           -           -          data   H720WdRb
 449      oxos_wd_hb                           -           -          data   H720WdHb
 450      oxos_h7rb                            -           -          data   H720H7Rb

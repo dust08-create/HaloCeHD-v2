@@ -1,15 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Formatting an exFAT volume (spec/oxos_internal/30_disk_format.md): the boot regions, the FAT, the allocation bitmap, the up-case table and the root with the
 // folders C E F X Y Z and C\OXOS (and one file), laid out as the exFAT specification describes; the code and the up-case table's rules are OXOS's own.
-// storage/disk_format.cpp puts the GPT around it. Every sector goes out through the caller's DISK_FORMAT_IO.
+// storage/disk_format.c puts the GPT around it. Every sector goes out through the caller's DISK_FORMAT_IO.
 #include <storage/disk_format.h>
 #include <filesystems/filesystems.h>
 #include <runtime/runtime.h>
 
-namespace xk::filesystems {
-
 #if !H720_PROBE1
-constexpr NTSTATUS STATUS_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D, STATUS_NAME_INVALID_ = (NTSTATUS)0xC0000033, STATUS_DISK_FULL_ = (NTSTATUS)0xC000007F;
-constexpr ULONG SCRATCH_SECTORS = DISK_FORMAT_SCRATCH / 512;
+#define STATUS_INVALID_PARAMETER_ ((NTSTATUS)0xC000000D)
+#define STATUS_NAME_INVALID_ ((NTSTATUS)0xC0000033)
+#define STATUS_DISK_FULL_ ((NTSTATUS)0xC000007F)
+#define SCRATCH_SECTORS (DISK_FORMAT_SCRATCH / 512)
 #endif
 
 ULONG EXFATTimestamp(ULONG Year, ULONG Month, ULONG Day, ULONG Hour, ULONG Minute, ULONG Second) {
@@ -40,32 +41,33 @@ static USHORT Upcase(USHORT c) {
     return c;
 }
 
+static void FlushUpcaseRun(PUCHAR Table, ULONG *n, ULONG *run) {
+    if (*run) {
+        StoreLittleEndian16(Table + *n, 0xFFFF);
+        StoreLittleEndian16(Table + *n + 2, (USHORT)*run);
+        *n += 4;
+        *run = 0;
+    }
+}
+
 // The compressed table (0xFFFF n: the next n characters map to themselves) into Table; returns its length in bytes.
 static ULONG BuildUpcase(PUCHAR Table) {
     ULONG n = 0, run = 0;
-    auto flush = [&]() {
-        if (run) {
-            storage::StoreLittleEndian16(Table + n, 0xFFFF);
-            storage::StoreLittleEndian16(Table + n + 2, (USHORT)run);
-            n += 4;
-            run = 0;
-        }
-    };
     for (ULONG c = 0; c <= 0xFFFF; c++) {
         USHORT up = Upcase((USHORT)c);
         if (up == c && run < 0xFFFF) {
             run++;
             continue;
         }
-        flush();
+        FlushUpcaseRun(Table, &n, &run);
         if (up == c) {
             run = 1;
         } else {
-            storage::StoreLittleEndian16(Table + n, up);
+            StoreLittleEndian16(Table + n, up);
             n += 2;
         }
     }
-    flush();
+    FlushUpcaseRun(Table, &n, &run);
     return n;
 }
 
@@ -78,7 +80,12 @@ static ULONG TableChecksum(const UCHAR *p, ULONG n) {
 
 // --- Directory entries
 
-constexpr UCHAR ENTRY_BITMAP = 0x81, ENTRY_UPCASE = 0x82, ENTRY_LABEL = 0x83, ENTRY_FILE = 0x85, ENTRY_STREAM = 0xC0, ENTRY_NAME = 0xC1;
+#define ENTRY_BITMAP ((UCHAR)0x81)
+#define ENTRY_UPCASE ((UCHAR)0x82)
+#define ENTRY_LABEL ((UCHAR)0x83)
+#define ENTRY_FILE ((UCHAR)0x85)
+#define ENTRY_STREAM ((UCHAR)0xC0)
+#define ENTRY_NAME ((UCHAR)0xC1)
 
 static USHORT NameHash(const char *Name, ULONG Length) {
     USHORT hash = 0;
@@ -96,49 +103,49 @@ static ULONG EntrySet(PUCHAR At, const char *Name, ULONG Length, bool Folder, UL
     memset(At, 0, count * 32);
     At[0] = ENTRY_FILE;
     At[1] = (UCHAR)(count - 1);
-    storage::StoreLittleEndian16(At + 4, Folder ? 0x10 : 0x20);
-    storage::StoreLittleEndian32(At + 8, Timestamp);
-    storage::StoreLittleEndian32(At + 12, Timestamp);
-    storage::StoreLittleEndian32(At + 16, Timestamp);
+    StoreLittleEndian16(At + 4, Folder ? 0x10 : 0x20);
+    StoreLittleEndian32(At + 8, Timestamp);
+    StoreLittleEndian32(At + 12, Timestamp);
+    StoreLittleEndian32(At + 16, Timestamp);
     PUCHAR s = At + 32;
     s[0] = ENTRY_STREAM;
     s[1] = 0x01; // allocation possible, FAT chain
     s[3] = (UCHAR)Length;
-    storage::StoreLittleEndian16(s + 4, NameHash(Name, Length));
-    storage::StoreLittleEndian64(s + 8, Size);
-    storage::StoreLittleEndian32(s + 20, FirstCluster);
-    storage::StoreLittleEndian64(s + 24, Size);
+    StoreLittleEndian16(s + 4, NameHash(Name, Length));
+    StoreLittleEndian64(s + 8, Size);
+    StoreLittleEndian32(s + 20, FirstCluster);
+    StoreLittleEndian64(s + 24, Size);
     for (ULONG i = 0; i < names; i++) {
         PUCHAR e = At + 64 + 32 * i;
         e[0] = ENTRY_NAME;
         for (ULONG k = 0; k < 15 && i * 15 + k < Length; k++)
-            storage::StoreLittleEndian16(e + 2 + 2 * k, (UCHAR)Name[i * 15 + k]);
+            StoreLittleEndian16(e + 2 + 2 * k, (UCHAR)Name[i * 15 + k]);
     }
     USHORT sum = 0;
     for (ULONG i = 0; i < count * 32; i++) {
         if (i != 2 && i != 3)
             sum = (USHORT)(((sum & 1) ? 0x8000 : 0) + (sum >> 1) + At[i]);
     }
-    storage::StoreLittleEndian16(At + 2, sum);
+    StoreLittleEndian16(At + 2, sum);
     return count;
 }
 
 // --- The volume's contents: the folders and the file, as a small tree of nodes
 
-constexpr ULONG MAX_NODES = 16;
-struct FORMAT_NODE {
+#define MAX_NODES 16U
+typedef struct _FORMAT_NODE {
     char Name[DISK_FORMAT_NAME + 1];
     ULONG Length;
     LONG Parent; // -1 = the root
     bool Folder;
     ULONG FirstCluster, Clusters;
     ULONGLONG Size;
-};
+} FORMAT_NODE;
 
-struct FORMAT_TREE {
+typedef struct _FORMAT_TREE {
     FORMAT_NODE Nodes[MAX_NODES];
     ULONG Count;
-};
+} FORMAT_TREE;
 
 static bool SameName(const char *a, ULONG an, const char *b, ULONG bn) {
     if (an != bn)
@@ -192,8 +199,8 @@ static LONG AddPath(FORMAT_TREE *t, const char *Path, bool Folder) {
 static bool BuildTree(FORMAT_TREE *t, const DISK_FORMAT_FILE *File) {
     static const char *const folders[] = {"C", "E", "F", "X", "Y", "Z", "C\\OXOS"};
     t->Count = 0;
-    for (const char *path : folders)
-        AddPath(t, path, true);
+    for (ULONG i = 0; i < sizeof(folders) / sizeof(folders[0]); i++)
+        AddPath(t, folders[i], true);
     if (!File)
         return true;
     LONG node = AddPath(t, File->Path, false);
@@ -205,11 +212,11 @@ static bool BuildTree(FORMAT_TREE *t, const DISK_FORMAT_FILE *File) {
 
 // --- Formatting
 
-struct FORMAT_GEOMETRY {
+typedef struct _FORMAT_GEOMETRY {
     ULONGLONG Start, Sectors; // the partition
     ULONG SpcShift, Spc;      // sectors per cluster
     ULONG FatOffset, FatLength, Heap, Count;
-};
+} FORMAT_GEOMETRY;
 
 static void Geometry(ULONGLONG Start, ULONGLONG Sectors, FORMAT_GEOMETRY *g) {
     g->Start = Start;
@@ -233,10 +240,10 @@ static ULONGLONG ClusterLba(const FORMAT_GEOMETRY *g, ULONG Cluster) {
 }
 
 // The clusters handed out, in order from cluster 2: each run is chained in the FAT.
-struct FORMAT_RUNS {
+typedef struct _FORMAT_RUNS {
     ULONG First[MAX_NODES + 3], Count[MAX_NODES + 3];
     ULONG Runs, Next;
-};
+} FORMAT_RUNS;
 
 static ULONG Allocate(FORMAT_RUNS *r, ULONG Clusters) {
     r->First[r->Runs] = r->Next;
@@ -264,13 +271,13 @@ static NTSTATUS WriteFatAndBitmap(const FORMAT_GEOMETRY *g, const FORMAT_RUNS *r
         ULONG n = g->FatLength - done < SCRATCH_SECTORS ? g->FatLength - done : SCRATCH_SECTORS;
         ULONG firstEntry = done * 128;
         if (firstEntry >= r->Next) { // only zeros from here
-            NTSTATUS status = storage::WriteZeroSectors(Io, Scratch, fatLba + done, g->FatLength - done);
+            NTSTATUS status = WriteZeroSectors(Io, Scratch, fatLba + done, g->FatLength - done);
             if (!NT_SUCCESS(status))
                 return status;
             break;
         }
         for (ULONG i = 0; i < n * 128; i++)
-            storage::StoreLittleEndian32(Scratch + 4 * i, FatEntry(r, firstEntry + i));
+            StoreLittleEndian32(Scratch + 4 * i, FatEntry(r, firstEntry + i));
         NTSTATUS status = Io->Write(Io->Context, fatLba + done, Scratch, n);
         if (!NT_SUCCESS(status))
             return status;
@@ -297,7 +304,7 @@ static NTSTATUS WriteDirectory(const FORMAT_GEOMETRY *g, ULONG Cluster, ULONG By
     ULONG sectors = (Bytes + 511) / 512;
     NTSTATUS status = Io->Write(Io->Context, ClusterLba(g, Cluster), Scratch, sectors);
     if (NT_SUCCESS(status) && sectors < g->Spc)
-        status = storage::WriteZeroSectors(Io, Scratch, ClusterLba(g, Cluster) + sectors, g->Spc - sectors);
+        status = WriteZeroSectors(Io, Scratch, ClusterLba(g, Cluster) + sectors, g->Spc - sectors);
     return status;
 }
 
@@ -320,16 +327,16 @@ static NTSTATUS WriteBootRegion(const FORMAT_GEOMETRY *g, ULONG Serial, ULONG Ro
     b[1] = 0x76;
     b[2] = 0x90;
     memcpy(b + 3, "EXFAT   ", 8);
-    storage::StoreLittleEndian64(b + 64, g->Start);
-    storage::StoreLittleEndian64(b + 72, g->Sectors);
-    storage::StoreLittleEndian32(b + 80, g->FatOffset);
-    storage::StoreLittleEndian32(b + 84, g->FatLength);
-    storage::StoreLittleEndian32(b + 88, g->Heap);
-    storage::StoreLittleEndian32(b + 92, g->Count);
-    storage::StoreLittleEndian32(b + 96, RootCluster);
-    storage::StoreLittleEndian32(b + 100, Serial);
-    storage::StoreLittleEndian16(b + 104, 0x0100); // revision 1.00
-    b[108] = 9;                                    // 512-byte sectors
+    StoreLittleEndian64(b + 64, g->Start);
+    StoreLittleEndian64(b + 72, g->Sectors);
+    StoreLittleEndian32(b + 80, g->FatOffset);
+    StoreLittleEndian32(b + 84, g->FatLength);
+    StoreLittleEndian32(b + 88, g->Heap);
+    StoreLittleEndian32(b + 92, g->Count);
+    StoreLittleEndian32(b + 96, RootCluster);
+    StoreLittleEndian32(b + 100, Serial);
+    StoreLittleEndian16(b + 104, 0x0100); // revision 1.00
+    b[108] = 9;                           // 512-byte sectors
     b[109] = (UCHAR)g->SpcShift;
     b[110] = 1;    // one FAT
     b[111] = 0x80; // drive select
@@ -338,14 +345,14 @@ static NTSTATUS WriteBootRegion(const FORMAT_GEOMETRY *g, ULONG Serial, ULONG Ro
     b[510] = 0x55;
     b[511] = 0xAA;
     for (ULONG s = 1; s <= 8; s++)
-        storage::StoreLittleEndian32(Scratch + s * 512 + 508, 0xAA550000);
+        StoreLittleEndian32(Scratch + s * 512 + 508, 0xAA550000);
     ULONG sum = 0;
     for (ULONG i = 0; i < 11 * 512; i++) {
         if (i != 106 && i != 107 && i != 112)
             sum = ((sum & 1) ? 0x80000000 : 0) + (sum >> 1) + Scratch[i];
     }
     for (ULONG i = 0; i < 128; i++)
-        storage::StoreLittleEndian32(Scratch + 11 * 512 + 4 * i, sum);
+        StoreLittleEndian32(Scratch + 11 * 512 + 4 * i, sum);
     return Io->Write(Io->Context, Lba, Scratch, 12);
 }
 
@@ -361,7 +368,7 @@ NTSTATUS EXFATFormatVolume(ULONGLONG Start, ULONGLONG Sectors, ULONG Serial, ULO
     ULONG clusterBytes = 512u << g.SpcShift;
 
     // Clusters in order: the bitmap, the up-case table, the root, then each folder and the file.
-    FORMAT_RUNS runs = {};
+    FORMAT_RUNS runs = {0};
     runs.Next = 2;
     ULONG bitmapBytes = (g.Count + 7) / 8;
     ULONG bitmapCluster = Allocate(&runs, (bitmapBytes + clusterBytes - 1) / clusterBytes);
@@ -394,16 +401,16 @@ NTSTATUS EXFATFormatVolume(ULONGLONG Start, ULONGLONG Sectors, ULONG Serial, ULO
         e[1] = 4;
         const char label[] = "OXOS";
         for (ULONG i = 0; i < 4; i++)
-            storage::StoreLittleEndian16(e + 2 + 2 * i, (UCHAR)label[i]);
+            StoreLittleEndian16(e + 2 + 2 * i, (UCHAR)label[i]);
         e += 32;
         e[0] = ENTRY_BITMAP;
-        storage::StoreLittleEndian32(e + 20, bitmapCluster);
-        storage::StoreLittleEndian64(e + 24, bitmapBytes);
+        StoreLittleEndian32(e + 20, bitmapCluster);
+        StoreLittleEndian64(e + 24, bitmapBytes);
         e += 32;
         e[0] = ENTRY_UPCASE;
-        storage::StoreLittleEndian32(e + 4, upcaseSum);
-        storage::StoreLittleEndian32(e + 20, upcaseCluster);
-        storage::StoreLittleEndian64(e + 24, upcaseBytes);
+        StoreLittleEndian32(e + 4, upcaseSum);
+        StoreLittleEndian32(e + 20, upcaseCluster);
+        StoreLittleEndian64(e + 24, upcaseBytes);
         ULONG bytes = 96 + FolderEntries(&tree, -1, Scratch + 96, Timestamp);
         status = WriteDirectory(&g, rootCluster, bytes, Io, Scratch);
     }
@@ -442,4 +449,3 @@ NTSTATUS EXFATFormatVolume(ULONGLONG Start, ULONGLONG Sectors, ULONG Serial, ULO
 }
 
 #endif // !H720_PROBE1
-} // namespace xk::filesystems

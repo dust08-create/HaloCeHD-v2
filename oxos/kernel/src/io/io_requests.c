@@ -1,11 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // I/O manager: IRP allocation, dispatch, completion and request builders (spec/stock/11 §3).
 #include <io/io.h>
 #include <arch/arch.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
 #include <hardware/ide/disk_stats.h>
-
-namespace xk::io {
 
 XBAPI void NTAPI IoInitializeIrp(PIRP Irp, USHORT PacketSize, CCHAR StackSize) {
     memset(Irp, 0, PacketSize);
@@ -19,7 +18,7 @@ XBAPI void NTAPI IoInitializeIrp(PIRP Irp, USHORT PacketSize, CCHAR StackSize) {
 
 XBAPI PIRP NTAPI IoAllocateIrp(CCHAR StackSize) {
     USHORT size = (USHORT)(sizeof(IRP) + StackSize * sizeof(IO_STACK_LOCATION));
-    auto irp = (PIRP)ExAllocatePoolWithTag(size, ' prI');
+    PIRP irp = (PIRP)ExAllocatePoolWithTag(size, ' prI');
     if (irp)
         IoInitializeIrp(irp, size, StackSize);
     return irp;
@@ -60,12 +59,12 @@ XBAPI NTSTATUS FASTCALL IofCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         KeBugCheckEx(0x35 /*NO_MORE_IRP_STACK_LOCATIONS*/, (ULONG_PTR)Irp, 0, 0, 0);
     PIO_STACK_LOCATION stack = --Irp->Tail.Overlay.CurrentStackLocation;
     stack->DeviceObject = DeviceObject;
-    return CallTitleRoutine<NTSTATUS>((PVOID)DeviceObject->DriverObject->MajorFunction[stack->MajorFunction], DeviceObject, Irp);
+    return (NTSTATUS)XK_CALL_TITLE_2(DeviceObject->DriverObject->MajorFunction[stack->MajorFunction], DeviceObject, Irp);
 }
 
 // --- Completion
 
-static void NTAPI UserApcKernelRoutine(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *, PVOID *) {
+static void NTAPI UserApcKernelRoutine(PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext, PVOID *SystemArgument1, PVOID *SystemArgument2) {
     IoFreeIrp(CONTAINING_RECORD(Apc, IRP, Tail.Apc));
 }
 
@@ -81,14 +80,14 @@ static void QueueToPort(PIRP Irp, PIO_COMPLETION_CONTEXT Context) {
 
 // Final stage of I/O completion, in the context of the thread that issued the request (APC_LEVEL). Runs as the IRP's kernel APC, or inline for deferred
 // completions.
-void NTAPI CompleteRequest(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *SystemArgument1, PVOID *) {
+static void NTAPI CompleteRequest(PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext, PVOID *SystemArgument1, PVOID *SystemArgument2) {
     PIRP irp = CONTAINING_RECORD(Apc, IRP, Tail.Apc);
 #if H720_PROBE1
-    hardware::ide::H720NoteWakeRun(irp); // #790: the thread that waited for a disk request runs again
+    H720NoteWakeRun(irp); // #790: the thread that waited for a disk request runs again
 #endif
-    auto fo = (PFILE_OBJECT)*SystemArgument1;
+    PFILE_OBJECT fo = (PFILE_OBJECT)*SystemArgument1;
     NTSTATUS status = irp->IoStatus.Status;
-    bool syncApi = irp->Flags & IRP_SYNCHRONOUS_API;
+    bool syncApi = (irp->Flags & IRP_SYNCHRONOUS_API) != 0;
 
     if (((ULONG)status & 0xC0000000) == 0xC0000000 &&
         (!irp->PendingReturned || syncApi || (fo && (fo->Flags & FO_SYNCHRONOUS_IO)))) {
@@ -96,10 +95,10 @@ void NTAPI CompleteRequest(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *System
         if (irp->PendingReturned && fo) {
             if (syncApi) {
                 *irp->UserIosb = irp->IoStatus;
-                core::SignalEvent(irp->UserEvent ? irp->UserEvent : &fo->Event);
+                SignalEvent(irp->UserEvent ? irp->UserEvent : &fo->Event);
             } else {
                 fo->FinalStatus = status;
-                core::SignalEvent(&fo->Event);
+                SignalEvent(&fo->Event);
             }
         }
         if (fo && !(irp->Flags & IRP_CREATE_OPERATION))
@@ -111,18 +110,18 @@ void NTAPI CompleteRequest(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *System
         return;
     }
 
-    PIO_COMPLETION_CONTEXT port = fo ? fo->CompletionContext : nullptr;
+    PIO_COMPLETION_CONTEXT port = fo ? fo->CompletionContext : NULL;
     bool keepFileReference = false;
     if (irp->UserIosb)
         *irp->UserIosb = irp->IoStatus;
     if (irp->UserEvent) {
-        core::SignalEvent(irp->UserEvent);
+        SignalEvent(irp->UserEvent);
         if (fo) {
             if (!syncApi)
                 ObfDereferenceObject(irp->UserEvent);
             if (fo->Flags & FO_SYNCHRONOUS_IO) {
                 fo->FinalStatus = status;
-                core::SignalEvent(&fo->Event);
+                SignalEvent(&fo->Event);
             }
         }
     } else if (fo) {
@@ -131,18 +130,18 @@ void NTAPI CompleteRequest(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *System
     }
     if (fo && (irp->Flags & IRP_CREATE_OPERATION)) {
         keepFileReference = true; // the create path owns the file object
-        irp->Overlay.AsynchronousParameters.UserApcRoutine = nullptr;
+        irp->Overlay.AsynchronousParameters.UserApcRoutine = NULL;
     }
     DequeueThreadIrp(irp);
 
     PIO_APC_ROUTINE apcRoutine = irp->Overlay.AsynchronousParameters.UserApcRoutine;
     PVOID apcContext = irp->Overlay.AsynchronousParameters.UserApcContext;
     if (apcRoutine) {
-        // The APC calls it as its normal routine: three 32-bit arguments, stdcall, the same call. Cast through void (*)(), the generic function pointer,
+        // The APC calls it as its normal routine: three 32-bit arguments, stdcall, the same call. Cast through void (*)(void), the generic function pointer,
         // which clang 19+ accepts (-Wcast-function-type-mismatch).
-        KeInitializeApc(&irp->Tail.Apc, KeGetCurrentThread(), UserApcKernelRoutine, UserApcRundown, (PKNORMAL_ROUTINE)(void (*)())apcRoutine,
+        KeInitializeApc(&irp->Tail.Apc, KeGetCurrentThread(), UserApcKernelRoutine, UserApcRundown, (PKNORMAL_ROUTINE)(void (*)(void))apcRoutine,
                         apcRoutine == NtUserIoApcDispatcher ? UserMode : KernelMode, apcContext);
-        KeInsertQueueApc(&irp->Tail.Apc, irp->UserIosb, nullptr, 2);
+        KeInsertQueueApc(&irp->Tail.Apc, irp->UserIosb, NULL, 2);
     } else if (port && apcContext) {
         QueueToPort(irp, port);
     } else {
@@ -156,7 +155,7 @@ void NTAPI CompleteRequest(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *System
 void CompleteRequestInline(PIRP Irp, PFILE_OBJECT FileObject) {
     KIRQL old = KfRaiseIrql(APC_LEVEL);
     PVOID arg = FileObject;
-    CompleteRequest(&Irp->Tail.Apc, nullptr, nullptr, &arg, nullptr);
+    CompleteRequest(&Irp->Tail.Apc, NULL, NULL, &arg, NULL);
     KfLowerIrql(old);
 }
 
@@ -175,10 +174,10 @@ XBAPI void FASTCALL IofCompleteRequest(PIRP Irp, CCHAR PriorityBoost) {
         Irp->PendingReturned = control & SL_PENDING_RETURNED;
         stack->MinorFunction = stack->Flags = stack->Control = 0;
         memset(&stack->Parameters, 0, sizeof(stack->Parameters));
-        stack->FileObject = nullptr;
+        stack->FileObject = NULL;
         if (control & (NT_SUCCESS(Irp->IoStatus.Status) ? SL_INVOKE_ON_SUCCESS : SL_INVOKE_ON_ERROR)) {
-            PDEVICE_OBJECT upper = Irp->CurrentLocation == Irp->StackCount + 1 ? nullptr : (stack + 1)->DeviceObject;
-            if (CallTitleRoutine<NTSTATUS>((PVOID)stack->CompletionRoutine, upper, Irp, stack->Context) == STATUS_MORE_PROCESSING_REQUIRED)
+            PDEVICE_OBJECT upper = Irp->CurrentLocation == Irp->StackCount + 1 ? NULL : (stack + 1)->DeviceObject;
+            if ((NTSTATUS)XK_CALL_TITLE_3(stack->CompletionRoutine, upper, Irp, stack->Context) == STATUS_MORE_PROCESSING_REQUIRED)
                 return;
         } else if (Irp->PendingReturned && Irp->CurrentLocation <= Irp->StackCount) {
             IoMarkIrpPending(Irp);
@@ -209,8 +208,8 @@ XBAPI void FASTCALL IofCompleteRequest(PIRP Irp, CCHAR PriorityBoost) {
     PKTHREAD thread = Irp->Tail.Overlay.Thread;
     PFILE_OBJECT fo = Irp->Tail.Overlay.OriginalFileObject;
     if (thread) {
-        KeInitializeApc(&Irp->Tail.Apc, thread, CompleteRequest, nullptr, nullptr, KernelMode, nullptr);
-        KeInsertQueueApc(&Irp->Tail.Apc, fo, nullptr, PriorityBoost);
+        KeInitializeApc(&Irp->Tail.Apc, thread, CompleteRequest, NULL, NULL, KernelMode, NULL);
+        KeInsertQueueApc(&Irp->Tail.Apc, fo, NULL, PriorityBoost);
     }
     if (ending)
         KfLowerIrql(old);
@@ -222,7 +221,7 @@ XBAPI PIRP NTAPI IoBuildAsynchronousFsdRequest(ULONG MajorFunction, PDEVICE_OBJE
                                                PIO_STATUS_BLOCK IoStatusBlock) {
     PIRP irp = IoAllocateIrp(DeviceObject->StackSize);
     if (!irp)
-        return nullptr;
+        return NULL;
     irp->Tail.Overlay.Thread = KeGetCurrentThread();
     PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
     stack->MajorFunction = (UCHAR)MajorFunction;
@@ -251,7 +250,7 @@ XBAPI PIRP NTAPI IoBuildDeviceIoControlRequest(ULONG IoControlCode, PDEVICE_OBJE
                                                ULONG OutputBufferLength, BOOLEAN InternalDeviceIoControl, PKEVENT Event, PIO_STATUS_BLOCK IoStatusBlock) {
     PIRP irp = IoAllocateIrp(DeviceObject->StackSize);
     if (!irp)
-        return nullptr;
+        return NULL;
     irp->Tail.Overlay.Thread = KeGetCurrentThread();
     PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
     stack->MajorFunction = InternalDeviceIoControl ? IRP_MJ_INTERNAL_DEVICE_CONTROL : IRP_MJ_DEVICE_CONTROL;
@@ -271,7 +270,7 @@ XBAPI PIRP NTAPI IoBuildDeviceIoControlRequest(ULONG IoControlCode, PDEVICE_OBJE
 
 XBAPI NTSTATUS NTAPI IoSynchronousFsdRequest(ULONG MajorFunction, PDEVICE_OBJECT DeviceObject, PVOID Buffer, ULONG Length, PLARGE_INTEGER StartingOffset) {
 #if H720_PROBE1
-    hardware::ide::H720NoteRequestStart(MajorFunction);
+    H720NoteRequestStart(MajorFunction);
 #endif
     KEVENT event;
     KeInitializeEvent(&event, NotificationEvent, FALSE);
@@ -280,15 +279,15 @@ XBAPI NTSTATUS NTAPI IoSynchronousFsdRequest(ULONG MajorFunction, PDEVICE_OBJECT
     if (!irp)
         return STATUS_INSUFFICIENT_RESOURCES;
 #if H720_PROBE1
-    hardware::ide::H720ReqIrp = irp;
+    H720ReqIrp = irp;
 #endif
     NTSTATUS status = IofCallDriver(DeviceObject, irp);
     if (status == STATUS_PENDING) {
-        core::WaitForObject(&event);
+        WaitForObject(&event);
         status = iosb.Status;
     }
 #if H720_PROBE1
-    hardware::ide::H720NoteRequestBack();
+    H720NoteRequestBack();
 #endif
     return status;
 }
@@ -306,12 +305,10 @@ XBAPI NTSTATUS NTAPI IoSynchronousDeviceIoControlRequest(ULONG IoControlCode, PD
         return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS status = IofCallDriver(DeviceObject, irp);
     if (status == STATUS_PENDING) {
-        core::WaitForObject(&event);
+        WaitForObject(&event);
         status = iosb.Status;
     }
     if (ReturnedOutputBufferLength)
         *ReturnedOutputBufferLength = iosb.Information;
     return status;
 }
-
-} // namespace xk::io

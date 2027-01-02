@@ -1,30 +1,44 @@
-// UDF 1.0x (ECMA-167, OSTA UDF 1.02/1.50), read-only, for DVD-video discs (spec/stock/04d). The CD-ROM mount tries this file system before XDVDFS.
+// SPDX-License-Identifier: GPL-2.0-only
+// UDF 1.0x (ECMA-167, OSTA UDF 1.02/1.50), read-only, for DVD-video discs (spec/stock/04d). The CD-ROM mount tries XDVDFS first, then UDF.
 #include <filesystems/filesystems.h>
 #if H720_BESPOKE
-namespace xk::filesystems {
-NTSTATUS UdfMountVolume(PDEVICE_OBJECT) { return STATUS_UNRECOGNIZED_VOLUME; }
-} // namespace xk::filesystems
+#pragma code_seg(".xkf_dvd$m")
+NTSTATUS UdfMountVolume(PDEVICE_OBJECT TargetDevice) {
+    (void)TargetDevice;
+    return STATUS_UNRECOGNIZED_VOLUME;
+}
+#pragma code_seg()
 #else
 #include <storage/storage.h>
 #include <runtime/runtime.h>
 #include <io/io.h>
 
-namespace xk::filesystems {
+#pragma code_seg(".xkf_dvd$m")
+#pragma const_seg(".xkf_dr")
 
-constexpr ULONG UDF_BLOCK = 0x800;
-constexpr ULONG FILE_OPENED = 1;
-constexpr ULONG UDF_MAX_EXTENTS = 32, UDF_MAX_DIRECTORY = 0x100000;
-constexpr NTSTATUS STATUS_MEDIA_WRITE_PROTECTED = (NTSTATUS)0xC00000A2, STATUS_DISK_CORRUPT = (NTSTATUS)0xC0000032;
-constexpr USHORT TAG_PVD = 1, TAG_AVDP = 2, TAG_PD = 5, TAG_LVD = 6, TAG_TERMINATOR = 8, TAG_FSD = 256, TAG_FID = 257, TAG_FILE_ENTRY = 261;
+#define UDF_BLOCK 0x800U
+#define UDF_FILE_OPENED ((ULONG)1)
+#define UDF_MAX_EXTENTS 32U
+#define UDF_MAX_DIRECTORY 0x100000U
+#define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2)
+#define STATUS_DISK_CORRUPT ((NTSTATUS)0xC0000032)
+#define TAG_PVD ((USHORT)1)
+#define TAG_AVDP ((USHORT)2)
+#define TAG_PD ((USHORT)5)
+#define TAG_LVD ((USHORT)6)
+#define TAG_TERMINATOR ((USHORT)8)
+#define TAG_FSD ((USHORT)256)
+#define TAG_FID ((USHORT)257)
+#define TAG_FILE_ENTRY ((USHORT)261)
 
-struct UDF_EXTENT {
+typedef struct _UDF_EXTENT {
     ULONG Block; // partition-relative
     ULONG Length;
-};
+} UDF_EXTENT;
 
-struct UDF_FCB {
+typedef struct _UDF_FCB {
     LIST_ENTRY Link;
-    ULONG IcbBlock;   // the File Entry (partition-relative)
+    ULONG IcbBlock;    // the File Entry (partition-relative)
     ULONG Size;
     ULONG EntryOffset; // FileIndex: the FID's offset in its parent directory
     LARGE_INTEGER Time;
@@ -34,25 +48,25 @@ struct UDF_FCB {
     ULONG ExtentCount;
     UDF_EXTENT Extents[UDF_MAX_EXTENTS];
     CHAR Name[256];
-};
+} UDF_FCB;
 
-struct UDF_CCB {
+typedef struct _UDF_CCB {
     ULONG NextOffset; // byte offset of the next FID for directory enumeration
     BOOLEAN HaveMask;
     UCHAR MaskLength;
     CHAR Mask[64];
-};
+} UDF_CCB;
 
-struct UDF_VOLUME {
+typedef struct _UDF_VOLUME {
     PDEVICE_OBJECT TargetDevice;
     ULONG PartitionStart, PartitionLength; // in blocks
     ULONG RootIcb;
     LONGLONG MediaLength;
     KEVENT Lock;
     LIST_ENTRY Fcbs;
-    PUCHAR Block; // one block of scratch
+    PUCHAR Block;                     // one block of scratch
     FSCACHE_EXTENSION CacheExtension; // the volume's key in the file system cache
-};
+} UDF_VOLUME;
 
 extern DRIVER_OBJECT UdfDriverObject;
 static UDF_VOLUME *UdfVolume(PDEVICE_OBJECT d) {
@@ -67,12 +81,12 @@ static NTSTATUS UdfReadSector(PDEVICE_OBJECT target, ULONG sector, PVOID buffer)
 
 // Descriptor tag: version 2, the expected identifier and recorded location (no checksum or CRC check, like the reference).
 static bool UdfTagOk(const UCHAR *d, USHORT id, ULONG location) {
-    return *(USHORT *)(d + 2) == 2 && *(USHORT *)d == id && *(ULONG *)(d + 12) == location;
+    return *(const USHORT *)(d + 2) == 2 && *(const USHORT *)d == id && *(const ULONG *)(d + 12) == location;
 }
 
-// ECMA-167 timestamp (12 bytes) → system time; the time zone is ignored.
+// ECMA-167 timestamp (12 bytes) -> system time; the time zone is ignored.
 static LARGE_INTEGER UdfTime(const UCHAR *t) {
-    TIME_FIELDS f = {*(SHORT *)(t + 2), t[4], t[5], t[6], t[7], t[8], (SHORT)(t[9] * 10), 0};
+    TIME_FIELDS f = {*(const SHORT *)(t + 2), t[4], t[5], t[6], t[7], t[8], (SHORT)(t[9] * 10), 0};
     LARGE_INTEGER r;
     if (!RtlTimeFieldsToTime(&f, &r))
         r.QuadPart = 0;
@@ -114,16 +128,18 @@ static NTSTATUS UdfLoadFileEntry(UDF_VOLUME *v, UDF_FCB *f) {
         ULONG length = *(ULONG *)(ad + i), block = *(ULONG *)(ad + i + 4);
         if (!(length & 0x3FFFFFFF))
             break;
-        if (length >> 30 == 3 || f->ExtentCount == UDF_MAX_EXTENTS)
+        if ((length >> 30) == 3 || f->ExtentCount == UDF_MAX_EXTENTS)
             return STATUS_DISK_CORRUPT; // a continuation of the descriptor list, or too fragmented
-        f->Extents[f->ExtentCount++] = {length >> 30 ? 0xFFFFFFFF : block, length & 0x3FFFFFFF}; // unrecorded = 0s
+        f->Extents[f->ExtentCount].Block = (length >> 30) ? 0xFFFFFFFF : block; // unrecorded = 0s
+        f->Extents[f->ExtentCount].Length = length & 0x3FFFFFFF;
+        f->ExtentCount++;
     }
     return STATUS_SUCCESS;
 }
 
 // File data. Cached reads (fileFlags without FO_NO_INTERMEDIATE_BUFFERING) go through the file system cache per extent; `toEnd` = the read runs to the end of
 // the file.
-static NTSTATUS UdfReadData(UDF_VOLUME *v, UDF_FCB *f, ULONG offset, PUCHAR out, ULONG length, UCHAR fileFlags = FO_RANDOM_ACCESS, bool toEnd = false) {
+static NTSTATUS UdfReadData(UDF_VOLUME *v, UDF_FCB *f, ULONG offset, PUCHAR out, ULONG length, UCHAR fileFlags, bool toEnd) {
     bool cached = !(fileFlags & FO_NO_INTERMEDIATE_BUFFERING);
     if (f->Embedded) {
         NTSTATUS status = UdfReadSector(v->TargetDevice, v->PartitionStart + f->IcbBlock, v->Block);
@@ -145,8 +161,8 @@ static NTSTATUS UdfReadData(UDF_VOLUME *v, UDF_FCB *f, ULONG offset, PUCHAR out,
             ULONG first = e->Block + within / UDF_BLOCK, last = e->Block + (within + run - 1) / UDF_BLOCK;
             if (first >= v->PartitionLength || last >= v->PartitionLength)
                 return STATUS_DISK_CORRUPT;
-            NTSTATUS status = CachedRead(&v->CacheExtension, fileFlags, (LONGLONG)(v->PartitionStart + e->Block) * UDF_BLOCK + within, run, out, toEnd &&
-                                         run == length);
+            NTSTATUS status = CachedRead(&v->CacheExtension, fileFlags, (LONGLONG)(v->PartitionStart + e->Block) * UDF_BLOCK + within, run, out,
+                                         toEnd && run == length);
             if (!NT_SUCCESS(status))
                 return status;
         } else {
@@ -186,14 +202,14 @@ static NTSTATUS UdfReadData(UDF_VOLUME *v, UDF_FCB *f, ULONG offset, PUCHAR out,
 
 // --- Directories: File Identifier Descriptors
 
-struct UDF_ENTRY {
+typedef struct _UDF_ENTRY {
     ULONG Icb;
     UCHAR Characteristics; // 2 directory, 4 deleted, 8 parent
     UCHAR NameLength;
     CHAR Name[255];
-};
+} UDF_ENTRY;
 
-// OSTA CS0: 8 → one byte per character, 16 → big-endian UCS-2 (characters above 0xFF become '_').
+// OSTA CS0: 8 -> one byte per character, 16 -> big-endian UCS-2 (characters above 0xFF become '_').
 static void UdfName(const UCHAR *id, ULONG length, UDF_ENTRY *e) {
     e->NameLength = 0;
     if (!length)
@@ -213,6 +229,7 @@ static void UdfName(const UCHAR *id, ULONG length, UDF_ENTRY *e) {
 
 // Reads the FID at *offset of the directory data, advancing *offset past it.
 static NTSTATUS UdfNextFid(UDF_VOLUME *v, UDF_FCB *dir, PUCHAR data, ULONG *offset, UDF_ENTRY *e) {
+    (void)v;
     for (;;) {
         ULONG o = *offset;
         if (o + 38 > dir->Size)
@@ -235,7 +252,7 @@ static NTSTATUS UdfNextFid(UDF_VOLUME *v, UDF_FCB *dir, PUCHAR data, ULONG *offs
 }
 
 static NTSTATUS UdfLoadDirectory(UDF_VOLUME *v, UDF_FCB *dir, PUCHAR *data) {
-    *data = nullptr;
+    *data = NULL;
     if (!dir->Size)
         return STATUS_SUCCESS;
     if (dir->Size > UDF_MAX_DIRECTORY)
@@ -243,10 +260,10 @@ static NTSTATUS UdfLoadDirectory(UDF_VOLUME *v, UDF_FCB *dir, PUCHAR *data) {
     *data = (PUCHAR)ExAllocatePoolWithTag(dir->Size, 'dfdU');
     if (!*data)
         return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS status = UdfReadData(v, dir, 0, *data, dir->Size);
+    NTSTATUS status = UdfReadData(v, dir, 0, *data, dir->Size, FO_RANDOM_ACCESS, false);
     if (!NT_SUCCESS(status)) {
         ExFreePool(*data);
-        *data = nullptr;
+        *data = NULL;
     }
     return status;
 }
@@ -284,7 +301,7 @@ static NTSTATUS UdfLookup(UDF_VOLUME *v, UDF_FCB *dir, const CHAR *name, ULONG l
 
 // --- IRPs
 
-static NTSTATUS UdfComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information = 0) {
+static NTSTATUS UdfComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = Information;
     IofCompleteRequest(Irp, 0);
@@ -292,7 +309,7 @@ static NTSTATUS UdfComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information = 0
 }
 
 static UDF_FCB *UdfNewFcb(UDF_VOLUME *v) {
-    auto f = (UDF_FCB *)ExAllocatePoolWithTag(sizeof(UDF_FCB), 'fcdU');
+    UDF_FCB *f = (UDF_FCB *)ExAllocatePoolWithTag(sizeof(UDF_FCB), 'fcdU');
     if (f) {
         memset(f, 0, sizeof(*f));
         InsertTailList(&v->Fcbs, &f->Link);
@@ -311,7 +328,7 @@ static NTSTATUS UdfCreate(UDF_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     ULONG options = s->Parameters.Create.Options & 0xFFFFFF, disposition = s->Parameters.Create.Options >> 24;
     ACCESS_MASK access = s->Parameters.Create.DesiredAccess;
     OBJECT_STRING rest = *s->Parameters.Create.RemainingName;
-    auto related = fo->RelatedFileObject ? (UDF_FCB *)fo->RelatedFileObject->FsContext : nullptr;
+    UDF_FCB *related = fo->RelatedFileObject ? (UDF_FCB *)fo->RelatedFileObject->FsContext : NULL;
     if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | FILE_WRITE_ATTRIBUTES))
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF)
@@ -325,7 +342,7 @@ static NTSTATUS UdfCreate(UDF_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     if (!related && !rest.Length) { // the volume itself
         f->Volume = TRUE;
         fo->FsContext = f;
-        *info = FILE_OPENED;
+        *info = UDF_FILE_OPENED;
         return STATUS_SUCCESS;
     }
     if (related) {
@@ -386,7 +403,7 @@ static NTSTATUS UdfCreate(UDF_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
         status = (NTSTATUS)0xC00000BA; // STATUS_FILE_IS_A_DIRECTORY
     if (NT_SUCCESS(status) && !f->Directory && ((options & FILE_DIRECTORY_FILE) || trailing))
         status = (NTSTATUS)0xC0000103; // STATUS_NOT_A_DIRECTORY
-    UDF_CCB *ccb = nullptr;
+    UDF_CCB *ccb = NULL;
     if (NT_SUCCESS(status)) {
         ccb = (UDF_CCB *)ExAllocatePoolWithTag(sizeof(UDF_CCB), 'ccdU');
         if (!ccb)
@@ -399,61 +416,62 @@ static NTSTATUS UdfCreate(UDF_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     memset(ccb, 0, sizeof(*ccb));
     fo->FsContext = f;
     fo->FsContext2 = ccb;
-    *info = FILE_OPENED;
+    *info = UDF_FILE_OPENED;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI UdfFsdCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UDF_VOLUME *v = UdfVolume(DeviceObject);
-    core::WaitForObject(&v->Lock);
+    WaitForObject(&v->Lock);
     ULONG_PTR info = 0;
     NTSTATUS status = UdfCreate(v, Irp, &info);
-    core::SignalEvent(&v->Lock);
+    SignalEvent(&v->Lock);
     return UdfComplete(Irp, status, NT_SUCCESS(status) ? info : 0);
 }
 
 static NTSTATUS NTAPI UdfFsdClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UDF_VOLUME *v = UdfVolume(DeviceObject);
     PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
-    core::WaitForObject(&v->Lock);
-    if (auto f = (UDF_FCB *)fo->FsContext)
+    WaitForObject(&v->Lock);
+    UDF_FCB *f = (UDF_FCB *)fo->FsContext;
+    if (f)
         UdfFreeFcb(f);
     if (fo->FsContext2)
         ExFreePool(fo->FsContext2);
-    fo->FsContext = fo->FsContext2 = nullptr;
-    core::SignalEvent(&v->Lock);
-    return UdfComplete(Irp, STATUS_SUCCESS);
+    fo->FsContext = fo->FsContext2 = NULL;
+    SignalEvent(&v->Lock);
+    return UdfComplete(Irp, STATUS_SUCCESS, 0);
 }
 
 static NTSTATUS NTAPI UdfFsdRead(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UDF_VOLUME *v = UdfVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
-    auto f = (UDF_FCB *)fo->FsContext;
+    UDF_FCB *f = (UDF_FCB *)fo->FsContext;
     if (!f)
-        return UdfComplete(Irp, STATUS_INVALID_PARAMETER);
+        return UdfComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (f->Volume) {
         IoCopyCurrentIrpStackLocationToNext(Irp);
         return IofCallDriver(v->TargetDevice, Irp);
     }
     if (f->Directory || Irp->SegmentArray)
-        return UdfComplete(Irp, STATUS_INVALID_DEVICE_REQUEST);
+        return UdfComplete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     LARGE_INTEGER offset = s->Parameters.Read.ByteOffset;
     ULONG length = s->Parameters.Read.Length;
     // As the reference (and XDVDFS): end of file first; a non-cached read's length need not be whole blocks (the reference rounds the transfer up and reports
     // the clipped length), only its offset must be block-aligned.
     if (offset.HighPart || offset.LowPart >= f->Size)
-        return UdfComplete(Irp, length ? STATUS_END_OF_FILE : STATUS_SUCCESS);
+        return UdfComplete(Irp, length ? STATUS_END_OF_FILE : STATUS_SUCCESS, 0);
     if ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && (offset.LowPart & (UDF_BLOCK - 1)))
-        return UdfComplete(Irp, STATUS_INVALID_PARAMETER);
+        return UdfComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     bool toEnd = length >= ((f->Size + UDF_BLOCK - 1) & ~(UDF_BLOCK - 1)) - offset.LowPart; // as XDVDFS
     if (length > f->Size - offset.LowPart)
         length = f->Size - offset.LowPart;
     // As XDVDFS: a non-cached read on an asynchronous file object completes as a pended one (spec/stock/04d, pending).
     bool pend = (fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && !(fo->Flags & FO_SYNCHRONOUS_IO);
-    core::WaitForObject(&v->Lock);
+    WaitForObject(&v->Lock);
     NTSTATUS status = UdfReadData(v, f, offset.LowPart, (PUCHAR)Irp->UserBuffer, length, fo->Flags, toEnd);
-    core::SignalEvent(&v->Lock);
+    SignalEvent(&v->Lock);
     if (NT_SUCCESS(status) && (fo->Flags & FO_SYNCHRONOUS_IO))
         fo->CurrentByteOffset.QuadPart = offset.QuadPart + length;
     if (pend) {
@@ -468,13 +486,13 @@ static ULONG UdfAttributes(UDF_FCB *f) {
     return 0x01 | (f->Directory ? 0x10 : 0); // read-only (+ directory)
 }
 
-static NTSTATUS NTAPI UdfFsdQueryInformation(PDEVICE_OBJECT, PIRP Irp) {
+static NTSTATUS NTAPI UdfFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
-    auto f = (UDF_FCB *)fo->FsContext;
-    auto out = (PUCHAR)Irp->UserBuffer;
+    UDF_FCB *f = (UDF_FCB *)fo->FsContext;
+    PUCHAR out = (PUCHAR)Irp->UserBuffer;
     if (!f || f->Volume)
-        return UdfComplete(Irp, STATUS_INVALID_PARAMETER);
+        return UdfComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     ULONG alloc = (f->Size + UDF_BLOCK - 1) & ~(UDF_BLOCK - 1);
     switch (s->Parameters.QueryFile.FileInformationClass) {
     case FileBasicInformation:
@@ -505,17 +523,17 @@ static NTSTATUS NTAPI UdfFsdQueryInformation(PDEVICE_OBJECT, PIRP Irp) {
         ((PULONG)out)[12] = UdfAttributes(f);
         return UdfComplete(Irp, STATUS_SUCCESS, 56);
     default:
-        return UdfComplete(Irp, STATUS_INVALID_PARAMETER);
+        return UdfComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     }
 }
 
-static NTSTATUS NTAPI UdfFsdSetInformation(PDEVICE_OBJECT, PIRP Irp) {
+static NTSTATUS NTAPI UdfFsdSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     if (s->Parameters.SetFile.FileInformationClass == FilePositionInformation) {
         s->FileObject->CurrentByteOffset = *(PLARGE_INTEGER)Irp->UserBuffer;
-        return UdfComplete(Irp, STATUS_SUCCESS);
+        return UdfComplete(Irp, STATUS_SUCCESS, 0);
     }
-    return UdfComplete(Irp, STATUS_MEDIA_WRITE_PROTECTED);
+    return UdfComplete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
 }
 
 static bool UdfMatch(const CHAR *m, ULONG ml, const CHAR *n, ULONG nl) {
@@ -535,12 +553,12 @@ static NTSTATUS NTAPI UdfFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP I
     UDF_VOLUME *v = UdfVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
-    auto f = (UDF_FCB *)fo->FsContext;
-    auto ccb = (UDF_CCB *)fo->FsContext2;
+    UDF_FCB *f = (UDF_FCB *)fo->FsContext;
+    UDF_CCB *ccb = (UDF_CCB *)fo->FsContext2;
     if (s->MinorFunction != 1 || !f || !f->Directory || !ccb)
-        return UdfComplete(Irp, STATUS_INVALID_PARAMETER);
+        return UdfComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (s->Parameters.QueryDirectory.FileInformationClass != FileDirectoryInformation)
-        return UdfComplete(Irp, STATUS_INVALID_INFO_CLASS);
+        return UdfComplete(Irp, STATUS_INVALID_INFO_CLASS, 0);
     bool first = !ccb->HaveMask;
     POBJECT_STRING mask = s->Parameters.QueryDirectory.FileName;
     if (first || (s->Flags & SL_RESTART_SCAN)) {
@@ -555,7 +573,7 @@ static NTSTATUS NTAPI UdfFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP I
         first = true;
     }
     ULONG len = s->Parameters.QueryDirectory.Length;
-    core::WaitForObject(&v->Lock);
+    WaitForObject(&v->Lock);
     PUCHAR data;
     NTSTATUS status = UdfLoadDirectory(v, f, &data);
     ULONG used = 0;
@@ -579,7 +597,7 @@ static NTSTATUS NTAPI UdfFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP I
                 status = STATUS_BUFFER_TOO_SMALL_IO;
                 break;
             }
-            UDF_FCB child = {};
+            UDF_FCB child = {0};
             child.IcbBlock = e.Icb;
             st = UdfLoadFileEntry(v, &child);
             if (!NT_SUCCESS(st)) {
@@ -587,7 +605,7 @@ static NTSTATUS NTAPI UdfFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP I
                 break;
             }
             ccb->NextOffset = next;
-            auto p = (PUCHAR)Irp->UserBuffer;
+            PUCHAR p = (PUCHAR)Irp->UserBuffer;
             memset(p, 0, 0x40);
             *(PULONG)(p + 4) = at;
             for (int i = 0; i < 4; i++)
@@ -605,7 +623,7 @@ static NTSTATUS NTAPI UdfFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP I
         if (data)
             ExFreePool(data);
     }
-    core::SignalEvent(&v->Lock);
+    SignalEvent(&v->Lock);
     if (status == (NTSTATUS)0x80000006 && first)
         status = (NTSTATUS)0xC000000F; // STATUS_NO_SUCH_FILE
     return UdfComplete(Irp, status, used);
@@ -614,12 +632,12 @@ static NTSTATUS NTAPI UdfFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP I
 static NTSTATUS NTAPI UdfFsdQueryVolume(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UDF_VOLUME *v = UdfVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
-    auto out = (PULONG)Irp->UserBuffer;
+    PULONG out = (PULONG)Irp->UserBuffer;
     ULONG len = s->Parameters.QueryVolume.Length;
     switch (s->Parameters.QueryVolume.FsInformationClass) {
     case FileFsSizeInformation:
         if (len < 24)
-            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         out[0] = v->PartitionLength;
         out[1] = 0;
         out[2] = out[3] = 0;
@@ -628,13 +646,13 @@ static NTSTATUS NTAPI UdfFsdQueryVolume(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         return UdfComplete(Irp, STATUS_SUCCESS, 24);
     case FileFsDeviceInformation:
         if (len < 8)
-            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         out[0] = FILE_DEVICE_CD_ROM;
         out[1] = 1; // FILE_REMOVABLE_MEDIA
         return UdfComplete(Irp, STATUS_SUCCESS, 8);
     case FileFsAttributeInformation:
         if (len < 15)
-            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         out[0] = 0x80000;
         out[1] = 255;
         out[2] = 3; // FILE_READ_ONLY_VOLUME
@@ -642,11 +660,11 @@ static NTSTATUS NTAPI UdfFsdQueryVolume(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         return UdfComplete(Irp, STATUS_SUCCESS, 15);
     case FileFsVolumeInformation:
         if (len < 18)
-            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return UdfComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         memset(out, 0, 18);
         return UdfComplete(Irp, STATUS_SUCCESS, 18);
     default:
-        return UdfComplete(Irp, STATUS_INVALID_PARAMETER);
+        return UdfComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     }
 }
 
@@ -655,15 +673,15 @@ static NTSTATUS NTAPI UdfFsdPassDown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return IofCallDriver(UdfVolume(DeviceObject)->TargetDevice, Irp);
 }
 
-static NTSTATUS NTAPI UdfFsdSuccess(PDEVICE_OBJECT, PIRP Irp) {
-    return UdfComplete(Irp, STATUS_SUCCESS);
+static NTSTATUS NTAPI UdfFsdSuccess(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    return UdfComplete(Irp, STATUS_SUCCESS, 0);
 }
 
 static NTSTATUS NTAPI UdfDismountVolume(PDEVICE_OBJECT DeviceObject) {
     UDF_VOLUME *v = UdfVolume(DeviceObject);
     KIRQL old = KeRaiseIrqlToDpcLevel();
     if (v->TargetDevice->MountedOrSelfDevice == DeviceObject)
-        v->TargetDevice->MountedOrSelfDevice = nullptr;
+        v->TargetDevice->MountedOrSelfDevice = NULL;
     KfLowerIrql(old);
     IoDeleteDevice(DeviceObject);
     return STATUS_SUCCESS;
@@ -678,22 +696,21 @@ static void NTAPI UdfDeleteVolume(PDEVICE_OBJECT DeviceObject) {
 }
 
 DRIVER_OBJECT UdfDriverObject = {
-    nullptr,
+    NULL,
     UdfDeleteVolume,
     UdfDismountVolume,
     {UdfFsdCreate, UdfFsdClose, UdfFsdRead, IoInvalidDeviceRequest, UdfFsdQueryInformation, UdfFsdSetInformation, UdfFsdSuccess, UdfFsdQueryVolume,
-     UdfFsdDirectoryControl, io::DismountOnlyFsControl, UdfFsdPassDown, IoInvalidDeviceRequest, IoInvalidDeviceRequest, UdfFsdSuccess}};
+     UdfFsdDirectoryControl, DismountOnlyFsControl, UdfFsdPassDown, IoInvalidDeviceRequest, IoInvalidDeviceRequest, UdfFsdSuccess}};
 
 // --- Mount (spec/stock/04d §1)
 
 static const UCHAR UdfCs0[] = "\0OSTA Compressed Unicode"; // charspec: type 0 + name, zero-padded to 64
-volatile ULONG UdfMountStage, UdfMountStatus;                // diagnostics: how far the last mount attempt got
+volatile ULONG UdfMountStage, UdfMountStatus;              // diagnostics: how far the last mount attempt got
 
 static const struct {
     char Id[6];
     UCHAR Code;
-} UdfVrsIds[] = {{"BEA01", 1}, {"TEA01", 2}, {"CDROM", 3}, {"CD001", 4}, {"NSR01", 7},
-                 {"NSR02", 8}, {"CDW01", 5}, {"CDW02", 6}, {"BOOT2", 9}};
+} UdfVrsIds[] = {{"BEA01", 1}, {"TEA01", 2}, {"CDROM", 3}, {"CD001", 4}, {"NSR01", 7}, {"NSR02", 8}, {"CDW01", 5}, {"CDW02", 6}, {"BOOT2", 9}};
 
 // Volume recognition from sector 16: ISO 9660 descriptors may come first, then BEA01 ... NSR02.
 static NTSTATUS UdfRecognize(PDEVICE_OBJECT target, ULONG sectors, PUCHAR b) {
@@ -703,9 +720,9 @@ static NTSTATUS UdfRecognize(PDEVICE_OBJECT target, ULONG sectors, PUCHAR b) {
         if (!NT_SUCCESS(status))
             return status;
         UCHAR code = 0;
-        for (auto &id : UdfVrsIds) {
-            if (memcmp(b + 1, id.Id, 5) == 0)
-                code = id.Code;
+        for (ULONG i = 0; i < sizeof(UdfVrsIds) / sizeof(UdfVrsIds[0]); i++) {
+            if (memcmp(b + 1, UdfVrsIds[i].Id, 5) == 0)
+                code = UdfVrsIds[i].Code;
         }
         if (!code)
             return STATUS_UNRECOGNIZED_VOLUME;
@@ -821,13 +838,13 @@ static NTSTATUS UdfFindRoot(PDEVICE_OBJECT target, ULONG partStart, ULONG partLe
 
 NTSTATUS UdfMountVolume(PDEVICE_OBJECT TargetDevice) {
     DISK_GEOMETRY g;
-    NTSTATUS status = IoSynchronousDeviceIoControlRequest(0x2404C, TargetDevice, nullptr, 0, &g, sizeof(g), nullptr, FALSE);
+    NTSTATUS status = IoSynchronousDeviceIoControlRequest(0x2404C, TargetDevice, NULL, 0, &g, sizeof(g), NULL, FALSE);
     if (!NT_SUCCESS(status))
         return status;
-    auto b = (PUCHAR)ExAllocatePoolWithTag(UDF_BLOCK, 'bfdU');
+    PUCHAR b = (PUCHAR)ExAllocatePoolWithTag(UDF_BLOCK, 'bfdU');
     if (!b)
         return STATUS_INSUFFICIENT_RESOURCES;
-    ULONG sectors = (ULONG)g.Cylinders.QuadPart, partStart = 0, partLength = 0, fsd[4] = {}, root = 0;
+    ULONG sectors = (ULONG)g.Cylinders.QuadPart, partStart = 0, partLength = 0, fsd[4] = {0}, root = 0;
     if (NT_SUCCESS(status))
         UdfMountStage = 1;
     status = UdfRecognize(TargetDevice, sectors, b);
@@ -846,9 +863,9 @@ NTSTATUS UdfMountVolume(PDEVICE_OBJECT TargetDevice) {
     if (NT_SUCCESS(status))
         status = UdfFindRoot(TargetDevice, partStart, partLength, fsd, b, &root);
     UdfMountStatus = status;
-    PDEVICE_OBJECT dev = nullptr;
+    PDEVICE_OBJECT dev = NULL;
     if (NT_SUCCESS(status))
-        status = IoCreateDevice(&UdfDriverObject, sizeof(UDF_VOLUME), nullptr, 8, FALSE, &dev);
+        status = IoCreateDevice(&UdfDriverObject, sizeof(UDF_VOLUME), NULL, 8, FALSE, &dev);
     if (!NT_SUCCESS(status)) {
         ExFreePool(b);
         return status == STATUS_DISK_CORRUPT ? STATUS_UNRECOGNIZED_VOLUME : status;
@@ -873,5 +890,6 @@ NTSTATUS UdfMountVolume(PDEVICE_OBJECT TargetDevice) {
     return STATUS_SUCCESS;
 }
 
-} // namespace xk::filesystems
+#pragma code_seg()
+#pragma const_seg()
 #endif // !H720_BESPOKE
