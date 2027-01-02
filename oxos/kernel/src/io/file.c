@@ -4,6 +4,7 @@
 #include <core/core.h>
 #include <runtime/runtime.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 
 // Carried through the object manager from IoCreateFile to ParseDevice.
 typedef struct _OPEN_PACKET {
@@ -335,9 +336,10 @@ static NTSTATUS LogFailedOpen(NTSTATUS Status, POBJECT_ATTRIBUTES ObjectAttribut
 
 XBAPI NTSTATUS NTAPI NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock,
                                   PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions) {
+    KPROF_ENTER(KPROF_SLOT_NT_CREATE_FILE);
     NTSTATUS status = IoCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
                                    CreateOptions, 0);
-    return LogFailedOpen(status, ObjectAttributes, CreateDisposition, CreateOptions);
+    KPROF_RETURN(KPROF_SLOT_NT_CREATE_FILE, LogFailedOpen(status, ObjectAttributes, CreateDisposition, CreateOptions));
 }
 
 XBAPI NTSTATUS NTAPI NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock,
@@ -483,7 +485,8 @@ static NTSTATUS ReadWrite(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRo
 
 XBAPI NTSTATUS NTAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                                 ULONG Length, PLARGE_INTEGER ByteOffset) {
-    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, NULL, IRP_MJ_READ);
+    KPROF_ENTER(KPROF_SLOT_NT_READ_FILE);
+    KPROF_RETURN(KPROF_SLOT_NT_READ_FILE, ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, NULL, IRP_MJ_READ));
 }
 
 XBAPI NTSTATUS NTAPI NtWriteFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,

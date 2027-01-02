@@ -3,6 +3,7 @@
 // (spec/oxos_internal/04_lba48.md).
 #include <storage/storage.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
 #include <runtime/runtime.h>
@@ -478,6 +479,7 @@ static bool H720SetUdma(UCHAR Mode, bool *Worked);
 
 // Program the next chunk of the current IRP (DISPATCH_LEVEL).
 static void DiskStartTransfer(PIRP Irp) {
+    KPROF_ENTER(KPROF_SLOT_IDE_START_XFER);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     ULONG chunk = s->Parameters.Read.Length < IDE_MAX_TRANSFER ? s->Parameters.Read.Length : IDE_MAX_TRANSFER;
     ULONGLONG lba = (ULONGLONG)s->Parameters.Read.ByteOffset.QuadPart;
@@ -488,6 +490,7 @@ static void DiskStartTransfer(PIRP Irp) {
 #if H720_PROBE1
     if (read && ReadsHeld) { // SettleDisk is between its wait and its flush: nothing may start on the bus
         DiskCompleteIrp(Irp, STATUS_IO_DEVICE_ERROR);
+        KPROF_EXIT(KPROF_SLOT_IDE_START_XFER);
         return;
     }
     // The last word before a write reaches the disk: its absolute sectors lie completely in a place the level allows (disk_write_guard.h), whatever the
@@ -496,6 +499,7 @@ static void DiskStartTransfer(PIRP Irp) {
         if (WritesHeld || !HostProofDone || !WriteSectorsAllowed(H720Stats.WritesOn, lba, count, WriteProven, H720Game.GamePart)) {
             RefuseWrite(DiskExtension(s->DeviceObject)->PartitionInformation.PartitionNumber, lba, WritesHeld ? 5 : !HostProofDone ? 6 : H720Stats.WritesOn ? 4 : 1);
             DiskCompleteIrp(Irp, (NTSTATUS)0xC00000A2); // STATUS_MEDIA_WRITE_PROTECTED
+            KPROF_EXIT(KPROF_SLOT_IDE_START_XFER);
             return;
         }
         H720Stats.WroteDisk = 1; // the drive may now hold data in its write cache (SettleDisk flushes it)
@@ -527,11 +531,13 @@ static void DiskStartTransfer(PIRP Irp) {
     if (!ready) {
         KfLowerIrql(old);
         StartIdeReset(false);
+        KPROF_EXIT(KPROF_SLOT_IDE_START_XFER);
         return;
     }
     if (!ProgramIdeDma(s->Parameters.Read.CacheBuffer, chunk)) {
         KfLowerIrql(old);
         DiskCompleteIrp(Irp, STATUS_IO_DEVICE_ERROR);
+        KPROF_EXIT(KPROF_SLOT_IDE_START_XFER);
         return;
     }
     if (ext) { // each register takes the high byte first, then the low byte
@@ -562,6 +568,7 @@ static void DiskStartTransfer(PIRP Irp) {
     outb(IDE_BM_COMMAND, read ? 0x09 : 0x01);
     XK_MARK("mark: disk DMA started");
     KfLowerIrql(old);
+    KPROF_EXIT(KPROF_SLOT_IDE_START_XFER);
 }
 
 static void NTAPI DiskFinishIo(void) {

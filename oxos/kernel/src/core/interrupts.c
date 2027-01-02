@@ -6,6 +6,7 @@
 #include <core/core.h>
 #include <core/scheduler.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
 #include <io/io.h>
@@ -55,11 +56,14 @@ XBAPI KIRQL NTAPI KeGetCurrentIrql(void) {
 }
 
 XBAPI KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql) {
+    KPROF_ENTER(KPROF_SLOT_KF_RAISE_IRQL);
     KIRQL old = KiPcr.Irql;
     // Never lower (NT's rule; checked builds bug-check): the boot runs at HIGH_LEVEL, and the IDE driver's "raise to the channel IRQL" would otherwise drop to
     // 12 for a whole device probe, with the PIC mask and the IRQL apart.
-    if (NewIrql < old)
+    if (NewIrql < old) {
+        KPROF_EXIT(KPROF_SLOT_KF_RAISE_IRQL);
         return old;
+    }
     if (NewIrql > DISPATCH_LEVEL) {
         ULONG flags = save_flags_cli();
         KiPcr.Irql = NewIrql;
@@ -68,10 +72,12 @@ XBAPI KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql) {
     } else {
         KiPcr.Irql = NewIrql;
     }
+    KPROF_EXIT(KPROF_SLOT_KF_RAISE_IRQL);
     return old;
 }
 
 XBAPI void FASTCALL KfLowerIrql(KIRQL NewIrql) {
+    KPROF_ENTER(KPROF_SLOT_KF_LOWER_IRQL);
     ULONG flags = save_flags_cli();
     KIRQL old = KiPcr.Irql;
     KiPcr.Irql = NewIrql;
@@ -80,6 +86,7 @@ XBAPI void FASTCALL KfLowerIrql(KIRQL NewIrql) {
     if (PendingSoftwareInterrupts)
         DeliverSoftwareInterrupts(); /* cli-bounded: stock OXOS SWI dispatch */
     restore_flags(flags);
+    KPROF_EXIT(KPROF_SLOT_KF_LOWER_IRQL);
 }
 
 XBAPI KIRQL NTAPI KeRaiseIrqlToDpcLevel(void) {
@@ -295,7 +302,9 @@ XBAPI void KiDispatchHardwareInterrupt(ULONG irq) {
         PKINTERRUPT obj = InterruptObjects[irq];
         if (obj) {
             obj->ServiceCount++;
+            KPROF_ENTER_IF(irq == 3u);
             XK_CALL_TITLE_2(obj->ServiceRoutine, obj, obj->ServiceContext);
+            KPROF_EXIT_IF(irq == 3u, KPROF_SLOT_NV2A_ISR);
         }
     }
     cli(); /* cli-bounded: IRQ trap-exit cli; entry.S restores EFlags.IF via iretd */

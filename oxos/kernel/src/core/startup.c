@@ -7,6 +7,7 @@
 #include <hardware/chipset/chipset.h>
 #include <hardware/video/video.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <memory/memory.h>
 #include <storage/storage.h>
 #include <runtime/runtime.h>
@@ -87,6 +88,7 @@ XBAPI void KiSystemStartup(ULONG arg0, const UCHAR *bootKeys, ULONG handOverReco
     BootStep(STEP_PROCESSOR);
     KiBootStep("processor");
     InitializeProcessor();
+    KPROF_INIT();
 
     // As the reference (KfLowerIrql(1) at 0x8001C838, before its executive init): the start-up runs at APC_LEVEL, and with interrupts enabled from the PIC
     // set-up on, so the clock, timers and DPCs run while the drivers start. (The PIC is not set up yet: only the IRQL value changes here;

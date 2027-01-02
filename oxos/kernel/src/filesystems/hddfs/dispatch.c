@@ -2,6 +2,7 @@
 // FATX: IRP dispatch — create, cleanup/close, read/write, information, directory and volume queries (spec/stock/04b).
 #include <filesystems/hddfs/hddfs.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <hardware/ide/ide.h>
 #include <hardware/ide/disk_stats.h>
 #include <filesystems/hddfs/read_plan.h>
@@ -526,6 +527,7 @@ static void HDDFSLogRead(HDDFS_FCB *f, ULONGLONG offset, ULONG length, NTSTATUS 
 #endif
 
 static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    KPROF_ENTER(KPROF_SLOT_HDDFS_RW);
     HDDFS_VOLUME *v = HDDFSVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
@@ -535,21 +537,21 @@ static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     LARGE_INTEGER offset = s->Parameters.Read.ByteOffset;
     PUCHAR buffer = (PUCHAR)Irp->UserBuffer;
     if (!f || (f->Flags & FCB_DIRECTORY))
-        return HDDFSComplete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+        KPROF_RETURN(KPROF_SLOT_HDDFS_RW, HDDFSComplete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0));
     if (f->Flags & FCB_VOLUME) {
         // Raw access to the partition through a volume handle: pass down unchanged (exFAT: a folder partition has no sectors of its own, see
         // EXFATVolumeTransfer).
         if (v->IsEXFAT)
-            return EXFATVolumeTransfer(v, Irp);
+            KPROF_RETURN(KPROF_SLOT_HDDFS_RW, EXFATVolumeTransfer(v, Irp));
         IoCopyCurrentIrpStackLocationToNext(Irp);
-        return IofCallDriver(v->TargetDevice, Irp);
+        KPROF_RETURN(KPROF_SLOT_HDDFS_RW, IofCallDriver(v->TargetDevice, Irp));
     }
     // Non-cached and scatter/gather transfers must be sector-aligned (offset and requested length). For reads the reference checks this only after the
     // end-of-file test: a read at the end of a file whose size is not whole sectors reports STATUS_END_OF_FILE, not an invalid parameter (the stock dashboard
     // reads files that way).
     bool unaligned = ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) || Irp->SegmentArray) && ((offset.LowPart | length) & (v->SectorSize - 1));
     if (write && unaligned)
-        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER, 0);
+        KPROF_RETURN(KPROF_SLOT_HDDFS_RW, HDDFSComplete(Irp, STATUS_INVALID_PARAMETER, 0));
     // The reference pends exactly one kind of transfer (spec/stock/04b, asynchronous completion): a non-cached one on an asynchronous file object (no
     // FO_SYNCHRONOUS_IO) that reaches the disk: length above 0, sector-aligned, a read starting inside the file, a write that does not extend it. It decides
     // before the transfer, so the caller gets STATUS_PENDING whatever the disk then reports, and the result arrives in its I/O status block. Titles depend on
@@ -650,9 +652,10 @@ static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (pend) {
         IoMarkIrpPending(Irp);
         HDDFSComplete(Irp, status, done);
+        KPROF_EXIT(KPROF_SLOT_HDDFS_RW);
         return STATUS_PENDING;
     }
-    return HDDFSComplete(Irp, status, done);
+    KPROF_RETURN(KPROF_SLOT_HDDFS_RW, HDDFSComplete(Irp, status, done));
 }
 
 // --- Information
