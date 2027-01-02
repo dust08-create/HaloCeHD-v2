@@ -364,13 +364,53 @@ type KernelBankResult struct {
 	Reason          string
 }
 
+// CanonicalKernelCategories lists the exact 5 required unique kernel benchmark categories.
+var CanonicalKernelCategories = []string{
+	"alloc_mm",
+	"bulk_mem",
+	"hw_loader",
+	"sched_sync",
+	"storage_fs_cci",
+}
+
+// ValidateKernelCategories enforces that all 5 canonical kernel benchmark categories are present exactly once.
+func ValidateKernelCategories(cats []KernelCategorySample) error {
+	if len(cats) == 0 {
+		return fmt.Errorf("no kernel categories measured")
+	}
+	allowed := make(map[string]bool, len(CanonicalKernelCategories))
+	for _, c := range CanonicalKernelCategories {
+		allowed[c] = true
+	}
+	seen := make(map[string]bool, len(cats))
+	for _, cat := range cats {
+		if !allowed[cat.Category] {
+			return fmt.Errorf("unknown kernel category %q", cat.Category)
+		}
+		if seen[cat.Category] {
+			return fmt.Errorf("duplicate kernel category %q", cat.Category)
+		}
+		seen[cat.Category] = true
+	}
+	var missing []string
+	for _, req := range CanonicalKernelCategories {
+		if !seen[req] {
+			missing = append(missing, req)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("incomplete kernel categories: missing %s", strings.Join(missing, ","))
+	}
+	return nil
+}
+
 // JudgeKernelBank settles the isolated OXOS kernel exchange-rate bank.
 func JudgeKernelBank(in KernelBankInput) KernelBankResult {
 	r := KernelBankResult{Key: KernelBankKey, NewBank: in.BankPts}
-	if len(in.Categories) == 0 && !in.Waived {
+	if err := ValidateKernelCategories(in.Categories); err != nil && !in.Waived {
 		r.Verdict = "FAIL"
 		r.Fee = settleFee(in.BugIssue, in.Waived)
-		r.Reason = "no kernel categories measured"
+		r.Reason = err.Error()
 		return r
 	}
 

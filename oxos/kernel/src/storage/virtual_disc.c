@@ -112,8 +112,9 @@ static NTSTATUS VdReadFile(HANDLE File, ULONGLONG Offset, PVOID Buffer, ULONG Le
 
 // --- LZ4 blocks (CCI)
 
-static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
-    KPROF_ENTER(KPROF_SLOT_CCI_LZ4);
+// Shared single-source LZ4 block decoder used by both production .xkf_vdv Lz4Decode()
+// and dev-only resident XkLz4DecodeBench() (zero duplicated decoder logic).
+static inline bool Lz4DecodeCore(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
     ULONG ip = 0, op = 0;
     while (ip < srcLen) {
         UCHAR token = src[ip++];
@@ -121,45 +122,35 @@ static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) 
         if (n == 15) {
             UCHAR b;
             do {
-                if (ip >= srcLen) {
-                    KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+                if (ip >= srcLen)
                     return false;
-                }
                 b = src[ip++];
                 n += b;
             } while (b == 255);
         }
-        if (n > srcLen - ip || n > dstLen - op) {
-            KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+        if (n > srcLen - ip || n > dstLen - op)
             return false;
-        }
         memcpy(dst + op, src + ip, n);
         ip += n;
         op += n;
         if (ip == srcLen) // the last sequence has literals only
             break;
-        if (srcLen - ip < 2) {
-            KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+        if (srcLen - ip < 2)
             return false;
-        }
-        ULONG distance = src[ip] | (ULONG)src[ip + 1] << 8;
+        ULONG distance = src[ip] | ((ULONG)src[ip + 1] << 8);
         ip += 2;
         n = (token & 15) + 4;
         if ((token & 15) == 15) {
             UCHAR b;
             do {
-                if (ip >= srcLen) {
-                    KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+                if (ip >= srcLen)
                     return false;
-                }
                 b = src[ip++];
                 n += b;
             } while (b == 255);
         }
-        if (!distance || distance > op || n > dstLen - op) {
-            KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+        if (!distance || distance > op || n > dstLen - op)
             return false;
-        }
         ULONG end = op + n;
         if (distance >= 4) // a 4-byte chunk never overlaps its source, and later chunks read what earlier ones wrote
             while (end - op >= 4) {
@@ -171,8 +162,14 @@ static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) 
             op++;
         }
     }
-    KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
     return op == dstLen;
+}
+
+static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
+    KPROF_ENTER(KPROF_SLOT_CCI_LZ4);
+    bool ok = Lz4DecodeCore(src, srcLen, dst, dstLen);
+    KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+    return ok;
 }
 
 // The stored offset of CCI block `Block` (and the next) of a part: index entries x 4, through the cached window.
@@ -746,55 +743,8 @@ void RestoreVirtualDiscMounts(void) {
 }
 
 #if H720_KPROF
-// Resident -O2 copy of the CCI LZ4 decoder for kbench (safe even after .xkf_vdv pages are reclaimed on HDD boots).
+// Resident wrapper around the single shared Lz4DecodeCore() for kbench (safe even after .xkf_vdv pages are reclaimed on HDD boots).
 int XkLz4DecodeBench(const uint8_t *src, uint32_t srcLen, uint8_t *dst, uint32_t dstLen) {
-    ULONG ip = 0, op = 0;
-    while (ip < srcLen) {
-        UCHAR token = src[ip++];
-        ULONG n = token >> 4;
-        if (n == 15) {
-            UCHAR b;
-            do {
-                if (ip >= srcLen)
-                    return 0;
-                b = src[ip++];
-                n += b;
-            } while (b == 255);
-        }
-        if (n > srcLen - ip || n > dstLen - op)
-            return 0;
-        memcpy(dst + op, src + ip, n);
-        ip += n;
-        op += n;
-        if (ip == srcLen)
-            break;
-        if (srcLen - ip < 2)
-            return 0;
-        ULONG distance = src[ip] | ((ULONG)src[ip + 1] << 8);
-        ip += 2;
-        n = (token & 15) + 4;
-        if ((token & 15) == 15) {
-            UCHAR b;
-            do {
-                if (ip >= srcLen)
-                    return 0;
-                b = src[ip++];
-                n += b;
-            } while (b == 255);
-        }
-        if (!distance || distance > op || n > dstLen - op)
-            return 0;
-        ULONG end = op + n;
-        if (distance >= 4)
-            while (end - op >= 4) {
-                __builtin_memcpy(dst + op, dst + op - distance, 4);
-                op += 4;
-            }
-        while (op < end) {
-            dst[op] = dst[op - distance];
-            op++;
-        }
-    }
-    return op == dstLen ? 1 : 0;
+    return Lz4DecodeCore(src, srcLen, dst, dstLen) ? 1 : 0;
 }
 #endif

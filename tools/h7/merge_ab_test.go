@@ -264,19 +264,36 @@ func TestJudgeAndSettleKernelBank(t *testing.T) {
 	}
 	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) { return nil, nil }
 
-	// 3. Stale/mismatched BaseSHA or non-ab Mode must be rejected fail-closed.
+	// 3. Stale/mismatched BaseSHA, non-ab Mode, partial categories, or duplicate categories must be rejected fail-closed.
 	validKR := kernelReceipt{
 		OK: true, Mode: "ab", BaseSHA: mb, HeadSHA: head,
 		BaseKeptBytes: 151552, HeadKeptBytes: 147456, // -4096 B = +100 size pts
 		Categories: []KernelCategoryStamp{
 			{Category: "bulk_mem", BaseCyc: 1000, HeadCyc: 980, DeltaBps: 200, NoiseBps: 15},
+			{Category: "alloc_mm", BaseCyc: 800, HeadCyc: 790, DeltaBps: 150, NoiseBps: 10},
 			{Category: "sched_sync", BaseCyc: 500, HeadCyc: 495, DeltaBps: 100, NoiseBps: 10},
-		}, // mean perf = (200 + 100) / 2 = +150 pts; total net = +250 pts; fee 100 -> bank +150 (50 -> 200)
+			{Category: "storage_fs_cci", BaseCyc: 2000, HeadCyc: 1970, DeltaBps: 150, NoiseBps: 15},
+			{Category: "hw_loader", BaseCyc: 600, HeadCyc: 591, DeltaBps: 150, NoiseBps: 10},
+		}, // mean perf = (200+150+100+150+150)/5 = +150 pts; total net = +250 pts; fee 100 -> bank +150 (50 -> 200)
 		ChangedBranches: 20, HitBranches: 20, BranchCovBps: 10000,
 	}
 	writeKR := func(kr kernelReceipt) {
 		b, _ := json.Marshal(kr)
 		_ = os.WriteFile(filepath.Join(state, "receipts", "kernel_ab_"+short(head)+".json"), b, 0o644)
+	}
+
+	partialKR := validKR
+	partialKR.Categories = validKR.Categories[:2]
+	writeKR(partialKR)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("partial-category kernel receipt must fail closed")
+	}
+
+	dupKR := validKR
+	dupKR.Categories = append(append([]KernelCategoryStamp{}, validKR.Categories...), KernelCategoryStamp{Category: "bulk_mem", DeltaBps: 900, NoiseBps: 10})
+	writeKR(dupKR)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("duplicate-category kernel receipt must fail closed")
 	}
 
 	badBase := validKR
@@ -339,7 +356,16 @@ func TestJudgeAndSettleKernelBank(t *testing.T) {
 		t.Fatalf("dev-only kernel.tsv change should trigger neither bank: why=%q hw=%v kb=%v", why, repPinDev.HWBank, repPinDev.KernelBank)
 	}
 
-	// 6. Mixed PR touching src/ game code AND oxos/ MUST require BOTH hw/bank and kernel/bank.
+	// 6. Kernel PR also touching dev-only src/dev/* (0 B in release) must STILL require kernel/bank ONLY (NOT hw/bank).
+	kernelPlusDevGit := func(_ string, _ ...string) (string, error) {
+		return "oxos/kernel/src/diagnostics/kprof.c\nsrc/recipe/kernel.tsv\nsrc/dev/kprof_dev.c\n", nil
+	}
+	repKDev := &Report{ReleaseChanged: true, MergeBase: mb, Head: head}
+	if why := judgeMergeBanks(context.Background(), kernelPlusDevGit, ".", "9", "origin/main", head, repKDev, false); why != "" || repKDev.KernelBank == nil || repKDev.HWBank != nil {
+		t.Fatalf("oxos/+kernel.tsv+src/dev/ PR should trigger kernel/bank only (not hw/bank): why=%q hw=%v kb=%v", why, repKDev.HWBank, repKDev.KernelBank)
+	}
+
+	// 7. Mixed PR touching release src/ game code AND oxos/ MUST require BOTH hw/bank and kernel/bank.
 	mixedGit := func(_ string, _ ...string) (string, error) {
 		return "src/core/entry.c\noxos/kernel/src/core/sched.c\n", nil
 	}

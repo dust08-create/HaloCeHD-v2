@@ -483,6 +483,15 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 		if catMask&(1<<0) != 0 {
 			items = append(items, KBenchItem{CatId: 0, Flags: kbenchItemOK, Name: "memcpy_64k", Iters: 64, BytesPerOp: 65536, TotalCyc: 64 * mul * 1000, MinCyc: uint32(mul * 980), MaxCyc: uint32(mul * 1020), Pmc0: 64 * mul * 800, Pmc1: 640})
 		}
+		if catMask&(1<<1) != 0 {
+			items = append(items, KBenchItem{CatId: 1, Flags: kbenchItemOK, Name: "pool_4kb", Iters: 128, BytesPerOp: 4096, TotalCyc: 128 * mul * 20, MinCyc: uint32(mul * 18), MaxCyc: uint32(mul * 22), Pmc0: 128 * mul * 15, Pmc1: 32})
+		}
+		if catMask&(1<<2) != 0 {
+			items = append(items, KBenchItem{CatId: 2, Flags: kbenchItemOK, Name: "event_set_wait", Iters: 512, TotalCyc: 512 * mul * 5, MinCyc: uint32(mul * 4), MaxCyc: uint32(mul * 6), Pmc0: 512 * mul * 4, Pmc1: 16})
+		}
+		if catMask&(1<<3) != 0 {
+			items = append(items, KBenchItem{CatId: 3, Flags: kbenchItemOK, Name: "cci_lz4_64kb", Iters: 16, BytesPerOp: 65536, TotalCyc: 16 * mul * 1500, MinCyc: uint32(mul * 1450), MaxCyc: uint32(mul * 1550), Pmc0: 16 * mul * 1800, Pmc1: 16})
+		}
 		if catMask&(1<<4) != 0 {
 			items = append(items, KBenchItem{CatId: 4, Flags: kbenchItemOK, Name: "qpc_read", Iters: 1000, TotalCyc: 1000 * mul, MinCyc: uint32(mul), MaxCyc: uint32(mul), Pmc0: 1000 * mul, Pmc1: 10})
 		}
@@ -540,7 +549,7 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 	baseFile := locFile(t, "tbase.xbe", []byte("base-xbe"))
 	headFile := locFile(t, "thead.xbe", []byte("head-xbe"))
 
-	code, out, errs = e.run("kbench", "--cats", "bulk_mem,hw_loader", "--samples", "2",
+	code, out, errs = e.run("kbench", "--cats", "all", "--samples", "2",
 		"--base", baseFile, "--head", headFile,
 		"--base-kept-bytes", "151552", "--head-kept-bytes", "147456",
 		"--base-sha", "1111111122222222", "--head-sha", "abcdef1234567890",
@@ -552,7 +561,7 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 		t.Fatalf("expected ABBA boot order, got %v", boots)
 	}
 	var ab KBenchABReceipt
-	if err := json.Unmarshal([]byte(out), &ab); err != nil || !ab.OK || ab.Mode != "ab" || ab.Bank.Verdict != "PASS" || len(ab.Categories) != 2 {
+	if err := json.Unmarshal([]byte(out), &ab); err != nil || !ab.OK || ab.Mode != "ab" || ab.Bank.Verdict != "PASS" || len(ab.Categories) != 5 {
 		t.Fatalf("unexpected AB json: %+v (err=%v)\n%s", ab, err, out)
 	}
 	wantReceipt := filepath.Join(state, "receipts", "kernel_ab_abcdef12.json")
@@ -565,7 +574,7 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 
 	// 3. ABBA regression -> kernel/bank FAIL -> exit 1.
 	headFaster = false
-	code, out, _ = e.run("kbench", "--cats", "bulk_mem,hw_loader", "--samples", "1",
+	code, out, _ = e.run("kbench", "--cats", "all", "--samples", "1",
 		"--base", baseFile, "--head", headFile,
 		"--base-kept-bytes", "151552", "--head-kept-bytes", "155648",
 		"--base-sha", "11111111", "--head-sha", "22222222")
@@ -573,13 +582,14 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 		t.Fatalf("expected FAIL kernel/bank (exit 1), got exit %d:\n%s", code, out)
 	}
 
-	// 4. Refusals before touching the console.
+	// 4. Refusals before touching the console (including partial --cats with --save-receipt).
 	beforeRx := e.f.rx.Load()
 	e.warns(2, "unknown kbench category", "kbench", "--cats", "bogus")
 	e.warns(2, "--samples", "kbench", "--samples", "0")
 	e.warns(2, "--pmu", "kbench", "--pmu", "7")
 	e.warns(2, "both --base and --head", "kbench", "--base", baseFile)
 	e.warns(2, "--save-receipt requires A/B", "kbench", "--save-receipt", "--head-sha", "abcdef12")
+	e.warns(2, "--save-receipt requires --cats all", "kbench", "--cats", "bulk_mem,hw_loader", "--base", baseFile, "--head", headFile, "--head-sha", "abcdef12", "--save-receipt")
 	relFile := locFile(t, "trel.xbe", []byte("rel"))
 	e.nm("trel", map[string]uint32{"other": 0x1000})
 	e.warns(2, "no-link", "kbench", "--base", relFile, "--head", relFile)

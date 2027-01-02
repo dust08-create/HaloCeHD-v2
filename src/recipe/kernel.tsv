@@ -1,11 +1,11 @@
 # key	value
 # Pure-C11 3-way split Xbox kernels (-watchdog 0 -kprof 0 release, -watchdog 1 -kprof 0 playtest, -watchdog 1 -kprof 1 dev).
 size	212992
-sha256	325ea3b8b28fc26c033d722999bed9ad885470e68710ad5eff31e9a8e5fc3987
+sha256	931ac80b2ecbe34dc622053fee523268a0ef25e03e95f677497073c449c9f267
 playtest_size	237568
-playtest_sha256	b19526b11e0747d2e67f139c27d858b0b1ba705464d70739aaa3e6cad4ba9539
+playtest_sha256	e0eb8829b36cf61b51ed343758a48720a7ec47d0236391c1d02810ec0dd5c153
 dev_size	262144
-dev_sha256	0fb2fef4352efdb0ea815766c01369ab68518ab40708dbe9cdabfe1273b88329
+dev_sha256	48adba0aa51ae9c272f4321887359175fad173f6dd98c10f806074ecb8df1eae
 source	HaloCeHD-v2 pure-C11 oxos/ 3-way split kernels: release (-watchdog 0 -kprof 0, 37p), playtest (-watchdog 1 -kprof 0, 42p), dev (-watchdog 1 -kprof 1, 49p)
 tree	oxos/
 build	go run ./tools/oxosbuild kernel -src oxos -out DIR -probe1 1 -level2 1 -watchdog 0|1 -kprof 0|1 -version 0.6.9 -stamp "Dec 13 2026 12:00:00"

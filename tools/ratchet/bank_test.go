@@ -272,9 +272,17 @@ func TestToolBankBranchCoverageGateAndValidation(t *testing.T) {
 	}
 }
 
+func allKernelCats(deltaBps, noiseBps int64) []KernelCategorySample {
+	out := make([]KernelCategorySample, len(CanonicalKernelCategories))
+	for i, c := range CanonicalKernelCategories {
+		out[i] = KernelCategorySample{Category: c, DeltaBps: deltaBps, NoiseBps: noiseBps}
+	}
+	return out
+}
+
 func TestKernelBankContinuousSizeMath(t *testing.T) {
 	// 4096 B saved = +100 pts (covers 100 pt fee exactly, 0 B noise band -> no 4 KB cliff).
-	cats := []KernelCategorySample{{Category: "bulk_mem", DeltaBps: 0, NoiseBps: 10}}
+	cats := allKernelCats(0, 10)
 	r := JudgeKernelBank(KernelBankInput{
 		Categories:    cats,
 		BaseKeptBytes: 151552,
@@ -321,17 +329,19 @@ func TestKernelBankContinuousSizeMath(t *testing.T) {
 }
 
 func TestKernelBankPerfNoiseClamped(t *testing.T) {
-	// Category 1: +200 bps > max(50, 2*20=40) -> +200.
-	// Category 2: +45 bps <= 50 floor -> clamped to 0.
-	// Category 3: +100 bps <= 2*60=120 noise -> clamped to 0.
-	// Category 4: +200 bps > max(50, 2*50=100) -> +200.
-	// Mean = (200 + 0 + 0 + 200) / 4 = +100 pts (1.00% suite speedup = +100 pts).
+	// Category 1 (bulk_mem): +250 bps > max(50, 2*20=40) -> +250.
+	// Category 2 (alloc_mm): +45 bps <= 50 floor -> clamped to 0.
+	// Category 3 (sched_sync): +100 bps <= 2*60=120 noise -> clamped to 0.
+	// Category 4 (storage_fs_cci): +250 bps > max(50, 2*50=100) -> +250.
+	// Category 5 (hw_loader): +0 bps -> 0.
+	// Mean = (250 + 0 + 0 + 250 + 0) / 5 = +100 pts (1.00% suite speedup = +100 pts).
 	r := JudgeKernelBank(KernelBankInput{
 		Categories: []KernelCategorySample{
-			{Category: "bulk_mem", DeltaBps: 200, NoiseBps: 20},
+			{Category: "bulk_mem", DeltaBps: 250, NoiseBps: 20},
 			{Category: "alloc_mm", DeltaBps: 45, NoiseBps: 10},
 			{Category: "sched_sync", DeltaBps: 100, NoiseBps: 60},
-			{Category: "storage_fs", DeltaBps: 200, NoiseBps: 50},
+			{Category: "storage_fs_cci", DeltaBps: 250, NoiseBps: 50},
+			{Category: "hw_loader", DeltaBps: 0, NoiseBps: 10},
 		},
 		BaseKeptBytes: 150000,
 		HeadKeptBytes: 150000,
@@ -340,7 +350,7 @@ func TestKernelBankPerfNoiseClamped(t *testing.T) {
 	if r.Verdict != "PASS" || r.PerfPts != 100 || r.NetPts != 100 || r.Fee != 100 || r.BankDelta != 0 {
 		t.Fatalf("unexpected noise-clamped perf result: %+v", r)
 	}
-	if len(r.CategoryPts) != 4 || r.CategoryPts[0] != 200 || r.CategoryPts[1] != 0 || r.CategoryPts[2] != 0 || r.CategoryPts[3] != 200 {
+	if len(r.CategoryPts) != 5 || r.CategoryPts[0] != 250 || r.CategoryPts[1] != 0 || r.CategoryPts[2] != 0 || r.CategoryPts[3] != 250 || r.CategoryPts[4] != 0 {
 		t.Fatalf("unexpected per-category clamped pts: %v", r.CategoryPts)
 	}
 }
@@ -349,7 +359,7 @@ func TestKernelBankSizeVsSpeedTradeoff(t *testing.T) {
 	// Saving 1 page (+4096 B = +100 pts) while regressing >1% perf (-110 bps = -110 pts)
 	// nets -10 pts -> FAILS with 0 bank (even on bug issue, and definitely with 100 pt fee).
 	badTrade := JudgeKernelBank(KernelBankInput{
-		Categories:    []KernelCategorySample{{Category: "bulk_mem", DeltaBps: -110, NoiseBps: 10}},
+		Categories:    allKernelCats(-110, 10),
 		BaseKeptBytes: 151552,
 		HeadKeptBytes: 147456, // +100 size pts
 		BankPts:       0,
@@ -363,7 +373,7 @@ func TestKernelBankSizeVsSpeedTradeoff(t *testing.T) {
 
 	// Same bad trade even with BugIssue=true (0 fee) still fails with 0 bank (-10 < 0).
 	badBug := JudgeKernelBank(KernelBankInput{
-		Categories:    []KernelCategorySample{{Category: "bulk_mem", DeltaBps: -110, NoiseBps: 10}},
+		Categories:    allKernelCats(-110, 10),
 		BaseKeptBytes: 151552,
 		HeadKeptBytes: 147456,
 		BankPts:       0,
@@ -375,7 +385,7 @@ func TestKernelBankSizeVsSpeedTradeoff(t *testing.T) {
 
 	// Spending 1 page (-4096 B = -100 pts) for +3% speedup (+300 pts) -> net +200, fee 100 -> +100 banked.
 	goodTrade := JudgeKernelBank(KernelBankInput{
-		Categories:    []KernelCategorySample{{Category: "bulk_mem", DeltaBps: 300, NoiseBps: 15}},
+		Categories:    allKernelCats(300, 15),
 		BaseKeptBytes: 147456,
 		HeadKeptBytes: 151552, // -100 size pts
 		BankPts:       550,
@@ -386,10 +396,31 @@ func TestKernelBankSizeVsSpeedTradeoff(t *testing.T) {
 }
 
 func TestKernelBankBranchCovWaiveBugAndIsolation(t *testing.T) {
-	// Empty categories fail closed unless waived.
+	// Empty, partial, unknown, and duplicate categories must all fail closed unless waived.
 	empty := JudgeKernelBank(KernelBankInput{BankPts: 600})
 	if empty.Verdict != "FAIL" || !strings.Contains(empty.Reason, "no kernel categories") {
 		t.Fatalf("empty categories must fail closed: %+v", empty)
+	}
+	partial := JudgeKernelBank(KernelBankInput{
+		Categories:    []KernelCategorySample{{Category: "bulk_mem", DeltaBps: 500, NoiseBps: 10}},
+		BaseKeptBytes: 150000, HeadKeptBytes: 150000, BankPts: 600,
+	})
+	if partial.Verdict != "FAIL" || !strings.Contains(partial.Reason, "incomplete kernel categories") {
+		t.Fatalf("partial categories must fail closed: %+v", partial)
+	}
+	dup := JudgeKernelBank(KernelBankInput{
+		Categories: append(allKernelCats(200, 10), KernelCategorySample{Category: "bulk_mem", DeltaBps: 900, NoiseBps: 10}),
+		BaseKeptBytes: 150000, HeadKeptBytes: 150000, BankPts: 600,
+	})
+	if dup.Verdict != "FAIL" || !strings.Contains(dup.Reason, "duplicate kernel category") {
+		t.Fatalf("duplicate category must fail closed: %+v", dup)
+	}
+	unk := JudgeKernelBank(KernelBankInput{
+		Categories: append(allKernelCats(200, 10), KernelCategorySample{Category: "bogus", DeltaBps: 900, NoiseBps: 10}),
+		BaseKeptBytes: 150000, HeadKeptBytes: 150000, BankPts: 600,
+	})
+	if unk.Verdict != "FAIL" || !strings.Contains(unk.Reason, "unknown kernel category") {
+		t.Fatalf("unknown category must fail closed: %+v", unk)
 	}
 	emptyWaived := JudgeKernelBank(KernelBankInput{BankPts: 250, Waived: true})
 	if emptyWaived.Verdict != "PASS" || emptyWaived.Fee != 0 || emptyWaived.NewBank != 250 {
@@ -398,7 +429,7 @@ func TestKernelBankBranchCovWaiveBugAndIsolation(t *testing.T) {
 
 	// <95% changed-branch coverage fails closed even with max bank & huge speedup.
 	in := KernelBankInput{
-		Categories:      []KernelCategorySample{{Category: "sched_sync", DeltaBps: 500, NoiseBps: 10}},
+		Categories:      allKernelCats(500, 10),
 		BaseKeptBytes:   151552,
 		HeadKeptBytes:   147456,
 		BankPts:         600,
@@ -421,7 +452,7 @@ func TestKernelBankBranchCovWaiveBugAndIsolation(t *testing.T) {
 
 	// Bug issue pays 0 fee and draws down kernel/bank only.
 	bug := JudgeKernelBank(KernelBankInput{
-		Categories:    []KernelCategorySample{{Category: "storage_fs", DeltaBps: -80, NoiseBps: 10}},
+		Categories:    allKernelCats(-80, 10),
 		BaseKeptBytes: 150000,
 		HeadKeptBytes: 150000,
 		BankPts:       200,
@@ -438,7 +469,7 @@ func TestKernelBankBranchCovWaiveBugAndIsolation(t *testing.T) {
 	// Rich hw/bank and tools/bank/h7 cannot rescue an empty kernel/bank.
 	vals := map[string]int64{HWBankKey: 600, ToolBankPrefix + "h7": 600, KernelBankKey: 0}
 	kr := JudgeKernelBank(KernelBankInput{
-		Categories:    []KernelCategorySample{{Category: "hw_video", DeltaBps: 0, NoiseBps: 5}},
+		Categories:    allKernelCats(0, 5),
 		BaseKeptBytes: 150000,
 		HeadKeptBytes: 150000,
 		BankPts:       vals[KernelBankKey],

@@ -221,7 +221,6 @@ static NTSTATUS FinishWait(PKTHREAD t, NTSTATUS status, bool unlocked) {
 }
 
 XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout) {
-    KPROF_ENTER(KPROF_SLOT_KE_WAIT_SINGLE);
     if (KiPcr.Irql == PASSIVE_LEVEL)
         WdCheckPassiveIf(0x12u);
     PKTHREAD t = Prcb.CurrentThread;
@@ -229,6 +228,7 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
     KiTimeout timeout;
     KiTimeoutInit(&timeout, Timeout);
     for (;;) {
+        KPROF_ENTER(KPROF_SLOT_KE_WAIT_SINGLE);
         BeginWait(t);
         if (IsSignaledFor(o, t)) {
             WaitSatisfy(o, t);
@@ -243,6 +243,7 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
         // The boot thread is the idle thread until start-up ends and may not block (SwapThread): it polls instead. Every other thread has a higher priority, so
         // the one holding the object (the splash thread's SMBus or EEPROM lock during the drive set-up) runs meanwhile, once the IRQL is down.
         if (t == Prcb.IdleThread && t->WaitIrql < DISPATCH_LEVEL) {
+            KPROF_EXIT(KPROF_SLOT_KE_WAIT_SINGLE);
             KiUnlockDispatcherDatabase(t->WaitIrql);
             KeStallExecutionProcessor(10);
             continue;
@@ -258,10 +259,12 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
         if (remaining && !ArmWaitTimer(t, remaining, &wb))
             KPROF_RETURN(KPROF_SLOT_KE_WAIT_SINGLE, FinishWait(t, STATUS_TIMEOUT, false));
         InsertTailList(&o->WaitListHead, &wb.WaitListEntry);
+        // Exit kprof BEFORE BlockThread so wall-clock sleep and other threads' PMU events never corrupt KeWaitForSingleObj.
+        KPROF_EXIT(KPROF_SLOT_KE_WAIT_SINGLE);
         NTSTATUS status = BlockThread(t, WaitReason, WaitMode, Alertable);
         KfLowerIrql(t->WaitIrql);
         if (status != STATUS_KERNEL_APC)
-            KPROF_RETURN(KPROF_SLOT_KE_WAIT_SINGLE, FinishWait(t, status, true));
+            return FinishWait(t, status, true);
     }
 }
 

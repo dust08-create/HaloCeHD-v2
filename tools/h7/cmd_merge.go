@@ -295,7 +295,8 @@ type kernelReceipt struct {
 func kernelReceiptOK(r *kernelReceipt, base, head string) bool {
 	return r != nil && r.OK && S.EqualFold(r.Mode, "ab") &&
 		shaMatch(r.BaseSHA, base) && shaMatch(r.HeadSHA, head) &&
-		r.BaseKeptBytes > 0 && r.HeadKeptBytes > 0
+		r.BaseKeptBytes > 0 && r.HeadKeptBytes > 0 &&
+		ratchet.ValidateKernelCategories(kernelCategoriesFromReceipt(r)) == nil
 }
 
 func kernelCategoriesFromReceipt(r *kernelReceipt) []ratchet.KernelCategorySample {
@@ -341,6 +342,8 @@ func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string
 		switch {
 		case p == kernelPinFile:
 			kernelPinChanged = true
+		case S.HasPrefix(p, "src/dev/") || S.HasPrefix(p, "src/playtest/"):
+			// Dev/playtest-only modules compile to 0 B in release and never trigger hw/bank.
 		case S.HasPrefix(p, "src/"):
 			srcOtherChanged = true
 		case S.HasPrefix(p, "oxos/"):

@@ -1026,6 +1026,9 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 			if *saveReceipt && !ab {
 				return c.use("--save-receipt requires A/B mode (--base and --head)")
 			}
+			if *saveReceipt && catMask != kbenchCatAllMask {
+				return c.use("--save-receipt requires --cats all (all 5 canonical categories)")
+			}
 			*headSHA = benchSHA(*headSHA)
 			if ab && *baseSHA == "" {
 				*baseSHA = kbenchGitBaseSHA()
@@ -1121,8 +1124,22 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 					BugIssue:      bug,
 				})
 
+				allItemsOK := len(baseItems) > 0 && len(headItems) > 0
+				for _, it := range baseItems {
+					if it.Status != "ok" {
+						allItemsOK = false
+						break
+					}
+				}
+				for _, it := range headItems {
+					if it.Status != "ok" {
+						allItemsOK = false
+						break
+					}
+				}
+
 				rec := KBenchABReceipt{
-					OK:            bankRes.Verdict == "PASS",
+					OK:            bankRes.Verdict == "PASS" && allItemsOK,
 					Mode:          "ab",
 					BaseTag:       tags[0],
 					HeadTag:       tags[1],
@@ -1138,7 +1155,13 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 					HeadItems:     headItems,
 				}
 				if *saveReceipt {
-					if p, serr := saveKernelReceipt(*headSHA, rec); serr == nil {
+					if !allItemsOK {
+						rec.OK = false
+						c.Errorf("receipt: refusing to save receipt with failed/skipped benchmark items\n")
+					} else if verr := ratchet.ValidateKernelCategories(kernelBankSamples(cats)); verr != nil {
+						rec.OK = false
+						c.Errorf("receipt: %v\n", verr)
+					} else if p, serr := saveKernelReceipt(*headSHA, rec); serr == nil {
 						rec.ReceiptPath = p
 					} else {
 						rec.OK = false
