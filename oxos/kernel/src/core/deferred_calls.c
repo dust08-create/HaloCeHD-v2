@@ -21,10 +21,10 @@ XBAPI BOOLEAN NTAPI KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID Sys
         Dpc->SystemArgument1 = SystemArgument1;
         Dpc->SystemArgument2 = SystemArgument2;
         Dpc->Inserted = TRUE;
-        InsertTailList(&Prcb.DpcListHead, &Dpc->DpcListEntry);
+        InsertTailList(&Prcb.DpcListHead, &Dpc->DpcListEntry); /* cli-bounded: O(1) inline list insert */
         if (!Prcb.DpcRoutineActive && !Prcb.DpcInterruptRequested) {
             Prcb.DpcInterruptRequested = TRUE;
-            HalRequestSoftwareInterrupt(DISPATCH_LEVEL);
+            HalRequestSoftwareInterrupt(DISPATCH_LEVEL); /* cli-bounded: O(1) SWI flag + sti-enabled dispatch */
         }
     }
     restore_flags(flags);
@@ -35,7 +35,7 @@ XBAPI BOOLEAN NTAPI KeRemoveQueueDpc(PKDPC Dpc) {
     ULONG flags = save_flags_cli();
     BOOLEAN wasInserted = Dpc->Inserted;
     if (wasInserted) {
-        RemoveEntryList(&Dpc->DpcListEntry);
+        RemoveEntryList(&Dpc->DpcListEntry); /* cli-bounded: O(1) inline list unlink */
         Dpc->Inserted = FALSE;
     }
     restore_flags(flags);
@@ -51,7 +51,7 @@ void RetireDpcList(void) {
     Prcb.DpcRoutineActive = TRUE;
     for (;;) {
         cli(); /* cli-bounded: pops one DPC from DpcListHead then re-enables IF */
-        if (IsListEmpty(&Prcb.DpcListHead)) {
+        if (IsListEmpty(&Prcb.DpcListHead)) { /* cli-bounded: O(1) inline list check */
             Prcb.DpcInterruptRequested = FALSE;
             Prcb.DpcRoutineActive = FALSE;
             sti();

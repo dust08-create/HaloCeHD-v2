@@ -178,27 +178,140 @@ static void ApplyPatches(const XBE_SECTION_HEADER *s) {
     }
 }
 
+// --- H7MAP compacted XBE page loader metadata (optional non-preloaded XBE section "H7MAP")
+// Layout: 16-byte header { Magic='H7MP', Version=1, BitmapPages, Flags } + ceil(BitmapPages/8) dead-page bitmap bytes
+// indexed from XBE_BASE (page p covers VA = XBE_BASE + p*0x1000; bit=1 => dead page: zero physical RAM, unmapped P=0).
+#define XK_H7MAP_MAGIC   0x504D3748u /* "H7MP" */
+#define XK_H7MAP_VERSION 1u
+
+typedef struct _XK_H7MAP_HEADER {
+    ULONG Magic;
+    ULONG Version;
+    ULONG BitmapPages;
+    ULONG Flags;
+} XK_H7MAP_HEADER;
+
+static inline bool H7MapPageDead(const UCHAR *bitmap, ULONG bitmapPages, ULONG imagePage) {
+    if (!bitmap || imagePage >= bitmapPages)
+        return false;
+    return (bitmap[imagePage >> 3] & (UCHAR)(1u << (imagePage & 7u))) != 0;
+}
+
+static bool H7MapRangeHasDead(const UCHAR *bitmap, ULONG bitmapPages, ULONG startVa, ULONG size) {
+    if (!bitmap || !size || startVa < XBE_BASE)
+        return false;
+    ULONG p0 = (startVa - XBE_BASE) >> 12;
+    ULONG p1 = ((startVa + size - 1u) - XBE_BASE) >> 12;
+    for (ULONG p = p0; p <= p1 && p < bitmapPages; p++) {
+        if (H7MapPageDead(bitmap, bitmapPages, p))
+            return true;
+    }
+    return false;
+}
+
+static PUCHAR ReadH7MapBitmap(HANDLE file, const XBE_SECTION_HEADER *secs, ULONG count, ULONG sizeOfHeaders, ULONG sizeOfImage, ULONG *outPages) {
+    *outPages = 0;
+    for (ULONG i = 0; i < count; i++) {
+        ULONG nameVa = secs[i].SectionName;
+        if (nameVa < XBE_BASE || nameVa + 6u > XBE_BASE + sizeOfHeaders)
+            continue;
+        const char *name = (const char *)(ULONG_PTR)nameVa;
+        if (name[0] != 'H' || name[1] != '7' || name[2] != 'M' || name[3] != 'A' || name[4] != 'P' || name[5] != 0)
+            continue;
+        if (secs[i].SizeOfRawData < sizeof(XK_H7MAP_HEADER) || secs[i].SizeOfRawData > 0x4000u)
+            return NULL;
+        XK_H7MAP_HEADER hdr;
+        ULONG got = 0;
+        if (!NT_SUCCESS(ReadWholeFile(file, &hdr, sizeof(hdr), secs[i].PointerToRawData, &got)) || got != sizeof(hdr))
+            return NULL;
+        ULONG maxPages = (sizeOfImage + 0xFFFu) >> 12;
+        if (hdr.Magic != XK_H7MAP_MAGIC || hdr.Version != XK_H7MAP_VERSION || !hdr.BitmapPages || hdr.BitmapPages > maxPages)
+            return NULL;
+        ULONG bytes = (hdr.BitmapPages + 7u) >> 3;
+        if (sizeof(hdr) + bytes > secs[i].SizeOfRawData)
+            return NULL;
+        PUCHAR bm = (PUCHAR)ExAllocatePoolWithTag(bytes, 'mP7H');
+        if (!bm)
+            return NULL;
+        if (!NT_SUCCESS(ReadWholeFile(file, bm, bytes, secs[i].PointerToRawData + sizeof(hdr), &got)) || got != bytes) {
+            ExFreePool(bm);
+            return NULL;
+        }
+        *outPages = hdr.BitmapPages;
+        return bm;
+    }
+    return NULL;
+}
+
 // --- Sections (refcounted; neighbouring sections share their head/tail pages)
 
-static NTSTATUS LoadXbeSection(HANDLE file, XBE_SECTION_HEADER *s) {
-    PVOID base = (PVOID)s->VirtualAddress;
-    SIZE_T size = s->VirtualSize;
-    NTSTATUS status = CommitImageMemory(&base, &size);
+static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, const UCHAR *h7map, ULONG h7mapPages) {
+    bool compacted = H7MapRangeHasDead(h7map, h7mapPages, s->VirtualAddress, s->VirtualSize);
+    NTSTATUS status;
+    if (!compacted) {
+        PVOID base = (PVOID)s->VirtualAddress;
+        SIZE_T size = s->VirtualSize;
+        status = CommitImageMemory(&base, &size);
+    } else {
+        ULONG pageStart = s->VirtualAddress & ~0xFFFu;
+        ULONG pageEnd = (s->VirtualAddress + s->VirtualSize + 0xFFFu) & ~0xFFFu;
+        ULONG secPages = (pageEnd - pageStart) >> 12;
+        ULONG bmBytes = (secPages + 7u) >> 3;
+        PUCHAR secBm = (PUCHAR)ExAllocatePoolWithTag(bmBytes ? bmBytes : 1u, 'sP7H');
+        if (!secBm)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        memset(secBm, 0, bmBytes ? bmBytes : 1u);
+        ULONG firstImgPage = (pageStart - XBE_BASE) >> 12;
+        for (ULONG p = 0; p < secPages; p++) {
+            if (H7MapPageDead(h7map, h7mapPages, firstImgPage + p))
+                secBm[p >> 3] |= (UCHAR)(1u << (p & 7u));
+        }
+        status = xk_mm_commit_image_compacted((PVOID)pageStart, pageEnd - pageStart, secBm, secPages);
+        ExFreePool(secBm);
+    }
     XK_MARK("mark: load: section committed");
     if (!NT_SUCCESS(status))
         return status;
     (*s->HeadSharedPageReferenceCount)++;
     (*s->TailSharedPageReferenceCount)++;
-    if (s->SizeOfRawData)
-        status = ReadWholeFile(file, (PVOID)s->VirtualAddress, s->SizeOfRawData, s->PointerToRawData, NULL);
-    XK_MARK("mark: load: section read");
-    if (NT_SUCCESS(status)) {
-        if (s->VirtualSize > s->SizeOfRawData)
-            memset((PUCHAR)s->VirtualAddress + s->SizeOfRawData, 0, s->VirtualSize - s->SizeOfRawData);
-        // The section's digest is not checked: homebrew images carry no valid digests, and like the header signature it is not enforced (policy,
-        // spec/stock/05 §8).
-        ApplyPatches(s);
-        XK_MARK("mark: load: section checked");
+    if (!compacted) {
+        if (s->SizeOfRawData)
+            status = ReadWholeFile(file, (PVOID)s->VirtualAddress, s->SizeOfRawData, s->PointerToRawData, NULL);
+        XK_MARK("mark: load: section read");
+        if (NT_SUCCESS(status)) {
+            if (s->VirtualSize > s->SizeOfRawData)
+                memset((PUCHAR)s->VirtualAddress + s->SizeOfRawData, 0, s->VirtualSize - s->SizeOfRawData);
+            ApplyPatches(s);
+            XK_MARK("mark: load: section checked");
+        }
+    } else {
+        ULONG cur = s->VirtualAddress;
+        ULONG end = s->VirtualAddress + s->VirtualSize;
+        ULONG rawEnd = s->VirtualAddress + s->SizeOfRawData;
+        while (NT_SUCCESS(status) && cur < end) {
+            ULONG pageVa = cur & ~0xFFFu;
+            ULONG nextVa = pageVa + 0x1000u;
+            if (nextVa > end)
+                nextVa = end;
+            ULONG imgPage = (pageVa - XBE_BASE) >> 12;
+            if (!H7MapPageDead(h7map, h7mapPages, imgPage)) {
+                if (cur < rawEnd) {
+                    ULONG readEnd = nextVa < rawEnd ? nextVa : rawEnd;
+                    ULONG chunk = readEnd - cur;
+                    status = ReadWholeFile(file, (PVOID)cur, chunk, s->PointerToRawData + (cur - s->VirtualAddress), NULL);
+                    if (NT_SUCCESS(status) && readEnd < nextVa)
+                        memset((PUCHAR)readEnd, 0, nextVa - readEnd);
+                } else {
+                    memset((PUCHAR)cur, 0, nextVa - cur);
+                }
+            }
+            cur = nextVa;
+        }
+        XK_MARK("mark: load: section read");
+        if (NT_SUCCESS(status)) {
+            ApplyPatches(s);
+            XK_MARK("mark: load: section checked");
+        }
     }
     if (!NT_SUCCESS(status)) {
         (*s->HeadSharedPageReferenceCount)--;
@@ -207,6 +320,10 @@ static NTSTATUS LoadXbeSection(HANDLE file, XBE_SECTION_HEADER *s) {
     }
     s->SectionReferenceCount = 1;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS LoadXbeSection(HANDLE file, XBE_SECTION_HEADER *s) {
+    return LoadXbeSectionCompacted(file, s, NULL, 0);
 }
 
 static void UnloadXbeSection(XBE_SECTION_HEADER *s) {
@@ -422,10 +539,14 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
     if (NT_SUCCESS(status))
         LoadPatches(*(ULONG *)(cert + 8), Dashboard);
     XK_MARK("mark: load: patches read");
+    ULONG h7mapPages = 0;
+    PUCHAR h7map = NT_SUCCESS(status) ? ReadH7MapBitmap(h, sec, count, sizeOfHeaders, sizeOfImage, &h7mapPages) : NULL;
     for (ULONG i = 0; NT_SUCCESS(status) && i < count; i++) {
         if (sec[i].Flags & XBE_SECTION_PRELOAD)
-            status = LoadXbeSection(h, &sec[i]);
+            status = LoadXbeSectionCompacted(h, &sec[i], h7map, h7mapPages);
     }
+    if (h7map)
+        ExFreePool(h7map);
     // SMC events from now on; an eject handled during boot sends a disc title back (to the dashboard), as the reference does (spec/stock/05 §4.16). A title on
     // the hard disk still starts: a console without a DVD drive reports an eject at every boot.
     XK_MARK("mark: load: sections loaded");

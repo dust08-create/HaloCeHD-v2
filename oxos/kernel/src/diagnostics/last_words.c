@@ -122,7 +122,7 @@ void WdArmForTitle(void) {
     ULONG flags = save_flags_cli();
     // #1476 Hole #1: arm H7HB immediately with 12 s LOAD limit before CallTitleEntry()
     // and clear stale WD_HB_F_LATCHED (WdBuildFullPacket already saved prior hang in H7PK).
-    WdHbArmEarly(&H720WdHb, WatchdogNowTicks(), (wd_u32)(ULONG)KeGetCurrentThread(), 1);
+    WdHbArmEarly(&H720WdHb, WatchdogNowTicks(), (wd_u32)(ULONG)KeGetCurrentThread(), 1); /* cli-bounded: O(1) H7HB field init */
     restore_flags(flags);
 }
 
@@ -369,17 +369,17 @@ static void WdBuildFullPacket(ULONG Cause, ULONG Code, const WdFaultRegs *R, ULO
 }
 
 XK_NORETURN void WdHandoffRegs(ULONG Cause, ULONG Code, const WdFaultRegs *Regs, ULONG Cr2, ULONG Extra) {
-    cli();
-    WdFaultRegs local = {0}; // cli-bounded: noreturn watchdog handoff into KiQuickReboot
+    cli(); /* cli-bounded: noreturn watchdog handoff into KiQuickReboot */
+    WdFaultRegs local = {0};
     if (Regs)
         local = *Regs;
     if (WdInHandoff) {
-        WdNoteColdReset('R', Code, local.Eip);
-        HalReturnToFirmware(4); // re-entrant fault during handoff: immediate fatal reset (no FS wait under cli())
+        WdNoteColdReset('R', Code, local.Eip); /* cli-bounded: O(1) 6-byte CMOS write */
+        HalReturnToFirmware(4); /* cli-bounded: re-entrant fatal cold reset (bounded SettleDisk + 5 SMBus tries + CF9) */
     }
     WdInHandoff = 1;
-    BootMarksResume();
-    BootStep(STEP_SHUT_BEGIN); // #1053: CMOS steps survive handoff stall
+    BootMarksResume(); /* cli-bounded: O(1) CMOS mark resume */
+    BootStep(STEP_SHUT_BEGIN); /* cli-bounded: O(1) CMOS step mark */
     bool haveEpFault = false;
     wd_u32 epFlag = 0, epSeq = 0, epTicks = 0;
     if (((*(const volatile wd_u32 *)WD_EP_MMIO_EPRST) & WD_EP_EPRST_RUN) == WD_EP_EPRST_RUN &&
@@ -390,21 +390,21 @@ XK_NORETURN void WdHandoffRegs(ULONG Cause, ULONG Code, const WdFaultRegs *Regs,
         haveEpFault = true;
     }
     if (H720WdRb.stage <= WD_STAGE_GAME_INIT && H720WdHb.magic == WD_HB_MAGIC && H720WdHb.beat > 1u)
-        wd_rb_set_stage(&H720WdRb, (wd_u8)WD_STAGE_MENU);
-    wd_rb_record_fault(&H720WdRb, (wd_u8)Cause, Code, local.Eip, local.Esp, Cr2, Extra);
+        wd_rb_set_stage(&H720WdRb, (wd_u8)WD_STAGE_MENU); /* cli-bounded: O(1) 64B RB CRC seal */
+    wd_rb_record_fault(&H720WdRb, (wd_u8)Cause, Code, local.Eip, local.Esp, Cr2, Extra); /* cli-bounded: O(1) 64B RB CRC seal */
     if (haveEpFault)
-        wd_rb_store_ep_fault(&H720WdRb, epFlag, epSeq, epTicks);
-    WdBuildFullPacket(Cause, Code, &local, Cr2, Extra, haveEpFault, epFlag, epSeq);
+        wd_rb_store_ep_fault(&H720WdRb, epFlag, epSeq, epTicks); /* cli-bounded: O(1) 64B RB CRC seal */
+    WdBuildFullPacket(Cause, Code, &local, Cr2, Extra, haveEpFault, epFlag, epSeq); /* cli-bounded: fixed-size 1536B packet + CRC */
     const char *src = XeImageFileName.Buffer;
     ULONG n = XeImageFileName.Length;
     if (src && n && n < sizeof(H720WdRelaunchPath)) {
-        memcpy(H720WdRelaunchPath, src, n);
+        memcpy(H720WdRelaunchPath, src, n); /* cli-bounded: n < 160 */
         H720WdRelaunchPath[n] = 0;
         if (WdFolderLen && WdFolderLen < n && H720WdRelaunchPath[WdFolderLen] == '\\')
             H720WdRelaunchPath[WdFolderLen] = ';';
     }
-    SettleDisk(false);
-    KiQuickReboot();
+    SettleDisk(false); /* cli-bounded: bounded 300ms IDE BM + 300ms BSY wait */
+    KiQuickReboot(); /* cli-bounded: noreturn bounded quick reboot */
 }
 
 XK_NORETURN void WdHandoff(ULONG Cause, ULONG Code, ULONG Eip, ULONG Esp, ULONG Cr2, ULONG Extra) {

@@ -65,17 +65,17 @@ static bool ReadPhysical(ULONG Physical, PVOID Out, ULONG Length) {
         return false;
     PUCHAR out = (PUCHAR)Out;
     ULONG flags = save_flags_cli();
-    ULONG *pte = PteAddress(ReadPage), saved = *pte;
+    ULONG *pte = PteAddress(ReadPage), saved = *pte; /* cli-bounded: O(1) inline PTE address */
     for (ULONG i = 0; i < Length; i++) {
         ULONG p = Physical + i;
         if (i == 0 || !(p & 0xFFFu)) {
             *pte = (p & ~0xFFFu) | PTE_PRESENT;
-            InvalidatePage(ReadPage);
+            InvalidatePage(ReadPage); /* cli-bounded: single invlpg instruction */
         }
         out[i] = *(volatile UCHAR *)(ReadPage | (p & 0xFFFu));
     }
     *pte = saved;
-    InvalidatePage(ReadPage);
+    InvalidatePage(ReadPage); /* cli-bounded: single invlpg instruction */
     restore_flags(flags);
     return true;
 }
@@ -112,10 +112,10 @@ static void RecordPadReport(ULONG Buffer, const UCHAR *Report) {
     if (!DecodePadReport(Report, &state))
         return;
     ULONG flags = save_flags_cli();
-    PAD_SLOT *slot = SlotFor(Buffer);
+    PAD_SLOT *slot = SlotFor(Buffer); /* cli-bounded: scans PAD_SLOTS (4) entries */
     ULONG port = (ULONG)(slot - PadSlots);
     if (slot->Buffer != Buffer) { // a new pad, or a pad whose title moved it to a new buffer
-        memset(slot, 0, sizeof(*slot));
+        memset(slot, 0, sizeof(*slot)); /* cli-bounded: fixed-size PAD_SLOT zero */
         slot->Buffer = Buffer;
         slot->State.Buttons = LastButtons;
     }
@@ -125,8 +125,8 @@ static void RecordPadReport(ULONG Buffer, const UCHAR *Report) {
     slot->State = state;
     slot->LastReport = KeTickCount;
     LastButtons = state.Buttons;
-    NoteCombination(&slot->Combo, state.Buttons);
-    NoteCombination(&AnyCombo, state.Buttons);
+    NoteCombination(&slot->Combo, state.Buttons); /* cli-bounded: O(1) struct update */
+    NoteCombination(&AnyCombo, state.Buttons); /* cli-bounded: O(1) struct update */
     restore_flags(flags);
 }
 

@@ -128,7 +128,7 @@ XBAPI void NTAPI HalEnableSystemInterrupt(ULONG BusInterruptLevel, KINTERRUPT_MO
     outb(ELCR1, (UCHAR)Elcr);
     outb(ELCR2, (UCHAR)(Elcr >> 8));
     DisabledMask &= (USHORT)~bit;
-    SetIrqlMask(KiPcr.Irql);
+    SetIrqlMask(KiPcr.Irql); /* cli-bounded: 16-iter mask calc + 2 PIC outb */
     restore_flags(flags);
 }
 
@@ -139,7 +139,7 @@ XBAPI void NTAPI HalDisableSystemInterrupt(ULONG BusInterruptLevel) {
 #endif
     ULONG flags = save_flags_cli();
     DisabledMask |= (USHORT)(1u << BusInterruptLevel);
-    SetIrqlMask(KiPcr.Irql);
+    SetIrqlMask(KiPcr.Irql); /* cli-bounded: 16-iter mask calc + 2 PIC outb */
     restore_flags(flags);
 }
 
@@ -183,10 +183,10 @@ void InitRtc(void) {
     return;
 #else
     ULONG flags = save_flags_cli();
-    WriteCmos(0x0A, 0x2D);
-    WriteCmos(0x0B, (UCHAR)((ReadCmos(0x0B) & 0x01u) | 0x02u));
-    ReadCmos(0x0C);
-    ReadCmos(0x0D);
+    WriteCmos(0x0A, 0x2D); /* cli-bounded: O(1) CMOS port I/O */
+    WriteCmos(0x0B, (UCHAR)((ReadCmos(0x0B) & 0x01u) | 0x02u)); /* cli-bounded: O(1) CMOS port I/O */
+    ReadCmos(0x0C); /* cli-bounded: O(1) CMOS port I/O */
+    ReadCmos(0x0D); /* cli-bounded: O(1) CMOS port I/O */
     restore_flags(flags);
 #endif
 }
@@ -197,8 +197,8 @@ void InitRtcLate(void) {
     return;
 #else
     ULONG flags = save_flags_cli();
-    WriteCmos(0x0B, (UCHAR)((ReadCmos(0x0B) & 0x01u) | 0x02u));
-    ReadCmos(0x0C);
+    WriteCmos(0x0B, (UCHAR)((ReadCmos(0x0B) & 0x01u) | 0x02u)); /* cli-bounded: O(1) CMOS port I/O */
+    ReadCmos(0x0C); /* cli-bounded: O(1) CMOS port I/O */
     restore_flags(flags);
 #endif
 }
@@ -234,15 +234,15 @@ static void WaitRtcStable(void) {
 
 void QueryRealTimeClock(TIME_FIELDS *t) {
     ULONG flags = save_flags_cli();
-    WaitRtcStable();
+    WaitRtcStable(); /* cli-bounded: bounded to 100000 CMOS 0x0A polls */
     t->Milliseconds = 500;
-    t->Second = FromBcd(ReadCmos(0x00));
-    t->Minute = FromBcd(ReadCmos(0x02));
-    t->Hour = FromBcd(ReadCmos(0x04));
-    t->Weekday = FromBcd(ReadCmos(0x06));
-    t->Day = FromBcd(ReadCmos(0x07));
-    t->Month = FromBcd(ReadCmos(0x08));
-    USHORT year = (USHORT)(FromBcd(ReadCmos(0x09)) + FromBcd(ReadCmos(0x7F)) * 100);
+    t->Second = FromBcd(ReadCmos(0x00)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Minute = FromBcd(ReadCmos(0x02)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Hour = FromBcd(ReadCmos(0x04)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Weekday = FromBcd(ReadCmos(0x06)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Day = FromBcd(ReadCmos(0x07)); /* cli-bounded: O(1) CMOS read + BCD */
+    t->Month = FromBcd(ReadCmos(0x08)); /* cli-bounded: O(1) CMOS read + BCD */
+    USHORT year = (USHORT)(FromBcd(ReadCmos(0x09)) + FromBcd(ReadCmos(0x7F)) * 100); /* cli-bounded: O(1) CMOS read + BCD */
     if (year > 1899 && year < 1920)
         year += 100;
     t->Year = (SHORT)year;
@@ -251,10 +251,10 @@ void QueryRealTimeClock(TIME_FIELDS *t) {
 
 void ReadRtcRaw(UCHAR Out[16]) {
     ULONG flags = save_flags_cli();
-    WaitRtcStable();
+    WaitRtcStable(); /* cli-bounded: bounded to 100000 CMOS 0x0A polls */
     for (UCHAR reg = 0; reg <= 0x0D; reg++)
-        Out[reg] = ReadCmos(reg);
-    Out[14] = ReadCmos(0x7F);
+        Out[reg] = ReadCmos(reg); /* cli-bounded: O(1) CMOS port I/O (14 regs) */
+    Out[14] = ReadCmos(0x7F); /* cli-bounded: O(1) CMOS port I/O */
     Out[15] = 0;
     restore_flags(flags);
 }
@@ -265,16 +265,16 @@ void SetRealTimeClock(const TIME_FIELDS *t) {
     return; // the probe kernel never changes the console clock: NtSetSystemTime changes the kernel's time only
 #else
     ULONG flags = save_flags_cli();
-    WaitRtcStable();
-    WriteCmos(0x00, ToBcd((ULONG)t->Second));
-    WriteCmos(0x02, ToBcd((ULONG)t->Minute));
-    WriteCmos(0x04, ToBcd((ULONG)t->Hour));
-    WriteCmos(0x06, ToBcd((ULONG)t->Weekday));
-    WriteCmos(0x07, ToBcd((ULONG)t->Day));
-    WriteCmos(0x08, ToBcd((ULONG)t->Month));
+    WaitRtcStable(); /* cli-bounded: bounded to 100000 CMOS 0x0A polls */
+    WriteCmos(0x00, ToBcd((ULONG)t->Second)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x02, ToBcd((ULONG)t->Minute)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x04, ToBcd((ULONG)t->Hour)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x06, ToBcd((ULONG)t->Weekday)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x07, ToBcd((ULONG)t->Day)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x08, ToBcd((ULONG)t->Month)); /* cli-bounded: O(1) CMOS write + BCD */
     ULONG year = t->Year > 9999 ? 9999 : (ULONG)t->Year;
-    WriteCmos(0x7F, ToBcd(year / 100));
-    WriteCmos(0x09, ToBcd(year % 100));
+    WriteCmos(0x7F, ToBcd(year / 100)); /* cli-bounded: O(1) CMOS write + BCD */
+    WriteCmos(0x09, ToBcd(year % 100)); /* cli-bounded: O(1) CMOS write + BCD */
     restore_flags(flags);
 #endif
 }

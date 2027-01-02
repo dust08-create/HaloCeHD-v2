@@ -280,7 +280,7 @@ void DispatchInterrupt(void) {
         // The DPC that requested this interrupt was removed again (KeRemoveQueueDpc): clear the request, or every later KeInsertQueueDpc would skip requesting
         // the DISPATCH interrupt and its DPC wait for the idle loop.
         ULONG flags = save_flags_cli();
-        if (IsListEmpty(&Prcb.DpcListHead))
+        if (IsListEmpty(&Prcb.DpcListHead)) /* cli-bounded: O(1) inline list check */
             Prcb.DpcInterruptRequested = FALSE;
         restore_flags(flags);
     }
@@ -319,8 +319,8 @@ void IdleLoop(void) {
     PKTHREAD idle = Prcb.IdleThread;
     for (;;) {
         cli(); /* cli-bounded: checks DPC/NextThread then immediately executes sti */
-        if (!IsListEmpty(&Prcb.DpcListHead)) {
-            HalClearSoftwareInterrupt(DISPATCH_LEVEL);
+        if (!IsListEmpty(&Prcb.DpcListHead)) { /* cli-bounded: O(1) inline list check */
+            HalClearSoftwareInterrupt(DISPATCH_LEVEL); /* cli-bounded: O(1) SWI bit clear */
             sti();
             RetireDpcListOnDpcStack();
             continue;

@@ -125,29 +125,33 @@ func buildKernel(cfg kernelConfig) error {
 		return err
 	}
 	B, ROOT := b.rel(out), ".."
-	CXX, CC, LD, OBJCOPY, NM := b.tool("clang++.exe"), b.tool("clang.exe"), b.tool("lld-link.exe"), b.tool("llvm-objcopy.exe"), b.tool("llvm-nm.exe")
+	CC, LD, OBJCOPY, NM := b.tool("clang.exe"), b.tool("lld-link.exe"), b.tool("llvm-objcopy.exe"), b.tool("llvm-nm.exe")
 
 	hdr, _ := versionHeader(b.Version)
 	if err := os.WriteFile(filepath.Join(out, "generated", "xk_version.h"), []byte(hdr), 0o644); err != nil {
 		return err
 	}
 
-	target := []string{"--target=i386-pc-win32", "-march=pentium", "-mno-sse", "-mno-mmx", "-mno-80387"}
-	common := []string{"-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-omit-frame-pointer", "-nostdlib", "-Oz",
+	// Pentium III Coppermine integer-only Ring-0 target (lazy CR0.TS FPU/SSE switching forbids XMM/MMX/x87 in kernel).
+	// Release (-watchdog 0) frees %ebp via -fomit-frame-pointer; dev/playtest (-watchdog 1) keeps frame pointers for crash stack walks.
+	target := []string{"--target=i386-pc-win32", "-march=pentium3", "-mno-sse", "-mno-mmx", "-mno-80387"}
+	fpFlag := "-fno-omit-frame-pointer"
+	if b.Watchdog == "0" {
+		fpFlag = "-fomit-frame-pointer"
+	}
+	common := []string{"-ffreestanding", "-fno-builtin", "-fno-stack-protector", fpFlag, "-nostdlib", "-Oz",
 		"-g", "-gdwarf-4", "-mllvm", "-dwarf-linkage-names=Abstract", "-mllvm", "-enable-shrink-wrap=false",
 		"-fdebug-prefix-map=" + filepath.ToSlash(src) + "=/oxos",
-		"-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Isrc", "-Imodules/mm_v2", "-DOXOS_KERNEL", "-DH720_WATCHDOG=" + b.Watchdog, "-DH720_BESPOKE=" + b.Bespoke}
-	cxxflags := slices.Concat(target, []string{"-std=c++23", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-Wno-error=unused-but-set-global",
+		"-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Isrc", "-DOXOS_KERNEL", "-DH720_WATCHDOG=" + b.Watchdog, "-DH720_BESPOKE=" + b.Bespoke}
+	cflagsC := slices.Concat(target, []string{"-std=c11",
 		"-DXK_BOOT_SELFTEST=0", "-DXK_RETAIL_MEDIA_POLICY=0", "-DXK_TRACE_IMPORTS=0", "-DXK_DEBUG_SERIAL=0", "-DXK_STATEDUMP=0", "-DXK_REBOOT_TEST=0",
-		"-DXK_GDB=0", "-DXK_GDB_WAIT=0", "-I" + B + "/generated", "-I" + ROOT + "/sdk/include", "-I" + ROOT + "/sdk/src", "-I" + ROOT + "/shared",
+		"-DXK_GDB=0", "-DXK_GDB_WAIT=0", "-I" + B + "/generated", "-I" + ROOT + "/shared",
 		"-DXK_NETBOOT_IP=192,168,1,222", "-DH720_PROBE1=" + b.Probe1, "-DH720_START_LEVEL2=" + b.Level2}, common)
-	cflagsMM := slices.Concat(target, []string{"-std=c11"}, common)
-	cflagsMMP3 := slices.Concat([]string{"--target=i386-pc-win32", "-march=pentium3", "-mmmx", "-msse", "-mno-sse2", "-std=c11"}, common)
 	if b.Stamp != "" {
 		if len(b.Stamp) != 20 {
 			return fmt.Errorf("-stamp wants \"Mon DD YYYY HH:MM:SS\" (DD space padded), got %q", b.Stamp)
 		}
-		cxxflags = append(cxxflags, `-DXK_BUILD_DATE="`+b.Stamp[:11]+`"`, `-DXK_BUILD_TIME="`+b.Stamp[12:]+`"`)
+		cflagsC = append(cflagsC, `-DXK_BUILD_DATE="`+b.Stamp[:11]+`"`, `-DXK_BUILD_TIME="`+b.Stamp[12:]+`"`)
 	}
 	asflags := append(slices.Clone(target), "-Isrc")
 
@@ -160,18 +164,13 @@ func buildKernel(cfg kernelConfig) error {
 		return err
 	}
 
-	// Sources, in make's order (each wildcard pattern sorted, patterns in turn).
-	var cxx, csrcs []string
-	for _, p := range []string{"src/*/*.cpp", "src/*/*/*.cpp"} {
-		for _, f := range b.glob(p) {
-			if f == "src/titles/title_tracer.cpp" || f == "src/runtime/c_library_extensions.cpp" {
-				continue
-			}
-			cxx = append(cxx, f)
-		}
-	}
+	// Pure C11 kernel sources + minimal assembly stubs (zero C++).
+	var csrcs []string
 	for _, p := range []string{"src/*/*.c", "src/*/*/*.c"} {
 		csrcs = append(csrcs, b.glob(p)...)
+	}
+	if len(b.glob("src/*/*.cpp")) > 0 || len(b.glob("src/*/*/*.cpp")) > 0 {
+		return fmt.Errorf("oxosbuild: unexpected .cpp files found under kernel/src (kernel must be pure C11)")
 	}
 	var asm []string
 	for _, f := range b.glob("src/*/*.S") {
@@ -180,14 +179,12 @@ func buildKernel(cfg kernelConfig) error {
 		}
 	}
 	objOf := func(f string) (string, error) {
-		switch {
-		case strings.HasPrefix(f, "src/"):
+		if strings.HasPrefix(f, "src/") {
 			return B + "/" + strings.TrimSuffix(strings.TrimPrefix(f, "src/"), filepath.Ext(f)) + ".obj", nil
 		}
 		return "", fmt.Errorf("object of %s", f)
 	}
-	fast := []string{"src/crypto/crypto.cpp", "src/crypto/crypto.c", "src/runtime/memory.cpp", "src/runtime/memory.c", "src/storage/virtual_disc.cpp", "src/storage/virtual_disc.c"}
-	var modSrcs []string
+	fast := []string{"src/crypto/crypto.c", "src/runtime/memory.c", "src/storage/virtual_disc.c"}
 
 	type job struct {
 		name string
@@ -209,25 +206,6 @@ func buildKernel(cfg kernelConfig) error {
 		jobs = append(jobs, job{tool, append(a, "-c", f, "-o", o)})
 		return nil
 	}
-	for _, f := range slices.Concat(cxx, modSrcs) {
-		var ex []string
-		if f == "src/core/processor.cpp" {
-			ex = append(ex, "-I"+B)
-		}
-		if slices.Contains(fast, f) {
-			ex = append(ex, "-O2")
-		}
-		if err := add(CXX, cxxflags, f, true, ex...); err != nil {
-			return err
-		}
-	}
-	cflagsC := slices.Concat(target, []string{"-std=c11",
-		"-DXK_BOOT_SELFTEST=0", "-DXK_RETAIL_MEDIA_POLICY=0", "-DXK_TRACE_IMPORTS=0", "-DXK_DEBUG_SERIAL=0", "-DXK_STATEDUMP=0", "-DXK_REBOOT_TEST=0",
-		"-DXK_GDB=0", "-DXK_GDB_WAIT=0", "-I" + B + "/generated", "-I" + ROOT + "/shared",
-		"-DXK_NETBOOT_IP=192,168,1,222", "-DH720_PROBE1=" + b.Probe1, "-DH720_START_LEVEL2=" + b.Level2}, common)
-	if b.Stamp != "" {
-		cflagsC = append(cflagsC, `-DXK_BUILD_DATE="`+b.Stamp[:11]+`"`, `-DXK_BUILD_TIME="`+b.Stamp[12:]+`"`)
-	}
 	for _, f := range csrcs {
 		var ex []string
 		if f == "src/core/processor.c" {
@@ -240,8 +218,6 @@ func buildKernel(cfg kernelConfig) error {
 			return err
 		}
 	}
-	_ = cflagsMM
-	_ = cflagsMMP3
 	for _, f := range asm {
 		if err := add(CC, asflags, f, false); err != nil {
 			return err
@@ -274,10 +250,10 @@ func buildKernel(cfg kernelConfig) error {
 	if firstErr != nil {
 		return firstErr
 	}
-	fmt.Printf("compiled %d kernel sources (%d C, %d C++), %d asm\n", len(csrcs)+len(cxx), len(csrcs), len(cxx), len(asm))
+	fmt.Printf("compiled %d pure-C11 kernel sources, %d asm\n", len(csrcs), len(asm))
 
 	var objs []string
-	for _, f := range append(append(append([]string{}, csrcs...), cxx...), asm...) {
+	for _, f := range append(append([]string{}, csrcs...), asm...) {
 		o, _ := objOf(f)
 		objs = append(objs, o)
 	}

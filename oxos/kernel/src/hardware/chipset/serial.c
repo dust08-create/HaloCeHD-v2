@@ -81,7 +81,7 @@ static bool PutSerialByteWithInterruptsOn(UCHAR c) {
     if (!WaitForSerial())
         return false;
     ULONG flags = save_flags_cli();
-    bool written = PutSerialByte(c);
+    bool written = PutSerialByte(c); /* cli-bounded: bounded by SERIAL_TIMEOUT (200000 polls) */
     restore_flags(flags);
     return written;
 }
@@ -102,9 +102,9 @@ void WriteSerial(const char *Text, ULONG Length) {
         return;
     ULONG flags = save_flags_cli();
     for (ULONG i = 0; i < Length; i++) {
-        if (Text[i] == '\n' && !PutSerialByte('\r'))
+        if (Text[i] == '\n' && !PutSerialByte('\r')) /* cli-bounded: bounded by SERIAL_TIMEOUT; disables SerialPresent on timeout */
             break;
-        if (!PutSerialByte((UCHAR)Text[i]))
+        if (!PutSerialByte((UCHAR)Text[i])) /* cli-bounded: bounded by SERIAL_TIMEOUT; disables SerialPresent on timeout */
             break;
     }
     restore_flags(flags);

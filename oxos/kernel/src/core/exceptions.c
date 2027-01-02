@@ -338,7 +338,7 @@ XBAPI void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
     }
     cli(); /* cli-bounded: returns to exceptions.S trap epilogue iretd */
     if (context.Esp != (ULONG)(&Frame->EFlags + 1))
-        KiContinueContext(&context);
+        KiContinueContext(&context); /* cli-bounded: O(1) asm context restore + iretl */
     Frame->Edi = context.Edi;
     Frame->Esi = context.Esi;
     Frame->Ebx = context.Ebx;

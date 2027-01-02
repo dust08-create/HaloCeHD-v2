@@ -46,7 +46,7 @@ static bool InsertTimer(PKTIMER Timer, LONGLONG DueTime) {
 #if H720_WATCHDOG
     ULONG guard = 0;
 #endif
-    while (pos != &TimerListHead && CONTAINING_RECORD(pos, KTIMER, TimerListEntry)->DueTime <= due) {
+    while (pos != &TimerListHead && CONTAINING_RECORD(pos, KTIMER, TimerListEntry)->DueTime <= due) { /* cli-bounded: finite timer list; watchdog caps at 512 */
 #if H720_WATCHDOG
         if (++guard > 512u) {
             restore_flags(flags);
@@ -63,7 +63,7 @@ static bool InsertTimer(PKTIMER Timer, LONGLONG DueTime) {
 
 static void RemoveTimer(PKTIMER Timer) {
     ULONG flags = save_flags_cli();
-    RemoveEntryList(&Timer->TimerListEntry);
+    RemoveEntryList(&Timer->TimerListEntry); /* cli-bounded: O(1) inline list unlink */
     Timer->Header.Inserted = FALSE;
     restore_flags(flags);
 }
@@ -131,7 +131,7 @@ XBAPI BOOLEAN NTAPI KeCancelTimer(PKTIMER Timer) {
 static void NTAPI TimerExpiration(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
     for (;;) {
         cli(); /* cli-bounded: pops one due timer from TimerListHead then re-enables IF */
-        if (IsListEmpty(&TimerListHead)) {
+        if (IsListEmpty(&TimerListHead)) { /* cli-bounded: O(1) inline list check */
             sti();
             return;
         }

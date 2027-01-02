@@ -292,14 +292,14 @@ func TestCheckCLibraryUse(t *testing.T) {
 		os.MkdirAll(filepath.Dir(p), 0o755)
 		os.WriteFile(p, []byte(text), 0o644)
 	}
-	write("kernel/src/runtime/rtl.cpp", "void f() { RtlCopyMemory(a, b, 1); }\n") // implements them: allowed
-	write("kernel/src/core/ok.cpp", "// RtlCopyMemory(a)\nXBAPI void RtlZeroMemory(void*);\nvoid g() { memcpy(a, b, 1); }\n")
+	write("kernel/src/runtime/rtl.c", "void f(void) { RtlCopyMemory(a, b, 1); }\n") // implements them: allowed
+	write("kernel/src/core/ok.c", "// RtlCopyMemory(a)\nXBAPI void RtlZeroMemory(void*);\nvoid g(void) { memcpy(a, b, 1); }\n")
 	if err := checkCLibraryUse(root); err != nil {
 		t.Fatalf("clean tree: %v", err)
 	}
-	write("kernel/src/core/bad.cpp", "void h() {\n  RtlZeroMemory (p, 4);\n}\n")
+	write("kernel/src/core/bad.c", "void h(void) {\n  RtlZeroMemory (p, 4);\n}\n")
 	err := checkCLibraryUse(root)
-	if err == nil || !strings.Contains(err.Error(), "kernel/src/core/bad.cpp:2") {
+	if err == nil || !strings.Contains(err.Error(), "kernel/src/core/bad.c:2") {
 		t.Errorf("title-only call not found: %v", err)
 	}
 }

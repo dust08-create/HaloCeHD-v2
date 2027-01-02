@@ -305,7 +305,12 @@ static void FillGptHeader(PUCHAR h, ULONGLONG DiskSectors, const UCHAR *diskGuid
 
 // The protective MBR, both GPT headers and both entry arrays (128 entries of 128 bytes), one basic-data partition.
 static NTSTATUS WriteGpt(ULONGLONG DiskSectors, ULONGLONG Start, ULONGLONG Sectors, ULONG Serial, const DISK_FORMAT_IO *Io, PUCHAR Scratch) {
-    static const UCHAR basicData[16] = {0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7};
+    // Standard UEFI Basic Data Partition Type GUID: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+    UCHAR basicData[16];
+    StoreLittleEndian32(basicData + 0, 0xEBD0A0A2u);
+    StoreLittleEndian32(basicData + 4, 0x4433B9E5u);
+    StoreLittleEndian32(basicData + 8, 0xB668C087u);
+    StoreLittleEndian32(basicData + 12, 0xC79926B7u);
     ULONG seed = Serial | 1;
     UCHAR diskGuid[16];
     Guid(diskGuid, &seed);

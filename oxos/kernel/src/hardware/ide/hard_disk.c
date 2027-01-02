@@ -517,7 +517,7 @@ static void DiskStartTransfer(PIRP Irp) {
 #if H720_UDMA
     { // the status byte: what the controller holds for the hard disk now (before a pending mode change)
         ULONG flags = save_flags_cli();
-        H720Stats.CtlUdma = ReadPci8(0, 9, UDMA_CTL_BYTE_PCI);
+        H720Stats.CtlUdma = ReadPci8(0, 9, UDMA_CTL_BYTE_PCI); /* cli-bounded: O(1) single-dword PCI config read */
         restore_flags(flags);
     }
 #endif

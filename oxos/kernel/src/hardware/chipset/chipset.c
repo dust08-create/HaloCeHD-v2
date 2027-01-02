@@ -31,12 +31,12 @@ XBAPI void NTAPI HalReadWritePCISpace(ULONG BusNumber, ULONG SlotNumber, ULONG R
     for (ULONG i = 0; i < Length;) {
         ULONG reg = RegisterNumber + i, shift = (reg & 3) * 8;
         ULONG n = 4 - (reg & 3) < Length - i ? 4 - (reg & 3) : Length - i; // bytes in this dword
-        outl(PCI_ADDRESS, PciAddress(BusNumber, SlotNumber, reg));
+        outl(PCI_ADDRESS, PciAddress(BusNumber, SlotNumber, reg)); /* cli-bounded: O(1) PCI config address calc */
         ULONG v = inl(PCI_DATA);
         if (WritePCISpace) {
             for (ULONG k = 0; k < n; k++)
                 v = (v & ~(0xFFu << (shift + 8 * k))) | ((ULONG)p[i + k] << (shift + 8 * k));
-            outl(PCI_ADDRESS, PciAddress(BusNumber, SlotNumber, reg));
+            outl(PCI_ADDRESS, PciAddress(BusNumber, SlotNumber, reg)); /* cli-bounded: O(1) PCI config address calc */
             outl(PCI_DATA, v);
         } else {
             for (ULONG k = 0; k < n; k++)

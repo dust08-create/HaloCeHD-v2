@@ -27,18 +27,18 @@ XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, UL
     // CMOS first (needs no log; reported at the next boot): a release build otherwise halts without a trace. An unhandled exception (0x1E) is always raised
     // from the dispatcher: record where it happened instead, the faulting instruction (P2) and, for an access violation, the address it touched (P4).
     if (BugCheckCode == 0x1E)
-        SaveBugCheckLastWords(BugCheckCode, P4, P2);
+        SaveBugCheckLastWords(BugCheckCode, P4, P2); /* cli-bounded: O(1) CMOS last-words write */
     else
-        SaveBugCheckLastWords(BugCheckCode, P1, (ULONG)__builtin_return_address(0));
-    XK_SERIAL("*** bug check %#lx (%#lx, %#lx, %#lx, %#lx)\n", BugCheckCode, P1, P2, P3, P4);
+        SaveBugCheckLastWords(BugCheckCode, P1, (ULONG)__builtin_return_address(0)); /* cli-bounded: O(1) CMOS last-words write */
+    XK_SERIAL("*** bug check %#lx (%#lx, %#lx, %#lx, %#lx)\n", BugCheckCode, P1, P2, P3, P4); /* cli-bounded: bounded serial/mark log */
 #if XK_TRACE_IMPORTS
     // Trace builds: the title's last kernel calls (ordinal, return value, caller, arguments), oldest first.
-    XK_SERIAL("    trace ring %p, %lu calls\n", (void *)XkTraceRing, XkTraceCount);
+    XK_SERIAL("    trace ring %p, %lu calls\n", (void *)XkTraceRing, XkTraceCount); /* cli-bounded: bounded serial/mark log */
     if (XkTraceRing) {
         ULONG count = XkTraceCount;
         for (ULONG k = count > 30 ? count - 30 : 0; k < count; k++) {
             volatile ULONG *e = XkTraceRing[k % XK_TRACE_RING];
-            XK_SERIAL("    call %lu: ordinal %lu -> %#lx, from %#lx args %#lx %#lx %#lx\n", k, e[0], e[6], e[1], e[3], e[4], e[5]);
+            XK_SERIAL("    call %lu: ordinal %lu -> %#lx, from %#lx args %#lx %#lx %#lx\n", k, e[0], e[6], e[1], e[3], e[4], e[5]); /* cli-bounded: <=30 trace entries */
         }
     }
 #endif
@@ -52,7 +52,7 @@ XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, UL
         KiBugCheckData[i + 1] = BugCheckParameters[i];
     post(0xBC);
 #if H720_PROBE1 && H720_WATCHDOG && !defined(XK_HOST_TEST)
-    if (WdIsArmed()) {
+    if (WdIsArmed()) { /* cli-bounded: O(1) 64B RB CRC check */
         ULONG esp;
         __asm__ volatile("mov %%esp, %0" : "=r"(esp));
         if (BugCheckCode == 0x1E && LastExceptionHasFrame) {
@@ -65,19 +65,19 @@ XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, UL
             r.Cs = (USHORT)f->SegCs; r.Ss = 0x10; r.Ds = 0x10; r.Es = 0x10; r.Fs = 0x20;
             r.Vector = f->Vector; r.ErrCode = f->ErrorCode;
             LastExceptionHasFrame = 0;
-            WdHandoffRegs(WD_CAUSE_EXC, P1, &r, P4, P3);
+            WdHandoffRegs(WD_CAUSE_EXC, P1, &r, P4, P3); /* cli-bounded: noreturn watchdog handoff */
         } else if (BugCheckCode == 0x1E) {
-            WdHandoff(WD_CAUSE_EXC, P1, P2, LastExceptionEsp ? LastExceptionEsp : esp, P4, P3);
+            WdHandoff(WD_CAUSE_EXC, P1, P2, LastExceptionEsp ? LastExceptionEsp : esp, P4, P3); /* cli-bounded: noreturn watchdog handoff */
         } else {
-            WdHandoff(WD_CAUSE_BUGCHECK, BugCheckCode, (ULONG)__builtin_return_address(0), esp, P1, P2);
+            WdHandoff(WD_CAUSE_BUGCHECK, BugCheckCode, (ULONG)__builtin_return_address(0), esp, P1, P2); /* cli-bounded: noreturn watchdog handoff */
         }
     }
 #endif
-    HalWriteSMBusValue(0x20, 0x08, FALSE, 0xE1);
-    HalWriteSMBusValue(0x20, 0x07, FALSE, 1);
-    for (;;) {
+    HalWriteSMBusValue(0x20, 0x08, FALSE, 0xE1); /* cli-bounded: bounded SMBus LED write (no wait under BugCheckInProgress) */
+    HalWriteSMBusValue(0x20, 0x07, FALSE, 1); /* cli-bounded: bounded SMBus LED write (no wait under BugCheckInProgress) */
+    for (;;) { /* cli-bounded: terminal bugcheck halt loop */
         cli(); /* cli-bounded: terminal bugcheck halt */
-        halt();
+        halt(); /* cli-bounded: single hlt instruction */
     }
 }
 
@@ -89,7 +89,7 @@ XK_NORETURN void FatalErrorHalt(ULONG Code) {
     HalWriteSMBusValue(0x20, 0x07, FALSE, 1);
     for (;;) {
         cli(); /* cli-bounded: terminal fatal error halt */
-        halt();
+        halt(); /* cli-bounded: single hlt instruction */
     }
 }
 

@@ -140,7 +140,7 @@ XBAPI void FASTCALL ExInterlockedAddLargeStatistic(PLARGE_INTEGER Addend, ULONG 
 XBAPI PLIST_ENTRY FASTCALL ExfInterlockedInsertHeadList(PLIST_ENTRY ListHead, PLIST_ENTRY ListEntry) {
     ULONG flags = save_flags_cli();
     PLIST_ENTRY first = ListHead->Flink;
-    InsertHeadList(ListHead, ListEntry);
+    InsertHeadList(ListHead, ListEntry); /* cli-bounded: O(1) inline list insert */
     restore_flags(flags);
     return first == ListHead ? NULL : first;
 }
@@ -148,14 +148,14 @@ XBAPI PLIST_ENTRY FASTCALL ExfInterlockedInsertHeadList(PLIST_ENTRY ListHead, PL
 XBAPI PLIST_ENTRY FASTCALL ExfInterlockedInsertTailList(PLIST_ENTRY ListHead, PLIST_ENTRY ListEntry) {
     ULONG flags = save_flags_cli();
     PLIST_ENTRY last = ListHead->Blink;
-    InsertTailList(ListHead, ListEntry);
+    InsertTailList(ListHead, ListEntry); /* cli-bounded: O(1) inline list insert */
     restore_flags(flags);
     return last == ListHead ? NULL : last;
 }
 
 XBAPI PLIST_ENTRY FASTCALL ExfInterlockedRemoveHeadList(PLIST_ENTRY ListHead) {
     ULONG flags = save_flags_cli();
-    PLIST_ENTRY e = IsListEmpty(ListHead) ? NULL : RemoveHeadList(ListHead);
+    PLIST_ENTRY e = IsListEmpty(ListHead) ? NULL : RemoveHeadList(ListHead); /* cli-bounded: O(1) inline list check/unlink */
     restore_flags(flags);
     return e;
 }

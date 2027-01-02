@@ -1,10 +1,10 @@
 # key	value
-# Clean split OXOS kernels (-watchdog 0 release, -watchdog 1 dev/playtest).
-size	222048
-sha256	2e5aa7c1780ada7b6d441a4f06b1006670a70aa8738823efed018f1b2b664d74
-dev_size	250720
-dev_sha256	6b11a85584a6f41a620b864fe471ea2b2811d77321e88cbeec41a31cff390186
-source	HaloCeHD-v2 oxos/ split kernels: -watchdog 0 (release, 40 kept pages) and -watchdog 1 (playtest/dev, 47 kept pages)
+# Pure-C11 split Xbox kernels (-watchdog 0 release, -watchdog 1 dev/playtest).
+size	221184
+sha256	0b3b7e7eafe1026af1716e1e3be244eef7ca935336d279fdd782539c27712cc4
+dev_size	249856
+dev_sha256	bd717107814f4f8f8cad6ce93f41f2123f8b5d06db8e9ad51146f8c554c262de
+source	HaloCeHD-v2 pure-C11 oxos/ split kernels: -watchdog 0 (release, 40 kept pages, -march=pentium3 -fomit-frame-pointer) and -watchdog 1 (dev/playtest, 46 kept pages, -march=pentium3)
 tree	oxos/
-build	go run ./tools/oxosbuild kernel -src oxos -out DIR -probe1 1 -level2 1 -version 0.6.9 -stamp "Dec 13 2026 12:00:00"
+build	go run ./tools/oxosbuild kernel -src oxos -out DIR -probe1 1 -level2 1 -version 0.7.0 -stamp "Jan  1 2027 12:00:00"
 flags	-probe1 1 -level2 1 -watchdog 0|1

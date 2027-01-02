@@ -217,7 +217,7 @@ XBAPI void UnexpectedException(ULONG vector, ULONG errorCode, ULONG eip) {
 #endif
     for (;;) {
         cli(); /* cli-bounded: fatal exception halt loop (calls halt() below) */
-        halt();
+        halt(); /* cli-bounded: single hlt instruction */
     }
 }
 

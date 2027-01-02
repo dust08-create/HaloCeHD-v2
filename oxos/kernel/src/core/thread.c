@@ -145,7 +145,7 @@ void InitializeThread(PKTHREAD Thread, PVOID KernelStack, ULONG KernelStackSize,
 
     KIRQL old = KeRaiseIrqlToDpcLevel();
     ULONG flags = save_flags_cli(); // protect ThreadListHead against IRQ0 WatchdogThreadSuspended walk
-    InsertTailList(&Process->ThreadListHead, &Thread->ThreadListEntry);
+    InsertTailList(&Process->ThreadListHead, &Thread->ThreadListEntry); /* cli-bounded: O(1) inline list insert */
     Process->StackCount++;
     restore_flags(flags);
     KfLowerIrql(old);
@@ -198,7 +198,7 @@ void TerminateThread(void) {
         WaitTest(&t->Header, 0);
     {
         ULONG flags = save_flags_cli(); // protect ThreadListHead against IRQ0 WatchdogThreadSuspended walk
-        RemoveEntryList(&t->ThreadListEntry);
+        RemoveEntryList(&t->ThreadListEntry); /* cli-bounded: O(1) inline list unlink */
         t->ApcState.Process->StackCount--;
         restore_flags(flags);
     }

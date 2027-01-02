@@ -28,13 +28,13 @@ static volatile ULONG LastStep;            // the last named step + 1 (0 = none)
 static void SetMark(const char *Format) {
     ULONG flags = save_flags_cli(); // the index / data pairs must not interleave with another CMOS access
     if (BootMarkCount++ == 0)
-        WriteCmos(0x70, 'P');
+        WriteCmos(0x70, 'P'); /* cli-bounded: O(1) CMOS port I/O */
     for (int i = 0; i < 4; i++)
-        WriteCmos((UCHAR)(0x71 + i), (UCHAR)((ULONG)Format >> (8 * i)));
-    WriteCmos(0x75, (UCHAR)BootMarkCount);
-    WriteCmos(0x76, (UCHAR)(BootMarkCount >> 8));
+        WriteCmos((UCHAR)(0x71 + i), (UCHAR)((ULONG)Format >> (8 * i))); /* cli-bounded: O(1) CMOS port I/O (4x) */
+    WriteCmos(0x75, (UCHAR)BootMarkCount); /* cli-bounded: O(1) CMOS port I/O */
+    WriteCmos(0x76, (UCHAR)(BootMarkCount >> 8)); /* cli-bounded: O(1) CMOS port I/O */
     if (LastMarkTick + 3000 <= WatchdogTicks)
-        WriteCmos(0x77, 0); // a stall record of an earlier pause is stale now
+        WriteCmos(0x77, 0); /* cli-bounded: O(1) CMOS port I/O */
     LastMarkTick = WatchdogTicks;
     restore_flags(flags);
 }
@@ -134,24 +134,24 @@ static void TestCmosBits(void) {
         return;
     ULONG flags = save_flags_cli();
     for (UCHAR reg = 0x70; reg <= 0x7E; reg++) {
-        UCHAR old = ReadCmos(reg), bad = 0;
+        UCHAR old = ReadCmos(reg), bad = 0; /* cli-bounded: O(1) CMOS port I/O (15 regs) */
         for (int i = 0; i < 10; i++) {
             UCHAR pattern = i == 0 ? 0x00 : i == 1 ? 0xFF : (UCHAR)(1u << (i - 2));
-            WriteCmos(reg, pattern);
-            bad |= (UCHAR)(ReadCmos(reg) ^ pattern);
+            WriteCmos(reg, pattern); /* cli-bounded: O(1) CMOS port I/O (15x10) */
+            bad |= (UCHAR)(ReadCmos(reg) ^ pattern); /* cli-bounded: O(1) CMOS port I/O */
         }
-        WriteCmos(reg, old);
+        WriteCmos(reg, old); /* cli-bounded: O(1) CMOS port I/O */
         b->CmosBad[reg - 0x70] = bad;
     }
     for (ULONG n = 0; n < 18; n++) { // the same for 0x0E, 0x0F and 0x60 to 0x6F (CmosFreeBad)
         UCHAR reg = n < 2 ? (UCHAR)(0x0E + n) : (UCHAR)(0x60 + n - 2);
-        UCHAR old = ReadCmos(reg), bad = 0;
+        UCHAR old = ReadCmos(reg), bad = 0; /* cli-bounded: O(1) CMOS port I/O (18 regs) */
         for (int i = 0; i < 10; i++) {
             UCHAR pattern = i == 0 ? 0x00 : i == 1 ? 0xFF : (UCHAR)(1u << (i - 2));
-            WriteCmos(reg, pattern);
-            bad |= (UCHAR)(ReadCmos(reg) ^ pattern);
+            WriteCmos(reg, pattern); /* cli-bounded: O(1) CMOS port I/O (18x10) */
+            bad |= (UCHAR)(ReadCmos(reg) ^ pattern); /* cli-bounded: O(1) CMOS port I/O */
         }
-        WriteCmos(reg, old);
+        WriteCmos(reg, old); /* cli-bounded: O(1) CMOS port I/O */
         b->CmosFreeBad[n] = bad;
     }
     b->CmosTested = 1;
@@ -197,7 +197,7 @@ void BootStep(ULONG Step) {
 
 void BootMarksResume(void) {
     ULONG flags = save_flags_cli();
-    if (ReadCmos(0x70) != 'T') {
+    if (ReadCmos(0x70) != 'T') { /* cli-bounded: O(1) CMOS port I/O */
         restore_flags(flags);
         return;
     }

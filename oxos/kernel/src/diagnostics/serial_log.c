@@ -14,7 +14,7 @@ static void WriteLogText(const char *Text, ULONG Length) {
     for (ULONG i = 0; i < Length; i++)
         DebugLog[(DebugLogPosition + i) % sizeof(DebugLog)] = Text[i];
     DebugLogPosition = DebugLogPosition + Length;
-    WriteSerial(Text, Length);
+    WriteSerial(Text, Length); /* cli-bounded: bounded by SERIAL_TIMEOUT (disables SerialPresent on timeout) */
     restore_flags(flags);
 }
 

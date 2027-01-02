@@ -91,7 +91,7 @@ XBAPI BOOLEAN NTAPI KeInsertDeviceQueue(PKDEVICE_QUEUE DeviceQueue, PKDEVICE_QUE
     ULONG flags = save_flags_cli();
     BOOLEAN inserted = DeviceQueue->Busy;
     if (inserted)
-        InsertTailList(&DeviceQueue->DeviceListHead, &Entry->DeviceListEntry);
+        InsertTailList(&DeviceQueue->DeviceListHead, &Entry->DeviceListEntry); /* cli-bounded: O(1) inline list insert */
     else
         DeviceQueue->Busy = TRUE;
     Entry->Inserted = inserted;
@@ -108,8 +108,8 @@ XBAPI BOOLEAN NTAPI KeInsertByKeyDeviceQueue(PKDEVICE_QUEUE DeviceQueue, PKDEVIC
 #if H720_WATCHDOG
         ULONG guard = 0;
 #endif
-        while (e != &DeviceQueue->DeviceListHead &&
-               CONTAINING_RECORD(e, KDEVICE_QUEUE_ENTRY, DeviceListEntry)->SortKey <= SortKey) {
+        while (e != &DeviceQueue->DeviceListHead && /* cli-bounded: finite device queue; watchdog caps at 512 */
+               CONTAINING_RECORD(e, KDEVICE_QUEUE_ENTRY, DeviceListEntry)->SortKey <= SortKey) { /* cli-bounded: O(1) offsetof macro */
 #if H720_WATCHDOG
             if (++guard > 512u) {
                 restore_flags(flags);
@@ -130,10 +130,10 @@ XBAPI BOOLEAN NTAPI KeInsertByKeyDeviceQueue(PKDEVICE_QUEUE DeviceQueue, PKDEVIC
 XBAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveDeviceQueue(PKDEVICE_QUEUE DeviceQueue) {
     ULONG flags = save_flags_cli();
     PKDEVICE_QUEUE_ENTRY entry = NULL;
-    if (IsListEmpty(&DeviceQueue->DeviceListHead)) {
+    if (IsListEmpty(&DeviceQueue->DeviceListHead)) { /* cli-bounded: O(1) inline list check */
         DeviceQueue->Busy = FALSE;
     } else {
-        entry = CONTAINING_RECORD(RemoveHeadList(&DeviceQueue->DeviceListHead), KDEVICE_QUEUE_ENTRY, DeviceListEntry);
+        entry = CONTAINING_RECORD(RemoveHeadList(&DeviceQueue->DeviceListHead), KDEVICE_QUEUE_ENTRY, DeviceListEntry); /* cli-bounded: O(1) inline unlink */
         entry->Inserted = FALSE;
     }
     restore_flags(flags);
@@ -144,15 +144,15 @@ XBAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveDeviceQueue(PKDEVICE_QUEUE DeviceQueue)
 XBAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveByKeyDeviceQueue(PKDEVICE_QUEUE DeviceQueue, ULONG SortKey) {
     ULONG flags = save_flags_cli();
     PKDEVICE_QUEUE_ENTRY entry = NULL;
-    if (IsListEmpty(&DeviceQueue->DeviceListHead)) {
+    if (IsListEmpty(&DeviceQueue->DeviceListHead)) { /* cli-bounded: O(1) inline list check */
         DeviceQueue->Busy = FALSE;
     } else {
         PLIST_ENTRY e = DeviceQueue->DeviceListHead.Flink;
 #if H720_WATCHDOG
         ULONG guard = 0;
 #endif
-        while (e != &DeviceQueue->DeviceListHead &&
-               CONTAINING_RECORD(e, KDEVICE_QUEUE_ENTRY, DeviceListEntry)->SortKey < SortKey) {
+        while (e != &DeviceQueue->DeviceListHead && /* cli-bounded: finite device queue; watchdog caps at 512 */
+               CONTAINING_RECORD(e, KDEVICE_QUEUE_ENTRY, DeviceListEntry)->SortKey < SortKey) { /* cli-bounded: O(1) offsetof macro */
 #if H720_WATCHDOG
             if (++guard > 512u) {
                 restore_flags(flags);
@@ -176,7 +176,7 @@ XBAPI BOOLEAN NTAPI KeRemoveEntryDeviceQueue(PKDEVICE_QUEUE DeviceQueue, PKDEVIC
     BOOLEAN wasInserted = Entry->Inserted;
     if (wasInserted) {
         Entry->Inserted = FALSE;
-        RemoveEntryList(&Entry->DeviceListEntry);
+        RemoveEntryList(&Entry->DeviceListEntry); /* cli-bounded: O(1) inline list unlink */
     }
     restore_flags(flags);
     return wasInserted;

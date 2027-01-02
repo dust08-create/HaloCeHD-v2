@@ -80,18 +80,18 @@ XBAPI NTSTATUS NTAPI KeSaveFloatingPointState(KFLOATING_SAVE_ *FloatSave) {
     FloatSave->Flags = 1;
     UCHAR *area = (UCHAR *)(((ULONG)buf + 15) & ~15u);
     ULONG flags = save_flags_cli();
-    WriteCr0(ReadCr0() & ~CR0_TS);
+    WriteCr0(ReadCr0() & ~CR0_TS); /* cli-bounded: single mov cr0 leaf */
     PKTHREAD current = Prcb.CurrentThread;
     if (Prcb.NpxThread && Prcb.NpxThread != current) { // put the owner's state back where it belongs
-        __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])NpxArea(Prcb.NpxThread)));
+        __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])NpxArea(Prcb.NpxThread))); /* cli-bounded: O(1) NpxArea + single fxsave */
         Prcb.NpxThread->NpxState = NPX_STATE_NOT_LOADED;
         Prcb.NpxThread = NULL;
     }
     if (Prcb.NpxThread == current) {
-        __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])area));
+        __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])area)); /* cli-bounded: single fxsave */
     } else {
         for (ULONG i = 0; i < 512; i++)
-            area[i] = NpxArea(current)[i];
+            area[i] = NpxArea(current)[i]; /* cli-bounded: O(1) NpxArea inside 512B copy */
     }
     // Fresh state for the caller: the current thread now owns the FPU with defaults.
     __asm__ volatile("fninit");
@@ -109,9 +109,9 @@ XBAPI NTSTATUS NTAPI KeRestoreFloatingPointState(KFLOATING_SAVE_ *FloatSave) {
         return STATUS_SUCCESS;
     UCHAR *area = (UCHAR *)(((ULONG)buf + 15) & ~15u);
     ULONG flags = save_flags_cli();
-    WriteCr0(ReadCr0() & ~CR0_TS);
+    WriteCr0(ReadCr0() & ~CR0_TS); /* cli-bounded: single mov cr0 leaf */
     PKTHREAD current = Prcb.CurrentThread;
-    __asm__ volatile("fxrstor %0" ::"m"(*(UCHAR(*)[512])area));
+    __asm__ volatile("fxrstor %0" ::"m"(*(UCHAR(*)[512])area)); /* cli-bounded: single fxrstor */
     current->NpxState = NPX_STATE_LOADED;
     Prcb.NpxThread = current;
     restore_flags(flags);

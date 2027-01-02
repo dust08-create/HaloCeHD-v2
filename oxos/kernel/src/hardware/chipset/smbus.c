@@ -67,19 +67,38 @@ static bool SMBusLockReady;
 volatile ULONG SMBusRaisedWhileBusy; // SMBus calls at DISPATCH_LEVEL+ while a thread held the lock
 volatile ULONG SMBusLastBlock;       // (host status << 8) | byte count of the last block transfer
 
-static void AcquireSMBus(void) {
+static bool CanWaitOnSMBus(void) {
+    if (BugCheckInProgress || KeGetCurrentIrql() >= DISPATCH_LEVEL)
+        return false;
+#if H720_PROBE1 && H720_WATCHDOG
+    if (WdIsInHandoff())
+        return false;
+#endif
+#ifndef XK_HOST_TEST
+    ULONG flags;
+    __asm__ volatile("pushfl; popl %0" : "=r"(flags));
+    if (!(flags & 0x200u))
+        return false;
+#endif
+    return true;
+}
+
+static bool AcquireSMBus(void) {
     if (!SMBusLockReady) {
         KeInitializeEvent(&SMBusLock, SynchronizationEvent, TRUE);
         SMBusLockReady = true;
     }
-    if (KeGetCurrentIrql() >= DISPATCH_LEVEL && !SMBusLock.Header.SignalState)
-        SMBusRaisedWhileBusy = SMBusRaisedWhileBusy + 1;
-    if (KeGetCurrentIrql() < DISPATCH_LEVEL)
-        WaitForObject(&SMBusLock);
+    if (!CanWaitOnSMBus()) {
+        if (!SMBusLock.Header.SignalState)
+            SMBusRaisedWhileBusy = SMBusRaisedWhileBusy + 1;
+        return false;
+    }
+    WaitForObject(&SMBusLock);
+    return true;
 }
 
-static void ReleaseSMBus(void) {
-    if (KeGetCurrentIrql() < DISPATCH_LEVEL)
+static void ReleaseSMBus(bool acquired) {
+    if (acquired)
         SignalEvent(&SMBusLock);
 }
 
@@ -146,7 +165,7 @@ static NTSTATUS SMBusTransaction(UCHAR Address, UCHAR Command, ULONG Size, bool 
     for (int attempt = 0; attempt < 20; attempt++) {
         UCHAR status;
         ULONG flags = save_flags_cli();
-        NTSTATUS result = SMBusAttempt(Address, Command, Size, Read, Value, &status);
+        NTSTATUS result = SMBusAttempt(Address, Command, Size, Read, Value, &status); /* cli-bounded: polls SMB_STATUS <=50ms (5000x10us) */
         restore_flags(flags);
         if (result != SMB_TRY_AGAIN) {
             XK_MARK(NT_SUCCESS(result) ? "mark: SMBus done" : "mark: SMBus failed");
@@ -159,20 +178,20 @@ static NTSTATUS SMBusTransaction(UCHAR Address, UCHAR Command, ULONG Size, bool 
 }
 
 XBAPI NTSTATUS NTAPI HalReadSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN ReadWordValue, PULONG DataValue) {
-    AcquireSMBus();
+    bool acquired = AcquireSMBus();
     ULONG v = 0;
     NTSTATUS status = SMBusTransaction(SlaveAddress, CommandCode, SMBusSize(SlaveAddress, ReadWordValue), true, &v);
-    ReleaseSMBus();
+    ReleaseSMBus(acquired);
     *DataValue = v;
     return status;
 }
 
 XBAPI NTSTATUS NTAPI HalWriteSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN WriteWordValue, ULONG DataValue) {
     XK_MARK("mark: SMBus write, taking the lock");
-    AcquireSMBus();
+    bool acquired = AcquireSMBus();
     ULONG v = DataValue;
     NTSTATUS status = SMBusTransaction(SlaveAddress, CommandCode, SMBusSize(SlaveAddress, WriteWordValue), false, &v);
-    ReleaseSMBus();
+    ReleaseSMBus(acquired);
     return status;
 }
 
@@ -260,8 +279,8 @@ XBAPI void NTAPI HalWriteSMCScratchRegister(ULONG ScratchRegister) {
 XBAPI void NTAPI HalEnableSecureTrayEject(void) {
     if (BootFlags & 8u) {
         BootFlags &= ~8u;
-        while (!NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, 0x19, FALSE, 0))) {
-            // Retry until the SMC accepts the write.
+        for (int i = 0; i < 5 && !NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, 0x19, FALSE, 0)); i++) {
+            // Retry until the SMC accepts the write (bounded).
         }
     }
 }
@@ -312,9 +331,9 @@ void KiQuickRebootQuiesce(void) {
         ULONG enable = *NvReg(0x200);
         if ((enable & 0x1100u) != 0) {
             bool fifoOn = (enable & 0x0100u) != 0, graphOn = (enable & 0x1000u) != 0;
-            ULONG start = inl(0x8008);
+            ULONG start = inl(0x8008), iters = 0;
             while ((fifoOn && *NvReg(0x3244) != *NvReg(0x3240)) || (graphOn && *NvReg(0x400700) != 0)) {
-                if (inl(0x8008) - start >= 337500u)
+                if (inl(0x8008) - start >= 337500u || ++iters >= 1000000u)
                     break;
             }
             if (fifoOn) {
@@ -354,10 +373,10 @@ void KiQuickRebootQuiesce(void) {
             bool fifoOn = (enable & 0x0100u) != 0, graphOn = (enable & 0x1000u) != 0;
             if (graphOn)
                 hang->GpuStBefore = *NvReg(0x400700);
-            ULONG start = inl(0x8008), waited = 0; // the ACPI PM timer, 3.375 MHz: 337500 ticks = 100 ms
+            ULONG start = inl(0x8008), waited = 0, iters = 0; // the ACPI PM timer, 3.375 MHz: 337500 ticks = 100 ms
             while ((fifoOn && *NvReg(0x3244) != *NvReg(0x3240)) || (graphOn && *NvReg(0x400700) != 0)) {
                 waited = inl(0x8008) - start;
-                if (waited >= 337500u)
+                if (waited >= 337500u || ++iters >= 1000000u)
                     break;
             }
             hang->GpuWaitTicks = waited;
@@ -553,8 +572,8 @@ static KTIMER SmcRetryTimer; // the SMBus was in use when the DPC ran
 static KINTERRUPT SciInterrupt;
 
 static void WriteSmc(UCHAR Register, ULONG Value) {
-    while (!NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, Register, FALSE, Value))) {
-        // Retry until the SMC accepts the write.
+    for (int i = 0; i < 5 && !NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, Register, FALSE, Value)); i++) {
+        // Retry until the SMC accepts the write (bounded).
     }
 }
 
