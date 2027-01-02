@@ -334,7 +334,8 @@ func TestKernelBankPerfNoiseClamped(t *testing.T) {
 	// Category 3 (sched_sync): +100 bps <= 2*60=120 noise -> clamped to 0.
 	// Category 4 (storage_fs_cci): +250 bps > max(50, 2*50=100) -> +250.
 	// Category 5 (hw_loader): +0 bps -> 0.
-	// Mean = (250 + 0 + 0 + 250 + 0) / 5 = +100 pts (1.00% suite speedup = +100 pts).
+	// Category 6 (game_load): +100 bps > max(50, 2*10=20) -> +100.
+	// Mean = (250 + 0 + 0 + 250 + 0 + 100) / 6 = +100 pts (1.00% suite speedup = +100 pts).
 	r := JudgeKernelBank(KernelBankInput{
 		Categories: []KernelCategorySample{
 			{Category: "bulk_mem", DeltaBps: 250, NoiseBps: 20},
@@ -342,6 +343,7 @@ func TestKernelBankPerfNoiseClamped(t *testing.T) {
 			{Category: "sched_sync", DeltaBps: 100, NoiseBps: 60},
 			{Category: "storage_fs_cci", DeltaBps: 250, NoiseBps: 50},
 			{Category: "hw_loader", DeltaBps: 0, NoiseBps: 10},
+			{Category: "game_load", DeltaBps: 100, NoiseBps: 10},
 		},
 		BaseKeptBytes: 150000,
 		HeadKeptBytes: 150000,
@@ -350,7 +352,7 @@ func TestKernelBankPerfNoiseClamped(t *testing.T) {
 	if r.Verdict != "PASS" || r.PerfPts != 100 || r.NetPts != 100 || r.Fee != 100 || r.BankDelta != 0 {
 		t.Fatalf("unexpected noise-clamped perf result: %+v", r)
 	}
-	if len(r.CategoryPts) != 5 || r.CategoryPts[0] != 250 || r.CategoryPts[1] != 0 || r.CategoryPts[2] != 0 || r.CategoryPts[3] != 250 || r.CategoryPts[4] != 0 {
+	if len(r.CategoryPts) != 6 || r.CategoryPts[0] != 250 || r.CategoryPts[1] != 0 || r.CategoryPts[2] != 0 || r.CategoryPts[3] != 250 || r.CategoryPts[4] != 0 || r.CategoryPts[5] != 100 {
 		t.Fatalf("unexpected per-category clamped pts: %v", r.CategoryPts)
 	}
 }

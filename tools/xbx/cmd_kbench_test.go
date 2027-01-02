@@ -213,11 +213,14 @@ func TestKBenchStatsAndABComparison(t *testing.T) {
 	}
 
 	// Category parsing.
-	if m, err := parseKBenchCats("all"); err != nil || m != 0x1F {
+	if m, err := parseKBenchCats("all"); err != nil || m != 0x3F {
 		t.Fatalf("all mask: %#x %v", m, err)
 	}
 	if m, err := parseKBenchCats("bulk_mem, hw_loader"); err != nil || m != 0x11 {
 		t.Fatalf("subset mask: %#x %v", m, err)
+	}
+	if m, err := parseKBenchCats("game_load"); err != nil || m != 0x20 {
+		t.Fatalf("game_load mask: %#x %v", m, err)
 	}
 	if _, err := parseKBenchCats("bulk_mem,nonexistent"); err == nil {
 		t.Fatal("expected error for invalid category")
@@ -271,6 +274,7 @@ func TestKernelReceiptSchemaCompatibility(t *testing.T) {
 		{Category: "sched_sync", BaseCyc: 500, HeadCyc: 495, DeltaBps: 101, NoiseBps: 8, Items: 7},
 		{Category: "storage_fs_cci", BaseCyc: 2000, HeadCyc: 1960, DeltaBps: 204, NoiseBps: 15, Items: 8},
 		{Category: "hw_loader", BaseCyc: 600, HeadCyc: 594, DeltaBps: 101, NoiseBps: 8, Items: 4},
+		{Category: "game_load", BaseCyc: 5000000, HeadCyc: 4900000, DeltaBps: 204, NoiseBps: 18, Items: 2},
 	}
 	bank := ratchet.JudgeKernelBank(ratchet.KernelBankInput{
 		Categories:    kernelBankSamples(cats),
@@ -330,7 +334,7 @@ func TestKernelReceiptSchemaCompatibility(t *testing.T) {
 		t.Fatalf("unmarshal into h7 kernelReceipt: %v\n%s", err, raw)
 	}
 	if !got.OK || got.Mode != "ab" || got.BaseSHA != rec.BaseSHA || got.HeadSHA != rec.HeadSHA ||
-		got.BaseKeptBytes != 151552 || got.HeadKeptBytes != 147456 || len(got.Categories) != 5 {
+		got.BaseKeptBytes != 151552 || got.HeadKeptBytes != 147456 || len(got.Categories) != 6 {
 		t.Fatalf("h7 schema mismatch: %+v", got)
 	}
 	if got.Categories[0].Category != "bulk_mem" || got.Categories[0].BaseCyc != 10000 || got.Categories[0].HeadCyc != 9700 ||
@@ -355,8 +359,15 @@ func TestKernelReceiptSchemaCompatibility(t *testing.T) {
 func setupKProfEnv(t *testing.T) (*cmdEnv, map[string]uint32) {
 	t.Helper()
 	oldSettle, oldWarm := kbenchSettleFrames, kbenchWarmupPasses
+	oldGP, oldGPPoll := kbenchDefaultGameplayFrames, kbenchGameplayPoll
+	oldZC, oldZAddr, oldZStride := zcacheClearEnabled, zcacheTableAddr, zcacheSlotStride
 	kbenchSettleFrames, kbenchWarmupPasses = 0, 0
-	t.Cleanup(func() { kbenchSettleFrames, kbenchWarmupPasses = oldSettle, oldWarm })
+	kbenchDefaultGameplayFrames, kbenchGameplayPoll = 0, 5*time.Millisecond
+	t.Cleanup(func() {
+		kbenchSettleFrames, kbenchWarmupPasses = oldSettle, oldWarm
+		kbenchDefaultGameplayFrames, kbenchGameplayPoll = oldGP, oldGPPoll
+		zcacheClearEnabled, zcacheTableAddr, zcacheSlotStride = oldZC, oldZAddr, oldZStride
+	})
 	e := newCmdEnv(t)
 	e.f.mem = make([]byte, 0x4000)
 
@@ -465,23 +476,35 @@ func TestCmdKProfEndToEnd(t *testing.T) {
 
 func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 	oldTO, oldGap := kbenchRunTimeout, kbenchPollGap
+	oldWait, oldPGap := kprofResetWait, kprofPollGap
 	kbenchRunTimeout, kbenchPollGap = 2*time.Second, 10*time.Millisecond
-	t.Cleanup(func() { kbenchRunTimeout, kbenchPollGap = oldTO, oldGap })
+	kprofResetWait, kprofPollGap = 200*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		kbenchRunTimeout, kbenchPollGap = oldTO, oldGap
+		kprofResetWait, kprofPollGap = oldWait, oldPGap
+	})
 
 	e, syms := setupKProfEnv(t)
-	const aKBenchRep uint32 = fakeBase + 0x2000
+	fq := newFakeQ(e.f)
+	const (
+		aKProfBlk  uint32 = fakeBase + 0x1000
+		aKBenchRep uint32 = fakeBase + 0x2000
+	)
 	var boots []string
 	headFaster := true
 
-	writeReport := func(tag string, catMask, pmu uint32) {
-		mul := uint64(100)
+	mulFor := func(tag string) uint64 {
 		if tag == "thead" {
 			if headFaster {
-				mul = 95 // ~5.26% faster
-			} else {
-				mul = 110 // ~9.09% slower
+				return 95 // ~5.26% faster
 			}
+			return 110 // ~9.09% slower
 		}
+		return 100
+	}
+
+	writeReport := func(tag string, catMask, pmu uint32) {
+		mul := mulFor(tag)
 		var items []KBenchItem
 		if catMask&(1<<0) != 0 {
 			items = append(items, KBenchItem{CatId: 0, Flags: kbenchItemOK, Name: "memcpy_64k", Iters: 64, BytesPerOp: 65536, TotalCyc: 64 * mul * 1000, MinCyc: uint32(mul * 980), MaxCyc: uint32(mul * 1020), Pmc0: 64 * mul * 800, Pmc1: 640})
@@ -504,9 +527,51 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 		copy(e.f.mem[aKBenchRep-fakeBase:], rep)
 	}
 
+	fq.onScene = func(_ *fakeQ, _ qEntry) {
+		e.f.mapName = "b30"
+		mul := mulFor(e.f.tag)
+		// Simulate Ring-0 kprof accumulation during level load + gameplay.
+		le := binary.LittleEndian
+		if le.Uint32(e.f.mem[aKProfBlk-fakeBase+kprofOffEnabled:]) != 0 {
+			s0 := int(aKProfBlk-fakeBase) + kprofSlotsOff + 0*kprofSlotSize
+			le.PutUint32(e.f.mem[s0+0x18:], 500)
+			le.PutUint64(e.f.mem[s0+0x20:], mul*20000)
+			le.PutUint64(e.f.mem[s0+0x30:], mul*16000)
+			le.PutUint64(e.f.mem[s0+0x38:], mul*50)
+			s25 := int(aKProfBlk-fakeBase) + kprofSlotsOff + 25*kprofSlotSize
+			le.PutUint32(e.f.mem[s25+0x18:], 120)
+			le.PutUint64(e.f.mem[s25+0x20:], mul*80000)
+			le.PutUint64(e.f.mem[s25+0x30:], mul*64000)
+			le.PutUint64(e.f.mem[s25+0x38:], mul*150)
+		}
+		if e.f.tag == "tbase" {
+			time.Sleep(15 * time.Millisecond)
+		} else if headFaster {
+			time.Sleep(5 * time.Millisecond)
+		} else {
+			time.Sleep(30 * time.Millisecond)
+		}
+	}
+
 	e.f.onPoke = func(addr uint32, d []byte) {
 		le := binary.LittleEndian
 		switch addr {
+		case aKProfBlk + kprofOffPmuMode:
+			if len(d) >= 4 {
+				le.PutUint32(e.f.mem[aKProfBlk-fakeBase+0x20:], le.Uint32(d))
+			}
+		case aKProfBlk + kprofOffResetSeq:
+			if len(d) >= 4 {
+				seq := le.Uint32(d)
+				le.PutUint32(e.f.mem[aKProfBlk-fakeBase+0x1C:], seq)
+				for i := range kprofSlotCount {
+					off := int(aKProfBlk-fakeBase) + kprofSlotsOff + i*kprofSlotSize
+					le.PutUint32(e.f.mem[off+0x18:], 0)
+					le.PutUint64(e.f.mem[off+0x20:], 0)
+					le.PutUint64(e.f.mem[off+0x30:], 0)
+					le.PutUint64(e.f.mem[off+0x38:], 0)
+				}
+			}
 		case syms["g_kbench_req"]:
 			if len(d) >= 4 && le.Uint32(d) != 0 {
 				catMask := le.Uint32(e.f.mem[syms["g_kbench_cat"]-fakeBase:])
@@ -546,7 +611,7 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 	}
 	e.prints(0, "kbench single|memcpy_64k|qpc_read|MB/s|IPC", "kbench", "--cats", "bulk_mem,hw_loader", "--samples", "2")
 
-	// 2. ABBA mode with --save-receipt (PASS).
+	// 2. ABBA mode with --save-receipt (PASS) across all 6 canonical categories (including game_load).
 	state := t.TempDir()
 	t.Setenv("H7_STATE", state)
 	baseFile := locFile(t, "tbase.xbe", []byte("base-xbe"))
@@ -564,8 +629,14 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 		t.Fatalf("expected ABBA boot order, got %v", boots)
 	}
 	var ab KBenchABReceipt
-	if err := json.Unmarshal([]byte(out), &ab); err != nil || !ab.OK || ab.Mode != "ab" || ab.Bank.Verdict != "PASS" || len(ab.Categories) != 5 {
+	if err := json.Unmarshal([]byte(out), &ab); err != nil || !ab.OK || ab.Mode != "ab" || ab.Bank.Verdict != "PASS" || len(ab.Categories) != 6 || ab.Scene != kbenchDefaultScene {
 		t.Fatalf("unexpected AB json: %+v (err=%v)\n%s", ab, err, out)
+	}
+	if ab.Categories[5].Category != "game_load" || ab.Categories[5].Items != 2 {
+		t.Fatalf("expected 6th category game_load with 2 items, got %+v", ab.Categories[5])
+	}
+	if len(fq.Scenes) != 4 {
+		t.Fatalf("expected 4 scene loads across ABBA samples=2, got %d", len(fq.Scenes))
 	}
 	wantReceipt := filepath.Join(state, "receipts", "kernel_ab_abcdef12.json")
 	if ab.ReceiptPath != wantReceipt {
@@ -585,18 +656,226 @@ func TestCmdKBenchSingleAndABBAEndToEnd(t *testing.T) {
 		t.Fatalf("expected FAIL kernel/bank (exit 1), got exit %d:\n%s", code, out)
 	}
 
-	// 4. Refusals before touching the console (including partial --cats with --save-receipt).
+	// 4. Refusals before touching the console (including partial --cats missing game_load with --save-receipt).
 	beforeRx := e.f.rx.Load()
 	e.warns(2, "unknown kbench category", "kbench", "--cats", "bogus")
 	e.warns(2, "--samples", "kbench", "--samples", "0")
 	e.warns(2, "--pmu", "kbench", "--pmu", "7")
+	e.warns(2, "--gameplay-frames", "kbench", "--gameplay-frames", "-1")
+	e.warns(2, "no-level", "kbench", "--cats", "game_load", "--scene", "bad scene!")
+	e.warns(2, "bad-name", "kbench", "--cats", "game_load", "--scene", "b30_bad scene!")
 	e.warns(2, "both --base and --head", "kbench", "--base", baseFile)
 	e.warns(2, "--save-receipt requires A/B", "kbench", "--save-receipt", "--head-sha", "abcdef12")
-	e.warns(2, "--save-receipt requires --cats all", "kbench", "--cats", "bulk_mem,hw_loader", "--base", baseFile, "--head", headFile, "--head-sha", "abcdef12", "--save-receipt")
+	e.warns(2, "--save-receipt requires --cats all", "kbench", "--cats", "bulk_mem,alloc_mm,sched_sync,storage_fs_cci,hw_loader", "--base", baseFile, "--head", headFile, "--head-sha", "abcdef12", "--save-receipt")
 	relFile := locFile(t, "trel.xbe", []byte("rel"))
 	e.nm("trel", map[string]uint32{"other": 0x1000})
 	e.warns(2, "no-link", "kbench", "--base", relFile, "--head", relFile)
 	if e.f.rx.Load() != beforeRx {
 		t.Fatalf("refused kbench commands sent %d datagrams", e.f.rx.Load()-beforeRx)
+	}
+}
+
+func TestKBenchGameLoadKProfAndZCache(t *testing.T) {
+	oldWait, oldPGap := kprofResetWait, kprofPollGap
+	kprofResetWait, kprofPollGap = 200*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { kprofResetWait, kprofPollGap = oldWait, oldPGap })
+
+	testData(t, "", "")
+	e, _ := setupKProfEnv(t)
+	fq := newFakeQ(e.f)
+
+	// Start on ui with active main menu widget so EnsureMenu + SceneLoad follow the exact ui->b30 path.
+	le := binary.LittleEndian
+	e.f.mapName = "ui"
+	le.PutUint32(e.f.mem[fakeTopCell-fakeBase:], fakeWidget)
+	e.f.mem[fakeActiveCell-fakeBase] = 1
+	le.PutUint32(e.f.mem[fakeWidget-fakeBase+4:], fakeNameStr)
+	copy(e.f.mem[fakeNameStr-fakeBase:], "the_main_menu\x00")
+
+	// Place the 6-slot Halo CE Z: cache table inside fakeXL memory to verify slot invalidation.
+	const (
+		aKProfBlk   uint32 = fakeBase + 0x1000
+		aZCacheBase uint32 = fakeBase + 0x3000
+		zStride     uint32 = 0x10
+	)
+	zcacheClearEnabled = true
+	zcacheTableAddr = aZCacheBase
+	zcacheSlotStride = zStride
+	slotNames := [6]string{"a30", "b30", "ui", "bloodgulch", "wizard", "hangemhigh"}
+	seedZCache := func() {
+		for i, nm := range slotNames {
+			off := int(aZCacheBase-fakeBase) + i*int(zStride)
+			copy(e.f.mem[off:off+int(zStride)], make([]byte, zStride))
+			copy(e.f.mem[off:], nm)
+		}
+	}
+	seedZCache()
+
+	var enableSeq []uint32
+	fq.onScene = func(_ *fakeQ, _ qEntry) {
+		e.f.mapName = "b30"
+		// Populate 2 Ring-0 kprof slots while Enabled == 1.
+		if le.Uint32(e.f.mem[aKProfBlk-fakeBase+kprofOffEnabled:]) != 0 {
+			s0 := int(aKProfBlk-fakeBase) + kprofSlotsOff + 0*kprofSlotSize
+			le.PutUint32(e.f.mem[s0+0x18:], 100)
+			le.PutUint64(e.f.mem[s0+0x20:], 1200000)
+			le.PutUint64(e.f.mem[s0+0x30:], 960000)
+			le.PutUint64(e.f.mem[s0+0x38:], 300)
+			s25 := int(aKProfBlk-fakeBase) + kprofSlotsOff + 25*kprofSlotSize
+			le.PutUint32(e.f.mem[s25+0x18:], 40)
+			le.PutUint64(e.f.mem[s25+0x20:], 3800000)
+			le.PutUint64(e.f.mem[s25+0x30:], 3040000)
+			le.PutUint64(e.f.mem[s25+0x38:], 900)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	e.f.onPoke = func(addr uint32, d []byte) {
+		switch addr {
+		case aKProfBlk + kprofOffPmuMode:
+			if len(d) >= 4 {
+				le.PutUint32(e.f.mem[aKProfBlk-fakeBase+0x20:], le.Uint32(d))
+			}
+		case aKProfBlk + kprofOffResetSeq:
+			if len(d) >= 4 {
+				seq := le.Uint32(d)
+				le.PutUint32(e.f.mem[aKProfBlk-fakeBase+0x1C:], seq)
+				for i := range kprofSlotCount {
+					off := int(aKProfBlk-fakeBase) + kprofSlotsOff + i*kprofSlotSize
+					le.PutUint32(e.f.mem[off+0x18:], 0)
+					le.PutUint64(e.f.mem[off+0x20:], 0)
+					le.PutUint64(e.f.mem[off+0x30:], 0)
+					le.PutUint64(e.f.mem[off+0x38:], 0)
+				}
+			}
+		case aKProfBlk + kprofOffEnabled:
+			if len(d) >= 4 {
+				enableSeq = append(enableSeq, le.Uint32(d))
+			}
+		}
+	}
+
+	// Run 2 single-build samples of game_load with 14 gameplay Presents:
+	// Sample 1 starts on ui -> SceneLoad(b30_warthog, levels\b30\b30).
+	// Sample 2 starts on b30 -> DirectMap(b30) + SceneLoad(b30_warthog, "") to force a fresh full reload.
+	code, out, errs := e.run("kbench", "--cats", "game_load", "--scene", "b30_warthog", "--gameplay-frames", "14", "--samples", "2", "--pmu", "0", "--json")
+	if code != ExitOK {
+		t.Fatalf("kbench game_load failed: %d\n%s\n%s", code, out, errs)
+	}
+
+	// Verify Z: cache slots 0, 1, 3, 4, 5 were invalidated (first byte == 0) while slot 2 ("ui") stayed intact.
+	for i := range 6 {
+		off := int(aZCacheBase-fakeBase) + i*int(zStride)
+		if i == 2 {
+			if got := cstr(e.f.mem[off : off+int(zStride)]); got != "ui" {
+				t.Fatalf("Z: cache slot 2 (ui) was modified: got %q, want %q", got, "ui")
+			}
+		} else if e.f.mem[off] != 0 {
+			t.Fatalf("Z: cache slot %d was not invalidated (first byte = 0x%02x)", i, e.f.mem[off])
+		}
+	}
+
+	// Verify kprof enable -> disable sequence across both samples.
+	if len(enableSeq) != 4 || enableSeq[0] != 1 || enableSeq[1] != 0 || enableSeq[2] != 1 || enableSeq[3] != 0 {
+		t.Fatalf("expected kprof enable/disable sequence [1 0 1 0], got %v", enableSeq)
+	}
+	// Verify Sample 1 loaded via SceneLoad(levels\b30\b30) and Sample 2 forced DirectMap(b30) + SceneLoad("").
+	if len(fq.Scenes) != 2 || len(fq.Maps) != 1 {
+		t.Fatalf("expected 2 SceneLoads and 1 DirectMap (sample 2 reload), got scenes=%d maps=%d", len(fq.Scenes), len(fq.Maps))
+	}
+
+	var res struct {
+		OK             bool            `json:"ok"`
+		Mode           string          `json:"mode"`
+		Scene          string          `json:"scene"`
+		GameplayFrames uint32          `json:"gameplay_frames"`
+		Items          []KBenchItemAgg `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal game_load json: %v\n%s", err, out)
+	}
+	if !res.OK || res.Mode != "single" || res.Scene != "b30_warthog" || res.GameplayFrames != 14 || len(res.Items) != 2 {
+		t.Fatalf("unexpected game_load json: %+v\n%s", res, out)
+	}
+	wall, kprofIt := res.Items[0], res.Items[1]
+	if wall.Category != "game_load" || wall.CatId != 5 || wall.Name != "game_load_wall" || wall.Status != "ok" || wall.Samples != 2 || wall.MedCycPerOp <= 0 {
+		t.Fatalf("unexpected game_load_wall item: %+v", wall)
+	}
+	if kprofIt.Category != "game_load" || kprofIt.CatId != 5 || kprofIt.Name != "game_load_kprof_cyc" || kprofIt.Status != "ok" || kprofIt.Samples != 2 ||
+		kprofIt.MedCycPerOp != 5000000 || kprofIt.MedPmc0PerOp != 4000000 || kprofIt.MedPmc1PerOp != 1200 {
+		t.Fatalf("unexpected game_load_kprof_cyc item: %+v", kprofIt)
+	}
+
+	// Verify direct runGameLoadPass call, zcacheClearEnabled=false skip, zero-cycle kprof failure,
+	// and kprof reset timeout + cleanup disable path.
+	ctx := &Ctx{Ticket: "630", Timeout: 2 * time.Second, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
+	if rc := ctx.withSession(func(s *Session) int {
+		seedZCache()
+		zcacheClearEnabled = false
+		if items, err := runGameLoadPass(s, "b30_warthog", 0, 0); err != nil || len(items) != 2 || items[1].TotalCyc != 5000000 {
+			t.Fatalf("direct runGameLoadPass failed: items=%+v err=%v", items, err)
+		}
+		if e.f.mem[aZCacheBase-fakeBase] == 0 {
+			t.Fatal("zcacheClearEnabled=false should not poke Z: cache slots")
+		}
+		// Bad scene name fails inside runGameLoadPass and runKBenchFullPass (covers try3 error path).
+		if _, err := runGameLoadPass(s, "bad scene!", 0, 0); err == nil {
+			t.Fatal("expected bad scene error from runGameLoadPass")
+		}
+		if _, err := s.runKBenchFullPass(kbenchCatGameLoadMask, 0, "bad scene!", 0); err == nil {
+			t.Fatal("expected bad scene error from runKBenchFullPass")
+		}
+		// Zero-cycle kprof marks game_load_kprof_cyc failed.
+		origOnScene := fq.onScene
+		fq.onScene = func(_ *fakeQ, _ qEntry) { e.f.mapName = "b30" }
+		if items, err := runGameLoadPass(s, "b30_warthog", 0, 0); err != nil || len(items) != 2 || items[1].Flags != kbenchItemFailed {
+			t.Fatalf("expected kbenchItemFailed on 0 kprof cycles: items=%+v err=%v", items, err)
+		}
+		fq.onScene = origOnScene
+		// kprof reset timeout fails cleanly and disables kprof via defer cleanup.
+		oldOnPoke := e.f.onPoke
+		e.f.onPoke = func(addr uint32, d []byte) {
+			if addr == aKProfBlk+kprofOffResetSeq {
+				return // do not advance AppliedResetSeq
+			}
+			oldOnPoke(addr, d)
+		}
+		kprofResetWait = 25 * time.Millisecond
+		if _, err := runGameLoadPass(s, "b30_warthog", 0, 0); err == nil || !strings.Contains(err.Error(), "kprof reset timed out") {
+			t.Fatalf("expected kprof reset timeout error, got %v", err)
+		}
+		if le.Uint32(e.f.mem[aKProfBlk-fakeBase+kprofOffEnabled:]) != 0 {
+			t.Fatal("expected defer cleanup to disable kprof on reset timeout")
+		}
+		// pollStatusUntil returns ok=false cleanly on timeout.
+		if _, ok, err := s.pollStatusUntil("timeout test", 10*time.Millisecond, func(StatusInfo) bool { return false }); err != nil || ok {
+			t.Fatalf("expected pollStatusUntil timeout ok=false err=nil, got ok=%v err=%v", ok, err)
+		}
+		// Frozen Presents during gameplayFrames times out cleanly.
+		e.f.onPoke = oldOnPoke
+		kprofResetWait = 200 * time.Millisecond
+		oldGPLim, oldGPBud := kbenchGameplayLimit, kbenchGameplayFrameBudget
+		kbenchGameplayLimit, kbenchGameplayFrameBudget = 40*time.Millisecond, 0
+		defer func() { kbenchGameplayLimit, kbenchGameplayFrameBudget = oldGPLim, oldGPBud }()
+		fq.onScene = func(_ *fakeQ, _ qEntry) {
+			e.f.mapName = "b30"
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				e.f.freeze.Store(true)
+			}()
+		}
+		if _, err := runGameLoadPass(s, "b30_warthog", 0, 5000); err == nil || !strings.Contains(err.Error(), "gameplay Presents") {
+			t.Fatalf("expected gameplay timeout error, got %v", err)
+		}
+		e.f.freeze.Store(false)
+		fq.onScene = origOnScene
+		// Protected address refusal in invalidateHaloZCache (status 1 at fakeBase+0x800).
+		zcacheClearEnabled = true
+		zcacheTableAddr = fakeBase + 0x800
+		if err := invalidateHaloZCache(s); err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Fatalf("expected zcache protected poke refusal, got %v", err)
+		}
+		return ExitOK
+	}); rc != ExitOK {
+		t.Fatalf("withSession failed: rc=%d", rc)
 	}
 }

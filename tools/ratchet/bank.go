@@ -364,16 +364,17 @@ type KernelBankResult struct {
 	Reason          string
 }
 
-// CanonicalKernelCategories lists the exact 5 required unique kernel benchmark categories.
+// CanonicalKernelCategories lists the exact 6 required unique kernel benchmark categories.
 var CanonicalKernelCategories = []string{
 	"alloc_mm",
 	"bulk_mem",
+	"game_load",
 	"hw_loader",
 	"sched_sync",
 	"storage_fs_cci",
 }
 
-// ValidateKernelCategories enforces that all 5 canonical kernel benchmark categories are present exactly once.
+// ValidateKernelCategories enforces that all 6 canonical kernel benchmark categories are present exactly once.
 func ValidateKernelCategories(cats []KernelCategorySample) error {
 	if len(cats) == 0 {
 		return fmt.Errorf("no kernel categories measured")

@@ -32,7 +32,10 @@ const (
 	kbenchMaxItems         = 40
 	kbenchItemSize         = 0x48
 	kbenchItemsOff         = 0x20
-	kbenchCatAllMask       = 0x1F
+	kbenchKernelCatMask    = 0x1F
+	kbenchCatGameLoad      = 5
+	kbenchCatGameLoadMask  = 1 << kbenchCatGameLoad
+	kbenchCatAllMask       = 0x3F
 	kbenchItemOK           = 0x01
 	kbenchItemSkipped      = 0x02
 	kbenchItemFailed       = 0x04
@@ -41,23 +44,35 @@ const (
 	kbenchStatusComplete   = 2
 	kbenchStatusError      = 3
 	kbenchDefaultCPUKhz    = 733333
+	kbenchDefaultScene     = "b30_warthog"
+	haloZCacheDefaultAddr  = uint32(0x002DFCC4)
+	haloZCacheDefaultStrid = uint32(0x80C)
 )
 
 var (
-	kbenchRunTimeout   = 90 * xsec
-	kbenchPollGap      = 100 * xms
-	kprofResetWait     = 500 * xms
-	kprofPollGap       = 25 * xms
-	kbenchSettleFrames = uint32(360) // wait past intro Bink/ui.map load before ABBA timing (0 in unit tests)
-	kbenchSettleLimit  = 15 * xsec
-	kbenchWarmupPasses = 1 // discarded warm-up pass after each ABBA relaunch (0 in unit tests)
+	kbenchRunTimeout            = 90 * xsec
+	kbenchPollGap               = 100 * xms
+	kprofResetWait              = 500 * xms
+	kprofPollGap                = 25 * xms
+	kbenchSettleFrames          = uint32(520) // wait past second intro Bink (~frame 479) to quiet ui menu (0 in unit tests)
+	kbenchSettleLimit           = 20 * xsec
+	kbenchWarmupPasses          = 1 // discarded microbenchmark warm-up pass after each ABBA relaunch (0 in unit tests)
+	kbenchDefaultGameplayFrames = uint32(90)
+	kbenchGameplayPoll          = 50 * xms
+	kbenchGameplayLimit         = 30 * xsec
+	kbenchGameplayFrameBudget   = 100 * xms
+	zcacheClearEnabled          = true
+	zcacheTableAddr             = haloZCacheDefaultAddr
+	zcacheSlotStride            = haloZCacheDefaultStrid
+	zcacheClearSlots            = [...]uint32{0, 1, 3, 4, 5} // skip slot 2 (currently loaded ui map)
 
-	kbenchCatNames = [5]string{
+	kbenchCatNames = [6]string{
 		"bulk_mem",
 		"alloc_mm",
 		"sched_sync",
 		"storage_fs_cci",
 		"hw_loader",
+		"game_load",
 	}
 
 	kbenchGitBaseSHA = func() string {
@@ -465,6 +480,8 @@ type KBenchABReceipt struct {
 	HeadSHA         string                   `json:"head_sha"`
 	Samples         int                      `json:"samples"`
 	PmuMode         uint32                   `json:"pmu_mode"`
+	Scene           string                   `json:"scene,omitempty"`
+	GameplayFrames  uint32                   `json:"gameplay_frames,omitempty"`
 	BaseKeptBytes   int64                    `json:"base_kept_bytes"`
 	HeadKeptBytes   int64                    `json:"head_kept_bytes"`
 	Categories      []KBenchCategoryResult   `json:"categories"`
@@ -500,7 +517,7 @@ func compareKBenchAB(baseReps, headReps []*KBenchReport) ([]KBenchCategoryResult
 		sumLnRatio float64
 		sumSqNoise float64
 	}
-	var cats [5]catAcc
+	var cats [len(kbenchCatNames)]catAcc
 	for _, h := range headItems {
 		if h.Status != "ok" || h.MedCycPerOp <= 0 || int(h.CatId) >= len(cats) {
 			continue
@@ -762,6 +779,232 @@ func (s *Session) runKBenchPass(catMask, pmu uint32) (*KBenchReport, error) {
 	return rep, nil
 }
 
+// invalidateHaloZCache zeros the first ASCII map-name byte of Halo CE's Z: cache slots
+// 0, 1, 3, 4, 5 (at 0x002DFCC4 + slot*0x80C; slot 2 is skipped so ui stays intact) so the
+// next map load always performs a full D:\maps\ -> Z:\cache00*.map recache + loading screen.
+func invalidateHaloZCache(s *Session) (err error) {
+	defer catch(&err)
+	if !zcacheClearEnabled {
+		return nil
+	}
+	pokes := make(xpw, 0, len(zcacheClearSlots))
+	for _, slot := range zcacheClearSlots {
+		pokes = append(pokes, PokeReq{Addr: zcacheTableAddr + slot*zcacheSlotStride, Data: xbs{0}})
+	}
+	for i, st := range try(s.X.Poke(pokes, s.Soon())) {
+		// Status 2 = out of bounds (skip gracefully in unit tests with small fakeXL buffers).
+		if st != 0 && st != 2 {
+			bail("zcache invalidate poke slot %d refused: %s", zcacheClearSlots[i], pokeStatusText(st))
+		}
+	}
+	return nil
+}
+
+func (s *Session) pollStatusUntil(during string, limit xdur, pred func(StatusInfo) bool) (st StatusInfo, ok bool, err error) {
+	defer catch(&err)
+	for end := xnow().Add(limit); xnow().Before(end); xslp(kbenchGameplayPoll) {
+		cur, _, perr := s.X.Status(stepDeadline(end))
+		if perr == nil {
+			tryOK(s.checkBoot(cur.Boot, during))
+			if pred(cur) {
+				return cur, true, nil
+			}
+		} else if !xis(perr, errTimeout) {
+			return StatusInfo{}, false, perr
+		}
+	}
+	return StatusInfo{}, false, nil
+}
+
+// runGameLoadPass triggers a real Halo CE level loading screen + live gameplay window while
+// profiling Ring-0 kernel cycles and PMU counters via XK_KPROF_BLOCK, returning 2 KBenchItem
+// entries for category 5 (game_load): game_load_wall and game_load_kprof_cyc.
+func runGameLoadPass(s *Session, scene string, pmu uint32, gameplayFrames uint32) ([]KBenchItem, error) {
+	items, _, _, err := runGameLoadPassDetail(s, scene, pmu, gameplayFrames)
+	return items, err
+}
+
+func runGameLoadPassDetail(s *Session, scene string, pmu uint32, gameplayFrames uint32) (items []KBenchItem, cpuKhz uint32, pmuPresent uint32, err error) {
+	defer catch(&err)
+	rows := try(loadScenes())
+	level, diff, code, msg := resolveScene(rows, scene, "", "")
+	if code != "" {
+		bail("%s: %s", code, msg)
+	}
+	pm := try(loadPads())
+	kprofAddr := try(s.readKProfPtr(tableLookup(try(s.Symbols()))))
+
+	// Step 1: Check current map, ensure UI menu is ready if on ui, and invalidate Z: cache slots.
+	st0, _ := try2(s.status())
+	tryOK(s.checkBoot(st0.Boot, "kbench game_load"))
+	if xeq(st0.Map, "ui") {
+		try(s.EnsureMenu(pm, ""))
+	}
+	tryOK(invalidateHaloZCache(s))
+
+	// Step 2: Reset and enable Ring-0 kprof, then wait for AppliedResetSeq == ResetSeq.
+	blk := try(s.readKProfBlock(kprofAddr))
+	cpuKhz = uint32(kbenchDefaultCPUKhz)
+	if blk.BenchReportAddr != 0 {
+		if v, ok, perr := s.peekU32(blk.BenchReportAddr + 0x18); perr == nil && ok && v > 0 {
+			cpuKhz = v
+		}
+	}
+	wantResetSeq := blk.ResetSeq + 1
+	for i, st := range try(s.X.Poke(xpw{
+		{Addr: kprofAddr + kprofOffPmuMode, Data: appendU32(nil, pmu)},
+		{Addr: kprofAddr + kprofOffResetSeq, Data: appendU32(nil, wantResetSeq)},
+		{Addr: kprofAddr + kprofOffEnabled, Data: appendU32(nil, 1)},
+	}, s.Soon())) {
+		if st != 0 {
+			bail("kprof game_load enable poke #%d refused: %s", i, pokeStatusText(st))
+		}
+	}
+	kprofOn := true
+	defer func() {
+		if kprofOn {
+			_ = s.pokeU32(kprofAddr+kprofOffEnabled, 0, "kprof game_load cleanup")
+		}
+	}()
+
+	resetApplied := false
+	for end := xnow().Add(kprofResetWait); xnow().Before(end); xslp(kprofPollGap) {
+		if cur, perr := s.readKProfBlock(kprofAddr); perr == nil {
+			blk = cur
+			if blk.AppliedResetSeq == wantResetSeq {
+				resetApplied = true
+				break
+			}
+		} else if !xis(perr, errTimeout) {
+			return nil, 0, 0, perr
+		}
+	}
+	if !resetApplied {
+		bail("kprof reset timed out after %v waiting for applied_reset_seq=%d (got %d)", kprofResetWait, wantResetSeq, blk.AppliedResetSeq)
+	}
+
+	// Step 3: Record t0, trigger a full Halo CE level load + scene restore, wait until target map
+	// is active and Presents advances.
+	t0 := xnow()
+	if xeq(st0.Map, level) {
+		// Already on target map (e.g. single-build multi-sample pass 2+): DirectMap forces a
+		// fresh map load screen (xq.c: e->kind == XQ_MAP), then SceneLoad restores Z:\core.bin.
+		try(s.DirectMap(level, diff))
+		try(s.SceneLoad(scene, "", diff))
+	} else {
+		try(s.SceneLoad(scene, mapPathOf(level), diff))
+	}
+
+	var pBase uint32
+	haveBase := false
+	loadWait := kbenchGameplayLimit
+	if w, werr := s.jobWait(); werr == nil && w > loadWait {
+		loadWait = w
+	}
+	readySt, ready := try2(s.pollStatusUntil("kbench game_load confirm", loadWait, func(cur StatusInfo) bool {
+		if !xeq(cur.Map, level) {
+			return false
+		}
+		if !haveBase {
+			pBase, haveBase = cur.Presents, true
+			return false
+		}
+		return int32(cur.Presents-pBase) > 0
+	}))
+	if !ready {
+		bail("kbench game_load: target map %q did not become active with advancing Presents within %v", level, loadWait)
+	}
+	tLoad := xsince(t0)
+
+	// Step 4: Wait for gameplayFrames additional Presents on the live loaded level.
+	if gameplayFrames > 0 {
+		targetPresents := readySt.Presents + gameplayFrames
+		gpLimit := max(kbenchGameplayLimit, xdur(gameplayFrames)*kbenchGameplayFrameBudget)
+		_, reached := try2(s.pollStatusUntil("kbench game_load gameplay", gpLimit, func(cur StatusInfo) bool {
+			return int32(cur.Presents-targetPresents) >= 0
+		}))
+		if !reached {
+			bail("kbench game_load timed out after %v waiting for %d gameplay Presents on %s", gpLimit, gameplayFrames, level)
+		}
+	}
+
+	// Step 5: Disable kprof and read XK_KPROF_BLOCK to sum cycles & PMU across all 32 slots.
+	tryOK(s.pokeU32(kprofAddr+kprofOffEnabled, 0, "kprof game_load disable"))
+	kprofOn = false
+
+	blk = try(s.readKProfBlock(kprofAddr))
+	var totalKProfCyc, totalPmc0, totalPmc1 uint64
+	for _, sl := range blk.Slots {
+		totalKProfCyc += sl.TotalCyc
+		totalPmc0 += sl.Pmc0Sum
+		totalPmc1 += sl.Pmc1Sum
+	}
+
+	// Step 6: Emit 2 KBenchItem entries for category 5 (game_load).
+	wallCyc := max(uint64(1), uint64(math.Round(tLoad.Seconds()*float64(cpuKhz)*1000.0)))
+	wallU32 := uint32(min(wallCyc, math.MaxUint32))
+	kprofU32 := uint32(min(totalKProfCyc, math.MaxUint32))
+	kprofFlags := uint8(kbenchItemOK)
+	if totalKProfCyc == 0 {
+		kprofFlags = kbenchItemFailed
+	}
+	items = []KBenchItem{
+		{
+			CatId:    kbenchCatGameLoad,
+			Category: kbenchCatName(kbenchCatGameLoad),
+			Flags:    kbenchItemOK,
+			Name:     "game_load_wall",
+			Iters:    1,
+			TotalCyc: wallCyc,
+			MinCyc:   wallU32,
+			MaxCyc:   wallU32,
+		},
+		{
+			CatId:    kbenchCatGameLoad,
+			Category: kbenchCatName(kbenchCatGameLoad),
+			Flags:    kprofFlags,
+			Name:     "game_load_kprof_cyc",
+			Iters:    1,
+			TotalCyc: totalKProfCyc,
+			MinCyc:   kprofU32,
+			MaxCyc:   kprofU32,
+			Pmc0:     totalPmc0,
+			Pmc1:     totalPmc1,
+		},
+	}
+	return items, cpuKhz, blk.PmuPresent, nil
+}
+
+func (s *Session) runKBenchFullPass(catMask, pmu uint32, scene string, gameplayFrames uint32) (rep *KBenchReport, err error) {
+	defer catch(&err)
+	if kernelMask := catMask & kbenchKernelCatMask; kernelMask != 0 {
+		rep = try(s.runKBenchPass(kernelMask, pmu))
+	}
+	if catMask&kbenchCatGameLoadMask != 0 {
+		glItems, cpuKhz, pmuPresent := try3(runGameLoadPassDetail(s, scene, pmu, gameplayFrames))
+		if rep == nil {
+			rep = &KBenchReport{
+				Version:    kbenchVersion,
+				Size:       kbenchReportSize,
+				PmuMode:    pmu,
+				Status:     kbenchStatusComplete,
+				CpuKhz:     cpuKhz,
+				PmuPresent: pmuPresent,
+			}
+		}
+		rep.Items = append(rep.Items, glItems...)
+		rep.Count = uint32(len(rep.Items))
+	}
+	return rep, nil
+}
+
+func try3[T, U, V any](a T, b U, c V, err error) (T, U, V) {
+	if err != nil {
+		panic(tryErr{err})
+	}
+	return a, b, c
+}
+
 // ---- formatting ----
 
 type kprofSlotJSON struct {
@@ -991,13 +1234,15 @@ Exit codes: 0 ok; 1 failed; 2 refused; 3 console down.`, func(fs xfs) xrun {
 		}
 	})
 
-	regS("kbench", "run OXOS in-kernel microbenchmark suite (ordinal 454)", "xbx --ticket N kbench [--cats all|a,b] [--samples 3] [--pmu 0] [--base A.xbe --head B.xbe [--base-kept-bytes N --head-kept-bytes N] [--base-sha S --head-sha S] [--save-receipt]]", `
-Runs the dev-only OXOS in-kernel microbenchmark suite (XkKBenchRun via g_kbench_*); with --base/--head runs ABBA A/B judged via ratchet.JudgeKernelBank.
+	regS("kbench", "run OXOS in-kernel microbenchmark suite (ordinal 454)", "xbx --ticket N kbench [--cats all|a,b] [--samples 3] [--pmu 0] [--scene b30_warthog] [--gameplay-frames 90] [--base A.xbe --head B.xbe [--base-kept-bytes N --head-kept-bytes N] [--base-sha S --head-sha S] [--save-receipt]]", `
+Runs the dev-only OXOS in-kernel microbenchmark suite (XkKBenchRun via g_kbench_*) plus real Halo CE game_load profiling; with --base/--head runs ABBA A/B judged via ratchet.JudgeKernelBank.
 Example: xbx --ticket 9 kbench --cats all --samples 3 --pmu 0 --json
 Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`, func(fs xfs) xrun {
-		catsFlag := fs.String("cats", "all", "categories: all or comma list of bulk_mem,alloc_mm,sched_sync,storage_fs_cci,hw_loader")
+		catsFlag := fs.String("cats", "all", "categories: all or comma list of bulk_mem,alloc_mm,sched_sync,storage_fs_cci,hw_loader,game_load")
 		samples := fs.Int("samples", 3, "passes per build (ABBA interleaved in A/B mode)")
 		pmu := fs.Int("pmu", 0, "P6 PMU preset (0..3, 255 RDTSC-only)")
+		sceneFlag := fs.String("scene", kbenchDefaultScene, "saved Halo CE scene for game_load category")
+		gameplayFrames := fs.Int("gameplay-frames", int(kbenchDefaultGameplayFrames), "live gameplay Presents to profile after level load")
 		baseXBE := fs.String("base", "", "base .xbe (A) for ABBA comparison")
 		headXBE := fs.String("head", "", "head .xbe (B) for ABBA comparison")
 		baseKept := fs.Int64("base-kept-bytes", 0, "base release kernel kept bytes")
@@ -1013,6 +1258,8 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 				return c.use("--samples must be >= 1")
 			case !validPmuMode(*pmu):
 				return c.use("--pmu must be 0..3 or 255")
+			case *gameplayFrames < 0:
+				return c.use("--gameplay-frames must be >= 0")
 			case (*baseXBE == "") != (*headXBE == ""):
 				return c.use("give both --base and --head for A/B mode, or neither")
 			case *baseKept < 0 || *headKept < 0:
@@ -1022,12 +1269,18 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 			if err != nil {
 				return c.use(err.Error())
 			}
+			if catMask&kbenchCatGameLoadMask != 0 {
+				rows := must(loadScenes())
+				if _, _, code, msg := resolveScene(rows, *sceneFlag, "", ""); code != "" {
+					return c.Refuse(code, msg)
+				}
+			}
 			ab := *baseXBE != ""
 			if *saveReceipt && !ab {
 				return c.use("--save-receipt requires A/B mode (--base and --head)")
 			}
 			if *saveReceipt && catMask != kbenchCatAllMask {
-				return c.use("--save-receipt requires --cats all (all 5 canonical categories)")
+				return c.use("--save-receipt requires --cats all (all 6 canonical categories)")
 			}
 			*headSHA = benchSHA(*headSHA)
 			if ab && *baseSHA == "" {
@@ -1064,7 +1317,7 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 				if !ab {
 					reps := make([]*KBenchReport, 0, *samples)
 					for range *samples {
-						reps = append(reps, mustS(s.runKBenchPass(catMask, uint32(*pmu))))
+						reps = append(reps, mustS(s.runKBenchFullPass(catMask, uint32(*pmu), *sceneFlag, uint32(*gameplayFrames))))
 					}
 					items := aggregateKBenchSamples(reps)
 					last := reps[len(reps)-1]
@@ -1080,6 +1333,10 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 						"pmu_present": last.PmuPresent != 0,
 						"cpu_khz":     last.CpuKhz,
 						"items":       items,
+					}
+					if catMask&kbenchCatGameLoadMask != 0 {
+						out["scene"] = *sceneFlag
+						out["gameplay_frames"] = uint32(*gameplayFrames)
 					}
 					if *headSHA != "" {
 						out["head_sha"] = *headSHA
@@ -1097,6 +1354,7 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 
 				var reps [2][]*KBenchReport
 				var tags [2]string
+				kernelMask := catMask & kbenchKernelCatMask
 				for i := range *samples {
 					for j := range rems {
 						k := j ^ (i & 1)
@@ -1106,10 +1364,15 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 						}
 						tags[k] = r.Hello.Tag
 						mustSOK(s.waitKBenchQuiet(r.Hello.Boot))
-						for range kbenchWarmupPasses {
-							_ = mustS(s.runKBenchPass(catMask, uint32(*pmu)))
+						if catMask&kbenchCatGameLoadMask != 0 {
+							mustSOK(s.waitMenuUp())
 						}
-						reps[k] = append(reps[k], mustS(s.runKBenchPass(catMask, uint32(*pmu))))
+						if kernelMask != 0 {
+							for range kbenchWarmupPasses {
+								_ = mustS(s.runKBenchPass(kernelMask, uint32(*pmu)))
+							}
+						}
+						reps[k] = append(reps[k], mustS(s.runKBenchFullPass(catMask, uint32(*pmu), *sceneFlag, uint32(*gameplayFrames))))
 					}
 				}
 
@@ -1139,20 +1402,24 @@ Exit codes: 0 passed; 1 failed or kernel/bank FAIL; 2 refused; 3 console down.`,
 				}
 
 				rec := KBenchABReceipt{
-					OK:            bankRes.Verdict == "PASS" && allItemsOK,
-					Mode:          "ab",
-					BaseTag:       tags[0],
-					HeadTag:       tags[1],
-					BaseSHA:       *baseSHA,
-					HeadSHA:       *headSHA,
-					Samples:       *samples,
-					PmuMode:       uint32(*pmu),
-					BaseKeptBytes: *baseKept,
-					HeadKeptBytes: *headKept,
-					Categories:    cats,
-					Bank:          bankRes,
-					BaseItems:     baseItems,
-					HeadItems:     headItems,
+					OK:             bankRes.Verdict == "PASS" && allItemsOK,
+					Mode:           "ab",
+					BaseTag:        tags[0],
+					HeadTag:        tags[1],
+					BaseSHA:        *baseSHA,
+					HeadSHA:        *headSHA,
+					Samples:        *samples,
+					PmuMode:        uint32(*pmu),
+					BaseKeptBytes:  *baseKept,
+					HeadKeptBytes:  *headKept,
+					Categories:     cats,
+					Bank:           bankRes,
+					BaseItems:      baseItems,
+					HeadItems:      headItems,
+				}
+				if catMask&kbenchCatGameLoadMask != 0 {
+					rec.Scene = *sceneFlag
+					rec.GameplayFrames = uint32(*gameplayFrames)
 				}
 				if *saveReceipt {
 					if !allItemsOK {
