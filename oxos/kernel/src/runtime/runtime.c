@@ -171,21 +171,11 @@ XBAPI USHORT FASTCALL RtlUshortByteSwap(USHORT Source) {
     return __builtin_bswap16(Source);
 }
 
+extern SIZE_T XkRtlCompareMemoryFast(const VOID *Source1, const VOID *Source2, SIZE_T Length);
+
 XBAPI SIZE_T NTAPI RtlCompareMemory(const VOID *Source1, const VOID *Source2, SIZE_T Length) {
     KPROF_ENTER(KPROF_SLOT_RTL_COMPARE_MEM);
-    const UCHAR *a = (const UCHAR *)Source1, *b = (const UCHAR *)Source2;
-    SIZE_T i = 0;
-    for (; Length - i >= 4; i += 4) {
-        ULONG difference = *(const ULONG *)(a + i) ^ *(const ULONG *)(b + i);
-        if (difference) {
-            KPROF_EXIT(KPROF_SLOT_RTL_COMPARE_MEM);
-            return i + (SIZE_T)(__builtin_ctz(difference) / 8); // the lowest byte that differs is the first in memory
-        }
-    }
-    while (i < Length && a[i] == b[i])
-        i++;
-    KPROF_EXIT(KPROF_SLOT_RTL_COMPARE_MEM);
-    return i;
+    KPROF_RETURN(KPROF_SLOT_RTL_COMPARE_MEM, XkRtlCompareMemoryFast(Source1, Source2, Length));
 }
 
 XBAPI SIZE_T NTAPI RtlCompareMemoryUlong(PVOID Source, SIZE_T Length, ULONG Pattern) {

@@ -27,6 +27,7 @@
 XK_PERSIST H720_THERMAL_BLOCK H720Thermal;
 static KDPC ThermalDpc;
 static KTIMER ThermalTimer;
+static KEVENT ThermalWakeEvent;
 static UCHAR ThermalLastWritten, ThermalAutoSent, ThermalPeriodicCnt;
 #endif
 
@@ -767,90 +768,94 @@ static void NTAPI SmcDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemAr
 }
 
 #if H720_PROBE1
+// DISPATCH_LEVEL timer DPC: only wakes the low-priority PASSIVE_LEVEL ThermalWorkerThread (< 1 us instead of 2+ ms SMBus spin).
 static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
     KPROF_ENTER(KPROF_SLOT_THERMAL_DPC);
     (void)Dpc;
     (void)DeferredContext;
     (void)SystemArgument1;
     (void)SystemArgument2;
-    if (ShutdownPending || ConsoleStopping) {
-        KPROF_EXIT(KPROF_SLOT_THERMAL_DPC);
-        return;
-    }
-    if (!SMBusLockReady)
-        AcquireSMBus();
-    if (!SMBusLock.Header.SignalState) {
-        H720Thermal.BusySkips++;
-        KPROF_EXIT(KPROF_SLOT_THERMAL_DPC);
-        return;
-    }
-    KeResetEvent(&SMBusLock);
-    H720_THERMAL_BLOCK *b = &H720Thermal;
-    ULONG cpu = 0, board = 0, fan = 0;
-    bool useAdm = (b->Flags & 8u) != 0;
-    UCHAR tAddr = useAdm ? ADM1032_ADDRESS : SMC_ADDRESS;
-    UCHAR rCpu = useAdm ? ADM1032_CPU_TEMP : SMC_CPU_TEMP;
-    UCHAR rBoard = useAdm ? ADM1032_BOARD_TEMP : SMC_BOARD_TEMP;
-    bool ok = NT_SUCCESS(SMBusTransaction(tAddr, rCpu, 1, true, &cpu)) && NT_SUCCESS(SMBusTransaction(tAddr, rBoard, 1, true, &board));
-    bool fanOk = NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_READBACK, 1, true, &fan));
-    if (ok && cpu >= 10 && cpu <= 115 && board >= 10 && board <= 100) {
-        b->CpuC = (UCHAR)cpu;
-        b->BoardC = (UCHAR)board;
-        b->ConsecErrs = 0;
-        b->Flags |= 1u;
-        if (b->CpuC > b->PeakCpuC)
-            b->PeakCpuC = b->CpuC;
-        if (b->BoardC > b->PeakBoardC)
-            b->PeakBoardC = b->BoardC;
-    } else {
-        b->SmbErrors++;
-        if (b->ConsecErrs < 255)
-            b->ConsecErrs++;
-    }
-    if (fanOk && fan <= 50)
-        b->FanRead = (UCHAR)fan;
-    bool periodic = ThermalPeriodicCnt == 0;
-    ThermalPeriodicCnt = (UCHAR)(periodic ? 14 : ThermalPeriodicCnt - 1);
-    // Poll ATA SMART temp every 30 s (15 ticks) plus first tick (or retry after busy_skip), while not unsupported or disabled by errors.
-    if (b->SmartState != 2 && b->SmartState != 3 && (b->Samples == 0 || b->SmartState == 4 || periodic)) {
-        UCHAR hdd = 0;
-        UCHAR st = ReadSmartTempIfIdle(&hdd);
-        if (st == 1) {
-            b->SmartState = 1;
-            b->HddC = hdd;
-            b->SmartSamples++;
-            b->Flags |= 2u;
-            if (hdd > b->PeakHddC)
-                b->PeakHddC = hdd;
-        } else if (st == 3) {
-            b->SmartFails++;
-            b->SmartState = b->SmartFails >= 2 ? 3 : 0; // retry once, then fail-closed for rest of boot
-        } else {
-            b->SmartState = st; // 2 = unsupported, 4 = busy_skip (retries next 2 s tick)
-        }
-    }
-    if (b->Mode == 0) {
-        if (!ThermalAutoSent) {
-            ULONG z = 0;
-            if (NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_MODE, 1, false, &z)))
-                ThermalAutoSent = 1;
-        }
-    } else {
-        ThermalAutoSent = 0;
-        UCHAR duty = ThermalComputeDuty(b, b->CpuC, b->BoardC, b->HddC);
-        b->FanCmd = duty;
-        if (duty > b->PeakFanCmd)
-            b->PeakFanCmd = duty;
-        if (duty != ThermalLastWritten || periodic) {
-            ULONG dv = duty, mv = 1;
-            if (NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_SPEED, 1, false, &dv)) &&
-                NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_MODE, 1, false, &mv)))
-                ThermalLastWritten = duty;
-        }
-    }
-    b->Samples++;
-    SignalEvent(&SMBusLock);
+    if (!ShutdownPending && !ConsoleStopping)
+        SignalEvent(&ThermalWakeEvent);
     KPROF_EXIT(KPROF_SLOT_THERMAL_DPC);
+}
+
+// Low-priority PASSIVE_LEVEL thermal polling worker (priority 1: yields to title threads, acquires SMBusLock cleanly per transaction).
+static void NTAPI ThermalWorkerThread(PVOID Context) {
+    (void)Context;
+    for (;;) {
+        WaitForObject(&ThermalWakeEvent);
+        if (ShutdownPending || ConsoleStopping)
+            continue;
+        H720_THERMAL_BLOCK *b = &H720Thermal;
+        ULONG cpu = 0, board = 0, fan = 0;
+        bool useAdm = (b->Flags & 8u) != 0;
+        UCHAR tAddr = useAdm ? ADM1032_ADDRESS : SMC_ADDRESS;
+        UCHAR rCpu = useAdm ? ADM1032_CPU_TEMP : SMC_CPU_TEMP;
+        UCHAR rBoard = useAdm ? ADM1032_BOARD_TEMP : SMC_BOARD_TEMP;
+        bool ok = NT_SUCCESS(HalReadSMBusValue(tAddr, rCpu, FALSE, &cpu)) &&
+                  NT_SUCCESS(HalReadSMBusValue(tAddr, rBoard, FALSE, &board));
+        if (ShutdownPending || ConsoleStopping)
+            continue;
+        bool fanOk = NT_SUCCESS(HalReadSMBusValue(SMC_ADDRESS, SMC_FAN_READBACK, FALSE, &fan));
+        if (ok && cpu >= 10 && cpu <= 115 && board >= 10 && board <= 100) {
+            b->CpuC = (UCHAR)cpu;
+            b->BoardC = (UCHAR)board;
+            b->ConsecErrs = 0;
+            b->Flags |= 1u;
+            if (b->CpuC > b->PeakCpuC)
+                b->PeakCpuC = b->CpuC;
+            if (b->BoardC > b->PeakBoardC)
+                b->PeakBoardC = b->BoardC;
+        } else {
+            b->SmbErrors++;
+            if (b->ConsecErrs < 255)
+                b->ConsecErrs++;
+        }
+        if (fanOk && fan <= 50)
+            b->FanRead = (UCHAR)fan;
+        bool periodic = ThermalPeriodicCnt == 0;
+        ThermalPeriodicCnt = (UCHAR)(periodic ? 14 : ThermalPeriodicCnt - 1);
+        // Poll ATA SMART temp every 30 s (15 ticks) plus first tick (or retry after busy_skip), while not unsupported or disabled by errors.
+        if (!ShutdownPending && !ConsoleStopping && b->SmartState != 2 && b->SmartState != 3 &&
+            (b->Samples == 0 || b->SmartState == 4 || periodic)) {
+            UCHAR hdd = 0;
+            UCHAR st = ReadSmartTempIfIdle(&hdd);
+            if (st == 1) {
+                b->SmartState = 1;
+                b->HddC = hdd;
+                b->SmartSamples++;
+                b->Flags |= 2u;
+                if (hdd > b->PeakHddC)
+                    b->PeakHddC = hdd;
+            } else if (st == 3) {
+                b->SmartFails++;
+                b->SmartState = b->SmartFails >= 2 ? 3 : 0; // retry once, then fail-closed for rest of boot
+            } else {
+                b->SmartState = st; // 2 = unsupported, 4 = busy_skip (retries next 2 s tick)
+            }
+        }
+        if (ShutdownPending || ConsoleStopping)
+            continue;
+        if (b->Mode == 0) {
+            if (!ThermalAutoSent) {
+                if (NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, SMC_FAN_MODE, FALSE, 0)))
+                    ThermalAutoSent = 1;
+            }
+        } else {
+            ThermalAutoSent = 0;
+            UCHAR duty = ThermalComputeDuty(b, b->CpuC, b->BoardC, b->HddC);
+            b->FanCmd = duty;
+            if (duty > b->PeakFanCmd)
+                b->PeakFanCmd = duty;
+            if (duty != ThermalLastWritten || periodic) {
+                if (NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, SMC_FAN_SPEED, FALSE, duty)) &&
+                    NT_SUCCESS(HalWriteSMBusValue(SMC_ADDRESS, SMC_FAN_MODE, FALSE, 1)))
+                    ThermalLastWritten = duty;
+            }
+        }
+        b->Samples++;
+    }
 }
 
 #pragma code_seg(".xkb")
@@ -910,11 +915,14 @@ void StartSmcEvents(void) {
     ThermalLastWritten = 0;
     ThermalAutoSent = 0;
     ThermalPeriodicCnt = 0;
+    KeInitializeEvent(&ThermalWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeDpc(&ThermalDpc, ThermalDpcRoutine, NULL);
     KeInitializeTimerEx(&ThermalTimer, NotificationTimer);
-    LARGE_INTEGER due;
-    due.QuadPart = -20000000LL; // 2 s periodic thermal control
-    KeSetTimerEx(&ThermalTimer, due, 2000, &ThermalDpc);
+    if (CreateSystemThread(ThermalWorkerThread, NULL, 0, 1) != NULL) {
+        LARGE_INTEGER due;
+        due.QuadPart = -20000000LL; // 2 s periodic thermal control
+        KeSetTimerEx(&ThermalTimer, due, 2000, &ThermalDpc);
+    }
 #endif
 }
 

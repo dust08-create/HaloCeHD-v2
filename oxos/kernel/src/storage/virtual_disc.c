@@ -120,47 +120,98 @@ static __attribute__((always_inline)) inline bool Lz4DecodeCore(const UCHAR *src
     while (ip < srcLen) {
         UCHAR token = src[ip++];
         ULONG n = token >> 4;
-        if (n == 15) {
+        if (__builtin_expect(n < 15u && srcLen - ip >= 16u && dstLen - op >= 16u, 1)) {
+            if (n != 0u) {
+                __builtin_memcpy(dst + op, src + ip, 4);
+                __builtin_memcpy(dst + op + 4, src + ip + 4, 4);
+                if (__builtin_expect(n > 8u, 0)) {
+                    __builtin_memcpy(dst + op + 8, src + ip + 8, 4);
+                    __builtin_memcpy(dst + op + 12, src + ip + 12, 4);
+                }
+                ip += n;
+                op += n;
+            }
+        } else {
+            if (n == 15u) {
+                UCHAR b;
+                do {
+                    if (ip >= srcLen)
+                        return false;
+                    b = src[ip++];
+                    n += b;
+                } while (b == 255u);
+            }
+            if (n > srcLen - ip || n > dstLen - op)
+                return false;
+            if (n != 0u) {
+                memcpy(dst + op, src + ip, n);
+                ip += n;
+                op += n;
+            }
+            if (ip == srcLen) // the last sequence has literals only
+                break;
+        }
+        if (__builtin_expect(srcLen - ip < 2u, 0))
+            return false;
+        USHORT dist16;
+        __builtin_memcpy(&dist16, src + ip, 2);
+        ULONG distance = dist16;
+        ip += 2u;
+        n = (token & 15u) + 4u;
+        if (__builtin_expect((token & 15u) == 15u, 0)) {
             UCHAR b;
             do {
                 if (ip >= srcLen)
                     return false;
                 b = src[ip++];
                 n += b;
-            } while (b == 255);
+            } while (b == 255u);
         }
-        if (n > srcLen - ip || n > dstLen - op)
-            return false;
-        memcpy(dst + op, src + ip, n);
-        ip += n;
-        op += n;
-        if (ip == srcLen) // the last sequence has literals only
-            break;
-        if (srcLen - ip < 2)
-            return false;
-        ULONG distance = src[ip] | ((ULONG)src[ip + 1] << 8);
-        ip += 2;
-        n = (token & 15) + 4;
-        if ((token & 15) == 15) {
-            UCHAR b;
-            do {
-                if (ip >= srcLen)
-                    return false;
-                b = src[ip++];
-                n += b;
-            } while (b == 255);
-        }
-        if (!distance || distance > op || n > dstLen - op)
+        if (__builtin_expect(!distance || distance > op || n > dstLen - op, 0))
             return false;
         ULONG end = op + n;
-        if (distance >= 4) // a 4-byte chunk never overlaps its source, and later chunks read what earlier ones wrote
-            while (end - op >= 4) {
-                __builtin_memcpy(dst + op, dst + op - distance, 4); // a dword load/store; plain memcpy is a call under -fno-builtin
-                op += 4;
+        if (__builtin_expect(distance >= 8u && dstLen - end >= 8u, 1)) {
+            PUCHAR out = dst + op;
+            const UCHAR *ref = out - distance;
+            PUCHAR limit = dst + end;
+            do {
+                __builtin_memcpy(out, ref, 4);
+                __builtin_memcpy(out + 4, ref + 4, 4);
+                out += 8;
+                ref += 8;
+            } while (out < limit);
+            op = end;
+        } else if (distance >= 4u && dstLen - end >= 4u) {
+            PUCHAR out = dst + op;
+            const UCHAR *ref = out - distance;
+            PUCHAR limit = dst + end;
+            do {
+                __builtin_memcpy(out, ref, 4);
+                out += 4;
+                ref += 4;
+            } while (out < limit);
+            op = end;
+        } else if (distance >= 4u) {
+            while (end - op >= 4u) {
+                __builtin_memcpy(dst + op, dst + op - distance, 4);
+                op += 4u;
             }
-        while (op < end) { // the tail, and overlapping matches (distance 1-3) byte by byte
-            dst[op] = dst[op - distance];
-            op++;
+            while (op < end) {
+                dst[op] = dst[op - distance];
+                op++;
+            }
+        } else {
+            if (distance == 1u) {
+                ULONG pat = (ULONG)dst[op - 1u] * 0x01010101u;
+                while (end - op >= 4u) {
+                    __builtin_memcpy(dst + op, &pat, 4);
+                    op += 4u;
+                }
+            }
+            while (op < end) {
+                dst[op] = dst[op - distance];
+                op++;
+            }
         }
     }
     return op == dstLen;
