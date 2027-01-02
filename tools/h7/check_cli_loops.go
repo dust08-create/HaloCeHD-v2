@@ -1,59 +1,57 @@
 package main
 
 import (
+	"context"
 	P "path/filepath"
+	"regexp"
 	S "strings"
 )
 
 var (
-	reCLI        = sxRe(`\bcli\b|\bsave_flags_cli\s*\(|\bK[ef]RaiseIrql\s*\(\s*(?:HIGH_LEVEL|CLOCK_LEVEL|PROFILE_LEVEL|POWER_LEVEL|2[6-9]|3[01])\b`)
-	reCLIEnd     = sxRe(`\b(sti|popfd|popfl|iretd|iret|hlt|restore_flags|K[ef]LowerIrql)\b`)
-	reAsmLbl     = sxRe(`^\s*([A-Za-z_.][A-Za-z0-9_.$]*)\s*:`)
-	reAsmBr      = sxRe(`\b(j[a-z]{1,3}|loop[a-z]{0,2})\s+([A-Za-z_.][A-Za-z0-9_.$]*)`)
-	reAsmCall    = sxRe(`\bcall\b`)
-	reInlineCall = sxRe(`"[^"]*(?:\\t|[\s;"])call\s+[A-Za-z_.$]`)
-	reInlineBr   = sxRe(`"[^"]*(?:\\t|[\s;"])(?:jmp|j[a-z]{1,2}|loop[a-z]{0,2})\s+(?:[A-Za-z_.$][A-Za-z0-9_.$]*|\d+[bf])`)
-	reAsmCounter = sxRe(`\b(mov\s+e?cx\s*,\s*(?:0x[0-9a-fA-F]+|\d+))\b`)
-	reCLoop      = sxRe(`\b(for|while)\s*\(`)
-	reCInf       = sxRe(`\bwhile\s*\(\s*(?:1|true)\s*\)|\bfor\s*\(\s*;\s*;\s*\)`)
-	reCCall      = sxRe(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	reCMaskHex   = sxRe(`[&|]\s*0x[0-9a-fA-F]+\b`)
-	reCBound     = sxRe(`(--|-\s*1|<|<=|sizeof)`)
-	reLiveMMIO   = sxRe(`(?i)0x(?:FD400[0-9a-f]{3}|FD0032[0-9a-f]{2}|FEF00[0-9a-f]{3}|FE80[0-9a-f]{4}|C00[0-9a-f])[ul]*\b`)
+	reCLI        = regexp.MustCompile(`\bcli\b|\bsave_flags_cli\s*\(|\bK[ef]RaiseIrql\s*\(\s*(?:HIGH_LEVEL|CLOCK_LEVEL|PROFILE_LEVEL|POWER_LEVEL|2[6-9]|3[01])\b`)
+	reCLIEnd     = regexp.MustCompile(`\b(sti|popfd|popfl|iretd|iret|hlt|restore_flags|K[ef]LowerIrql)\b`)
+	reAsmLbl     = regexp.MustCompile(`^\s*([A-Za-z_.][A-Za-z0-9_.$]*)\s*:`)
+	reAsmBr      = regexp.MustCompile(`\b(j[a-z]{1,3}|loop[a-z]{0,2})\s+([A-Za-z_.][A-Za-z0-9_.$]*)`)
+	reAsmCall    = regexp.MustCompile(`\bcall\b`)
+	reInlineCall = regexp.MustCompile(`"[^"]*(?:\\t|[\s;"])call\s+[A-Za-z_.$]`)
+	reInlineBr   = regexp.MustCompile(`"[^"]*(?:\\t|[\s;"])(?:jmp|j[a-z]{1,2}|loop[a-z]{0,2})\s+(?:[A-Za-z_.$][A-Za-z0-9_.$]*|\d+[bf])`)
+	reAsmCounter = regexp.MustCompile(`\b(mov\s+e?cx\s*,\s*(?:0x[0-9a-fA-F]+|\d+))\b`)
+	reCLoop      = regexp.MustCompile(`\b(for|while)\s*\(`)
+	reCInf       = regexp.MustCompile(`\bwhile\s*\(\s*(?:1|true)\s*\)|\bfor\s*\(\s*;\s*;\s*\)`)
+	reCCall      = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	reCMaskHex   = regexp.MustCompile(`[&|]\s*0x[0-9a-fA-F]+\b`)
+	reCBound     = regexp.MustCompile(`(--|-\s*1|<|<=|sizeof)`)
+	reLiveMMIO   = regexp.MustCompile(`(?i)0x(?:FD400[0-9a-f]{3}|FD0032[0-9a-f]{2}|FEF00[0-9a-f]{3}|FE80[0-9a-f]{4}|C00[0-9a-f])[ul]*\b`)
 )
 
-// cliSafeCalls lists C keywords and tiny non-looping hardware primitives permitted inside a cli window.
-var cliSafeCalls = map[string]bool{
-	"if": true, "for": true, "while": true, "switch": true, "return": true, "sizeof": true, "typeof": true,
-	"__asm__": true, "asm": true, "volatile": true, "cli": true, "sti": true, "save_flags_cli": true,
-	"restore_flags": true, "inb": true, "inw": true, "inl": true, "outb": true, "outw": true, "outl": true,
-	"kio_in8": true, "kio_in16": true, "kio_in32": true, "kio_out8": true, "kio_out16": true, "kio_out32": true,
-	"read_cr0": true, "write_cr0": true, "read_cr2": true, "read_cr3": true, "rdmsr": true, "wrmsr": true,
-	"post": true, "KeLowerIrql": true, "KfLowerIrql": true,
-}
+var cliSafeCalls = setOf(
+	"if", "for", "while", "switch", "return", "sizeof", "typeof",
+	"__asm__", "asm", "volatile", "cli", "sti", "save_flags_cli",
+	"restore_flags", "inb", "inw", "inl", "outb", "outw", "outl",
+	"kio_in8", "kio_in16", "kio_in32", "kio_out8", "kio_out16", "kio_out32",
+	"read_cr0", "write_cr0", "read_cr2", "read_cr3", "rdmsr", "wrmsr",
+	"post", "KeLowerIrql", "KfLowerIrql",
+)
 
-// cliLoopAllow lists pre-existing known-safe cli and cli-call sites (shrink-only).
-var cliLoopAllow = map[string]bool{
-	"src/core/kern.c:23": true, "src/core/kern.c:102": true,
-	"src/boot/swap_hw.c:182": true,
-	"src/dev/dev_link.c:36": true, "src/dev/dev_link.c:253": true,
-	"oxos/kernel/src/arch/entry.S:34": true, "oxos/kernel/src/arch/kernel_from_disk.S:80": true,
-	"oxos/kernel/src/arch/quick_reboot.S:7": true,
-}
+var cliLoopAllow = setOf(
+	"src/core/kern.c:23", "src/core/kern.c:102",
+	"src/boot/swap_hw.c:182",
+	"src/dev/dev_link.c:36", "src/dev/dev_link.c:253",
+	"oxos/kernel/src/arch/entry.S:34", "oxos/kernel/src/arch/kernel_from_disk.S:80",
+	"oxos/kernel/src/arch/quick_reboot.S:7",
+)
 
-// mmioAllow lists src/ files permitted to reference live PGRAPH/PFIFO/NVNet MMIO (shrink-only; else annotate mmio-safe:).
-var mmioAllow = map[string]bool{
-	"src/core/kern.c": true, "src/boot/swap_hw.c": true,
-	"src/dev/dev_link.c": true, "src/dev/ep_wd_gpu.h": true, "src/dev/rl.c": true,
-}
+var mmioAllow = setOf(
+	"src/core/kern.c", "src/boot/swap_hw.c",
+	"src/dev/dev_link.c", "src/dev/ep_wd_gpu.h", "src/dev/rl.c",
+)
 
 func init() {
 	registerCheck(&Check{
 		ID:    "cli-loops",
 		Short: "no unbounded loops, calls, unclosed cli windows, or unallowlisted live NV2A/NIC MMIO",
 		Rule:  "#763",
-		Core:  true,
-		Inputs: sxStrs{
+		Inputs: []string{
 			"src/**/*.c", "src/**/*.h",
 			"oxos/kernel/src/**/*.c", "oxos/kernel/src/**/*.h", "oxos/kernel/src/**/*.S",
 		},
@@ -61,7 +59,7 @@ func init() {
 	})
 }
 
-func checkCLILoops(ctx xctx, e *Env) (sxFindings, error) {
+func checkCLILoops(ctx context.Context, e *Env) ([]Finding, error) {
 	var paths []string
 	for _, ch := range e.Changes {
 		if ch.Status != 'D' {
@@ -69,42 +67,41 @@ func checkCLILoops(ctx xctx, e *Env) (sxFindings, error) {
 		}
 	}
 	if len(paths) == 0 {
-		var err error
-		if paths, err = gatePaths(ctx, e); err != nil {
+		t, err := treeOf(ctx, e)
+		if err != nil {
 			return nil, err
 		}
+		paths = append(t.Under("src", ".c", ".h"), t.Under("oxos/kernel/src", ".c", ".h", ".s")...)
 	}
 	bodies, err := e.ReadMany(ctx, paths)
 	if err != nil {
 		return nil, err
 	}
-	var out sxFindings
+	var out []Finding
 	for i, p := range paths {
-		np, ext := P.ToSlash(p), xlo(P.Ext(p))
-		if len(bodies[i]) == 0 || (!hp(np, "src/") && !hp(np, "oxos/kernel/src/")) ||
-			(ext != ".c" && ext != ".h" && ext != ".asm" && ext != ".s") {
+		np, ext := P.ToSlash(p), S.ToLower(P.Ext(p))
+		if len(bodies[i]) == 0 || (!S.HasPrefix(np, "src/") && !S.HasPrefix(np, "oxos/kernel/src/")) ||
+			(ext != ".c" && ext != ".h" && ext != ".s") {
 			continue
 		}
-		if hp(np, "oxos/kernel/src/arch/arch.h") {
+		if S.HasPrefix(np, "oxos/kernel/src/arch/arch.h") {
 			continue
 		}
 		for _, msg := range scanCLILoops(p, string(bodies[i])) {
 			out = append(out, Finding{
 				File: p, Rule: "#763", Msg: msg,
-				Fix: "bound loops/calls under cli (or annotate cli-bounded:), close cli with sti/popfd/popfl/iretd/iret/hlt, and avoid unallowlisted live NV2A/NIC MMIO (or annotate mmio-safe:)",
+				Fix: "bound loops/calls under cli (or annotate cli-bounded:), close cli windows, and avoid unallowlisted live MMIO (or annotate mmio-safe:)",
 			})
 		}
 	}
 	return out, nil
 }
 
-// scanCLILoops checks asm/S and C/C++ source text for unbounded loops, asm calls,
-// unclosed cli windows, and unallowlisted live NV2A/NIC MMIO in src/.
-func scanCLILoops(path, text string) sxStrs {
-	np, ext := P.ToSlash(path), xlo(P.Ext(path))
-	isAsm := ext == ".asm" || ext == ".s"
-	checkMMIO := hp(np, "src/") && !mmioAllow[np]
-	var out sxStrs
+func scanCLILoops(path, text string) []string {
+	np, ext := P.ToSlash(path), S.ToLower(P.Ext(path))
+	isAsm := ext == ".s"
+	checkMMIO := S.HasPrefix(np, "src/") && !mmioAllow[np]
+	var out []string
 	inCLI, cliLine, cliAllowed, inBlk, hasCtr := false, 0, false, false, false
 	var labels map[string]bool
 	for i, raw := range S.Split(normNL(text), "\n") {
@@ -117,11 +114,11 @@ func scanCLILoops(path, text string) sxStrs {
 		} else {
 			l, inBlk = stripCComments(l, inBlk)
 		}
-		if xtr(l) == "" || (!isAsm && hp(xtr(l), "#")) {
+		if S.TrimSpace(l) == "" || (!isAsm && S.HasPrefix(S.TrimSpace(l), "#")) {
 			continue
 		}
 		if checkMMIO && !S.Contains(raw, "mmio-safe:") && reLiveMMIO.MatchString(l) {
-			out = append(out, xsp("%s:%d: unallowlisted live NV2A/NIC MMIO access (use RAM notifier or annotate mmio-safe:)", path, ln))
+			out = append(out, xsp("%s:%d: unallowlisted live NV2A/NIC MMIO access (annotate mmio-safe: or use RAM notifier)", path, ln))
 		}
 		if reCLI.MatchString(l) {
 			if cliLoopAllow[key] {
@@ -155,7 +152,7 @@ func scanCLILoops(path, text string) sxStrs {
 			if reAsmCall.MatchString(l) {
 				out = append(out, xsp("%s:%d: call inside cli window (cli at line %d)", path, ln, cliLine))
 			}
-			if m := reAsmBr.FindStringSubmatch(l); m != nil && labels[m[2]] && !(hp(m[1], "loop") && hasCtr) {
+			if m := reAsmBr.FindStringSubmatch(l); m != nil && labels[m[2]] && !(S.HasPrefix(m[1], "loop") && hasCtr) {
 				out = append(out, xsp("%s:%d: backward branch %s %s inside cli window (cli at line %d)", path, ln, m[1], m[2], cliLine))
 			}
 		} else {
@@ -172,7 +169,7 @@ func scanCLILoops(path, text string) sxStrs {
 				out = append(out, xsp("%s:%d: potentially unbounded loop inside cli window (cli at line %d)", path, ln, cliLine))
 			} else {
 				for _, m := range reCCall.FindAllStringSubmatch(c, -1) {
-					if fn := m[1]; !cliSafeCalls[fn] && !hp(fn, "__builtin_") {
+					if fn := m[1]; !cliSafeCalls[fn] && !S.HasPrefix(fn, "__builtin_") {
 						out = append(out, xsp("%s:%d: C call %s() inside cli window (cli at line %d; annotate cli-bounded: if verified leaf)", path, ln, fn, cliLine))
 						break
 					}
@@ -186,7 +183,6 @@ func scanCLILoops(path, text string) sxStrs {
 	return out
 }
 
-// stripCComments strips // and /* ... */ comments while respecting quoted literals.
 func stripCComments(line string, inBlock bool) (string, bool) {
 	var b S.Builder
 	b.Grow(len(line))

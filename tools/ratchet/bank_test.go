@@ -5,387 +5,269 @@ import (
 	"testing"
 )
 
-func scene(name string, cpu, gpu, ram, frame int64) HWSceneSample {
-	// base fixed; head = base - improvement (positive = better)
-	return HWSceneSample{Scene: name,
-		BaseCPUUs: 10000, HeadCPUUs: 10000 - cpu,
-		BaseGPUUs: 10000, HeadGPUUs: 10000 - gpu,
-		BaseRAMKB: 100000, HeadRAMKB: 100000 - ram,
-		BaseFrameUs: 16667, HeadFrameUs: 16667 + frame}
-}
-
-func TestConstants(t *testing.T) {
-	if MaxReleaseRAMKB != 120832 {
-		t.Fatalf("cap %d", MaxReleaseRAMKB)
-	}
-	if MaxBankPts != 6*FeePts || PtsPerMs != 300 || PtsPerMB != 300 {
-		t.Fatal("constants drifted")
-	}
-}
-
-func TestHWBandClamp(t *testing.T) {
-	// all deltas exactly at band -> 0 pts; fee makes it a shortfall
-	r := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 100, 100, 64, 0)}})
-	if r.NetPts != 0 {
-		t.Fatalf("net %d", r.NetPts)
-	}
-	if r.Verdict != "FAIL" || r.ShortfallPts != 100 {
-		t.Fatalf("%+v", r)
-	}
-	// regression within band also 0
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", -100, -100, -64, 0)}})
-	if r.NetPts != 0 {
-		t.Fatalf("net %d", r.NetPts)
-	}
-}
-
-func TestHWPointsAndSettle(t *testing.T) {
-	// 1ms CPU = 300; 1024KB = 300; 1ms GPU = 300 -> 900, fee 100 -> +800 clamped to 600
-	r := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 1000, 1000, 1024, 0)}})
-	if r.NetPts != 900 || r.Fee != 100 || r.Verdict != "PASS" || r.BankDelta != 600 || r.NewBank != 600 {
-		t.Fatalf("%+v", r)
-	}
-	// partial: 1ms CPU only = 300 - 100 = 200 banked
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 1000, 0, 0, 0)}})
-	if r.NetPts != 300 || r.BankDelta != 200 {
-		t.Fatalf("%+v", r)
-	}
-	// near cap: bank 500 -> only +100
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 1000, 0, 0, 0)}, BankPts: 500})
-	if r.BankDelta != 100 || r.NewBank != 600 {
-		t.Fatalf("%+v", r)
-	}
-	// bank above cap never goes negative delta on surplus
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 1000, 0, 0, 0)}, BankPts: 700})
-	if r.BankDelta != 0 || r.NewBank != 700 {
-		t.Fatalf("%+v", r)
-	}
-	// exact zero afterFee
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 0, 0, 0, 0)}, BugIssue: true})
-	if r.Verdict != "PASS" || r.BankDelta != 0 || r.Fee != 0 {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestHWShortfallDrawdown(t *testing.T) {
-	// regression 1ms CPU: -300 - 100 = -400
-	sc := []HWSceneSample{scene("a", -1000, 0, 0, 0)}
-	r := JudgeHWBank(HWBankInput{Scenes: sc, BankPts: 400})
-	if r.Verdict != "PASS" || r.BankDelta != -400 || r.NewBank != 0 {
-		t.Fatalf("%+v", r)
-	}
-	r = JudgeHWBank(HWBankInput{Scenes: sc, BankPts: 399})
-	if r.Verdict != "FAIL" || r.ShortfallPts != 400 || r.BankDelta != 0 || r.NewBank != 399 {
-		t.Fatalf("%+v", r)
-	}
-	if l := r.Line(); !strings.Contains(l, "shortfall=400pts") || !strings.Contains(l, "1.33ms") {
-		t.Fatal(l)
-	}
-	// waived with insufficient bank passes, no delta, fee 0
-	r = JudgeHWBank(HWBankInput{Scenes: sc, BankPts: 0, Waived: true})
-	if r.Verdict != "PASS" || r.BankDelta != 0 || r.Fee != 0 {
-		t.Fatalf("%+v", r)
-	}
-	// waived with enough bank still draws down shortfall (-300, no fee)
-	r = JudgeHWBank(HWBankInput{Scenes: sc, BankPts: 500, Waived: true})
-	if r.Verdict != "PASS" || r.BankDelta != -300 {
-		t.Fatalf("%+v", r)
-	}
-	// bug issue: no fee
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 1000, 0, 0, 0)}, BugIssue: true})
-	if r.BankDelta != 300 {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestHWMultiSceneMean(t *testing.T) {
-	// +600 and -300 -> mean 150 (integer)
-	r := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{
-		scene("a", 2000, 0, 0, 0), scene("b", -1000, 0, 0, 0)}})
-	if r.NetPts != 150 || len(r.ScenePts) != 2 || r.BankDelta != 50 {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestHWEmptyFailClosed(t *testing.T) {
-	r := JudgeHWBank(HWBankInput{BankPts: 600})
-	if r.Verdict != "FAIL" || r.BankDelta != 0 || r.NewBank != 600 {
-		t.Fatalf("%+v", r)
-	}
-	if !strings.Contains(r.Line(), "no scenes") {
-		t.Fatal(r.Line())
-	}
-}
-
-func TestHWRAMCap(t *testing.T) {
-	s := scene("big", 5000, 5000, 0, 0)
-	s.HeadRAMKB = MaxReleaseRAMKB + 1
-	r := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{s}, BankPts: 600})
-	if !r.RAMCapExceeded || r.Verdict != "FAIL" || r.BankDelta != 0 {
-		t.Fatalf("%+v", r)
-	}
-	if !strings.Contains(r.Line(), "ram-cap") {
-		t.Fatal(r.Line())
-	}
-	// exactly at cap is fine
-	s.HeadRAMKB = MaxReleaseRAMKB
-	s.BaseRAMKB = MaxReleaseRAMKB
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{s}})
-	if r.RAMCapExceeded || r.Verdict != "PASS" {
-		t.Fatalf("%+v", r)
-	}
-	// 118 MB physical RAM cap is strictly non-waivable
-	s.HeadRAMKB = MaxReleaseRAMKB + 1
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{s}, Waived: true})
-	if r.Verdict != "FAIL" || !r.RAMCapExceeded {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestHWStallGuardrail(t *testing.T) {
-	// +500 us is exactly at band -> ok; +501 stalls even with huge points
-	r := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 3000, 0, 0, 500)}})
-	if len(r.StallScenes) != 0 || r.Verdict != "PASS" {
-		t.Fatalf("%+v", r)
-	}
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 3000, 0, 0, 501), scene("b", 0, 0, 0, 0)}, BankPts: 300})
-	if r.Verdict != "FAIL" || len(r.StallScenes) != 1 || r.StallScenes[0] != "a" || r.BankDelta != 0 {
-		t.Fatalf("%+v", r)
-	}
-	if !strings.Contains(r.Line(), "stall=a") {
-		t.Fatal(r.Line())
-	}
-	// base frame 0 disables guard
-	s := scene("z", 0, 0, 0, 9999)
-	s.BaseFrameUs = 0
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{s}, BugIssue: true})
-	if len(r.StallScenes) != 0 {
-		t.Fatalf("%+v", r)
-	}
-	// custom frame band
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 3000, 0, 0, 1000)}, FrameBandUs: 1000})
-	if len(r.StallScenes) != 0 {
-		t.Fatalf("%+v", r)
-	}
-	// waived stall passes
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 3000, 0, 0, 5000)}, Waived: true})
-	if r.Verdict != "PASS" {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestJudgeHWBankNoiseBandStallGuard(t *testing.T) {
-	mk := func(scene string, headFrameUs, noiseUs int64) HWBankResult {
-		return JudgeHWBank(HWBankInput{
-			BugIssue: true,
-			Scenes: []HWSceneSample{{
-				Scene: scene, BaseCPUUs: 10000, HeadCPUUs: 10000,
-				BaseGPUUs: 6000, HeadGPUUs: 6000, BaseRAMKB: 102400, HeadRAMKB: 102400,
-				BaseFrameUs: 16000, HeadFrameUs: headFrameUs, NoiseUs: noiseUs,
-			}},
-		})
-	}
-	if r := mk("dropship_shadow", 16600, 1110); r.Verdict != "PASS" || len(r.StallScenes) != 0 {
-		t.Fatalf("inside noise band must not stall: %+v", r)
-	}
-	if r := mk("dropship_shadow", 17700, 1110); r.Verdict != "FAIL" || len(r.StallScenes) != 1 || r.StallScenes[0] != "dropship_shadow" {
-		t.Fatalf("outside noise+guard must stall: %+v", r)
-	}
-	if r := mk("a30_sun", 16500, 0); r.Verdict != "PASS" || len(r.StallScenes) != 0 {
-		t.Fatalf("+0.50 ms at NoiseUs=0 must not stall: %+v", r)
-	}
-	if r := mk("a30_sun", 16510, 0); r.Verdict != "FAIL" || len(r.StallScenes) != 1 {
-		t.Fatalf("+0.51 ms at NoiseUs=0 must stall: %+v", r)
-	}
-}
-
-func TestHWBandOverrides(t *testing.T) {
-	// default band would clamp 150us CPU; override band 50 counts it: 150*3/10 = 45
-	r := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 150, 0, 0, 0)}, CPUBandUs: 50, BugIssue: true})
-	if r.NetPts != 45 {
-		t.Fatalf("%+v", r)
-	}
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 0, 150, 0, 0)}, GPUBandUs: 50, BugIssue: true})
-	if r.NetPts != 45 {
-		t.Fatalf("%+v", r)
-	}
-	r = JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 0, 0, 128, 0)}, RAMBandKB: 10, BugIssue: true})
-	if r.NetPts != 37 { // 128*300/1024 = 37
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestHWLinePass(t *testing.T) {
-	l := JudgeHWBank(HWBankInput{Scenes: []HWSceneSample{scene("a", 1000, 0, 0, 0)}}).Line()
-	if !strings.HasPrefix(l, "PASS net=300pts fee=100 bank+200->200") {
-		t.Fatal(l)
-	}
-}
-
-// ------------------------------------------------------------------ tools
-
-func TestToolFailClosed(t *testing.T) {
-	r := JudgeToolBank(ToolBankInput{BaseCode: 100, HeadCode: 1, BankPts: 600})
-	if r.Verdict != "FAIL" || r.BankDelta != 0 || r.NewBank != 600 || r.Key != "" {
-		t.Fatalf("%+v", r)
-	}
-	if !strings.Contains(r.Line(), "empty tool name") {
-		t.Fatal(r.Line())
-	}
-}
-
-func TestToolKeyIsolation(t *testing.T) {
-	a := JudgeToolBank(ToolBankInput{Tool: "h7", BaseCode: 1000, HeadCode: 900})
-	b := JudgeToolBank(ToolBankInput{Tool: "xbx", BaseCode: 1000, HeadCode: 1000})
-	if a.Key != "tools/bank/h7" || b.Key != "tools/bank/xbx" {
-		t.Fatal(a.Key, b.Key)
-	}
-	if a.Verdict != "PASS" || a.BankDelta != 600 {
-		t.Fatalf("%+v", a)
-	}
-	// b's balance is untouched by a's win: it fails on its own
-	if b.Verdict != "FAIL" || b.ShortfallPts != 100 {
-		t.Fatalf("%+v", b)
-	}
-}
-
-func TestToolCodeExact(t *testing.T) {
-	// 1% code shrink = 100 pts, fee 100 -> 0, PASS
-	r := JudgeToolBank(ToolBankInput{Tool: "h7", BaseCode: 10000, HeadCode: 9900})
-	if r.CodePts != 100 || r.NetPts != 100 || r.Verdict != "PASS" || r.BankDelta != 0 {
-		t.Fatalf("%+v", r)
-	}
-	// 1 token growth of 10000 = -1 pt, exact (no band) -> shortfall 101
-	r = JudgeToolBank(ToolBankInput{Tool: "h7", BaseCode: 10000, HeadCode: 10001})
-	if r.CodePts != -1 || r.ShortfallPts != 101 || r.Verdict != "FAIL" {
-		t.Fatalf("%+v", r)
-	}
-	// base 0 dims inactive
-	r = JudgeToolBank(ToolBankInput{Tool: "h7", HeadCode: 50, HeadCPUMs: 5, HeadRSSKB: 5})
-	if r.NetPts != 0 {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestToolBands(t *testing.T) {
-	// cpu 2% improvement = 200 bps = at band -> clamped
-	r := JudgeToolBank(ToolBankInput{Tool: "h7", BaseCPUMs: 1000, HeadCPUMs: 980})
-	if r.CPUPts != 0 {
-		t.Fatalf("%+v", r)
-	}
-	// 3% -> 300
-	r = JudgeToolBank(ToolBankInput{Tool: "h7", BaseCPUMs: 1000, HeadCPUMs: 970})
-	if r.CPUPts != 300 || r.BankDelta != 200 {
-		t.Fatalf("%+v", r)
-	}
-	// rss regression 2% clamped, 3% counts
-	r = JudgeToolBank(ToolBankInput{Tool: "h7", BaseRSSKB: 1000, HeadRSSKB: 1020})
-	if r.RSSPts != 0 {
-		t.Fatalf("%+v", r)
-	}
-	r = JudgeToolBank(ToolBankInput{Tool: "h7", BaseRSSKB: 1000, HeadRSSKB: 1030, BankPts: 400})
-	if r.RSSPts != -300 || r.Verdict != "PASS" || r.BankDelta != -400 {
-		t.Fatalf("%+v", r)
-	}
-	// custom band
-	r = JudgeToolBank(ToolBankInput{Tool: "h7", BaseCPUMs: 1000, HeadCPUMs: 970, PctBandBps: 500})
-	if r.CPUPts != 0 {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestToolSettlement(t *testing.T) {
-	win := ToolBankInput{Tool: "re", BaseCode: 1000, HeadCode: 900} // +1000
-	r := JudgeToolBank(win)
-	if r.BankDelta != 600 || r.NewBank != 600 {
-		t.Fatalf("%+v", r)
-	}
-	win.BankPts = 550
-	if r = JudgeToolBank(win); r.BankDelta != 50 {
-		t.Fatalf("%+v", r)
-	}
-	loss := ToolBankInput{Tool: "re", BaseCode: 1000, HeadCode: 1030, BankPts: 100} // -300-100
-	if r = JudgeToolBank(loss); r.Verdict != "FAIL" || r.ShortfallPts != 400 {
-		t.Fatalf("%+v", r)
-	}
-	if l := r.Line(); !strings.Contains(l, "tools/bank/re") || !strings.Contains(l, "4.00%") {
-		t.Fatal(l)
-	}
-	loss.Waived = true
-	if r = JudgeToolBank(loss); r.Verdict != "PASS" || r.BankDelta != 0 || r.Fee != 0 {
-		t.Fatalf("%+v", r)
-	}
-	loss.Waived, loss.BugIssue, loss.BankPts = false, true, 300
-	if r = JudgeToolBank(loss); r.Verdict != "PASS" || r.BankDelta != -300 || r.Fee != 0 {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestToolLineAndCombined(t *testing.T) {
-	r := JudgeToolBank(ToolBankInput{Tool: "h7", BaseCode: 1000, HeadCode: 950,
-		BaseCPUMs: 1000, HeadCPUMs: 900, BaseRSSKB: 1000, HeadRSSKB: 900}) // 500+1000+1000
-	if r.NetPts != 2500 {
-		t.Fatalf("%+v", r)
-	}
-	if !strings.HasPrefix(r.Line(), "PASS tools/bank/h7 code=500 cpu=1000 rss=1000 net=2500pts") {
-		t.Fatal(r.Line())
-	}
-}
-
-func TestHelpers(t *testing.T) {
-	if bankAbs(-3) != 3 || bankAbs(3) != 3 || bankMin(1, 2) != 1 || bankMin(2, 1) != 1 {
-		t.Fatal("helpers")
-	}
-	if bankOr(0, 5) != 5 || bankOr(7, 5) != 7 {
-		t.Fatal("or")
-	}
-	if pctPts(0, 5) != 0 {
-		t.Fatal("pctPts")
-	}
-}
-
-func TestHWBankNoiseDeadzone(t *testing.T) {
-	// #1502: deltas inside measured per-scene CPU/GPU noise bands must clamp to 0 pts (no noise credit).
+func TestHWBankPureCPUWinNoDoubleCount(t *testing.T) {
+	// Cutting 1.00 ms CPU reduces overall frame time from 16.00 ms to 15.00 ms,
+	// with zero sync/wait bubble on either side (baseStall=0, headStall=0).
+	// Must earn exactly 300 pts (NOT 600 pts).
 	r := JudgeHWBank(HWBankInput{
-		BankPts: 85, BugIssue: true,
-		Scenes: []HWSceneSample{
-			{Scene: "a10", BaseCPUUs: 46000, HeadCPUUs: 45310, CPUNoiseUs: 2800, BaseGPUUs: 59000, HeadGPUUs: 58490, GPUNoiseUs: 3500},
-		},
+		Scenes: []HWSceneSample{{
+			Scene:       "a30",
+			BaseFrameUs: 16000, HeadFrameUs: 15000,
+			BaseCPUUs: 16000, HeadCPUUs: 15000,
+			BaseGPUUs: 10000, HeadGPUUs: 10000,
+			BaseRAMKB: 90 * 1024, HeadRAMKB: 90 * 1024,
+		}},
+		BankPts: 0,
 	})
-	if r.NetPts != 0 || r.BankDelta != 0 || r.NewBank != 85 {
-		t.Fatalf("noise-band delta must yield 0 pts, got %+v", r)
-	}
-	// Real win outside measured noise band still credits normally.
-	r2 := JudgeHWBank(HWBankInput{
-		BankPts: 85,
-		Scenes: []HWSceneSample{
-			{Scene: "a10", BaseCPUUs: 46000, HeadCPUUs: 43500, CPUNoiseUs: 1000, BaseGPUUs: 59000, HeadGPUUs: 59000, GPUNoiseUs: 1000},
-		},
-	})
-	if r2.NetPts != 750 || r2.Verdict != "PASS" || r2.NewBank != 600 {
-		t.Fatalf("real win outside noise band should credit, got %+v", r2)
+	if r.Verdict != "PASS" || r.NetPts != 300 || r.Fee != 100 || r.BankDelta != 200 || r.NewBank != 200 {
+		t.Fatalf("unexpected pure CPU result: %+v", r)
 	}
 }
 
-func TestToolBankNoiseDeadzone(t *testing.T) {
-	// #1502: ab-tool CPU/RSS deltas inside 2*MAD noise band must clamp to 0 pts.
-	r := JudgeToolBank(ToolBankInput{
-		Tool: "h7", BankPts: 173, BugIssue: true,
-		BaseCode: 100000, HeadCode: 100000,
-		BaseCPUMs: 200000, HeadCPUMs: 230000, NoiseCPUMs: 20000,
-		BaseRSSKB: 350000, HeadRSSKB: 450000, NoiseRSSKB: 60000,
+func TestHWBankGenuineDoubleWinCPUPlusStall(t *testing.T) {
+	// Base: frame=18ms, cpu=16ms, gpu=10ms -> baseStall = 2ms
+	// Head: frame=16ms, cpu=15ms, gpu=10ms -> headStall = 1ms
+	// CPU saves 1ms (+300) AND orthogonal stall saves 1ms (+300) = +600 pts!
+	r := JudgeHWBank(HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene:       "a30",
+			BaseFrameUs: 18000, HeadFrameUs: 16000,
+			BaseCPUUs: 16000, HeadCPUUs: 15000,
+			BaseGPUUs: 10000, HeadGPUUs: 10000,
+			BaseRAMKB: 90 * 1024, HeadRAMKB: 90 * 1024,
+		}},
+		BankPts: 0,
 	})
-	if r.CPUPts != 0 || r.RSSPts != 0 || r.NetPts != 0 || r.Verdict != "PASS" {
-		t.Fatalf("sub-noise tool jitter must clamp to 0, got %+v", r)
+	if r.Verdict != "PASS" || r.NetPts != 600 || r.Fee != 100 || r.BankDelta != 500 || r.NewBank != 500 {
+		t.Fatalf("unexpected double-win result: %+v", r)
 	}
-	// Real regression outside 2*MAD noise still penalizes.
-	r2 := JudgeToolBank(ToolBankInput{
-		Tool: "h7", BankPts: 173, BugIssue: true,
-		BaseCode: 100000, HeadCode: 100000,
-		BaseCPUMs: 200000, HeadCPUMs: 260000, NoiseCPUMs: 5000,
-		BaseRSSKB: 350000, HeadRSSKB: 350000, NoiseRSSKB: 5000,
+}
+
+func TestHWBankNoiseBandZeroCredit(t *testing.T) {
+	// Every component improvement is inside its noise band -> 0 pts, fails on 100pt fee with 0 bank.
+	r := JudgeHWBank(HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene:       "b30",
+			BaseFrameUs: 18000, HeadFrameUs: 17910, // stall delta 90us <= 100us band
+			BaseCPUUs: 15000, HeadCPUUs: 14900, // 100us <= 100us band
+			BaseGPUUs: 14000, HeadGPUUs: 13850, // 150us <= 200us GPUNoiseUs
+			BaseRAMKB: 90000, HeadRAMKB: 89940, // 60KB <= 64KB band
+			GPUNoiseUs: 200,
+		}},
+		BankPts: 0,
 	})
-	if r2.CPUPts >= 0 || r2.Verdict != "FAIL" {
-		t.Fatalf("real regression outside noise band must fail, got %+v", r2)
+	if r.NetPts != 0 || r.Verdict != "FAIL" || r.ShortfallPts != 100 {
+		t.Fatalf("noise-clamped delta should give 0 pts and fail fee: %+v", r)
+	}
+}
+
+func TestHWBankRAMTradeAndCap(t *testing.T) {
+	// Trade 1 MB RAM (-300 pts) for 2 ms GPU (+600 pts) -> net +300, after 100 fee -> +200 banked.
+	r := JudgeHWBank(HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene:     "c10",
+			BaseGPUUs: 14000, HeadGPUUs: 12000,
+			BaseRAMKB: 100 * 1024, HeadRAMKB: 101 * 1024,
+		}},
+		BankPts: 500,
+	})
+	if r.Verdict != "PASS" || r.NetPts != 300 || r.BankDelta != 100 || r.NewBank != MaxBankPts {
+		t.Fatalf("expected cap at 600: %+v", r)
+	}
+
+	// Hard 118 MB RAM cap is non-waivable even with huge GPU win and Waived=true.
+	capR := JudgeHWBank(HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene:     "c10",
+			BaseGPUUs: 20000, HeadGPUUs: 10000,
+			BaseRAMKB: 117 * 1024, HeadRAMKB: MaxReleaseRAMKB + 1,
+		}},
+		BankPts: 600,
+		Waived:  true,
+	})
+	if capR.Verdict != "FAIL" || !capR.RAMCapExceeded || len(capR.RAMCapScenes) != 1 {
+		t.Fatalf("118 MB cap must never waive: %+v", capR)
+	}
+	if !strings.Contains(capR.Line(), "ram-cap>") {
+		t.Fatalf("expected ram-cap in Line(): %s", capR.Line())
+	}
+}
+
+func TestHWBankStallGuardrailAndBugDrawdown(t *testing.T) {
+	// Frame time jumped > 500us + NoiseUs -> StallScenes blocks unless waived.
+	st := JudgeHWBank(HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene:       "a50",
+			BaseFrameUs: 16000, HeadFrameUs: 16700, NoiseUs: 100,
+			BaseCPUUs: 12000, HeadCPUUs: 12000,
+			BaseGPUUs: 10000, HeadGPUUs: 10000,
+		}},
+		BankPts: 600,
+	})
+	if st.Verdict != "FAIL" || len(st.StallScenes) != 1 {
+		t.Fatalf("expected stall block: %+v", st)
+	}
+	stW := JudgeHWBank(HWBankInput{
+		Scenes:  st.ScenesOrSame(),
+		BankPts: 600,
+		Waived:  true,
+	})
+	if stW.Verdict != "PASS" {
+		t.Fatalf("expected waived stall pass: %+v", stW)
+	}
+
+	// Bug issue pays 0 fee and draws bank on minor regression.
+	bug := JudgeHWBank(HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene:     "a50",
+			BaseCPUUs: 10000, HeadCPUUs: 10500, // -150 pts
+		}},
+		BankPts:  200,
+		BugIssue: true,
+	})
+	if bug.Verdict != "PASS" || bug.Fee != 0 || bug.BankDelta != -150 || bug.NewBank != 50 {
+		t.Fatalf("unexpected bug drawdown: %+v", bug)
+	}
+}
+
+func (r HWBankResult) ScenesOrSame() []HWSceneSample {
+	return []HWSceneSample{{
+		Scene:       "a50",
+		BaseFrameUs: 16000, HeadFrameUs: 16700, NoiseUs: 100,
+		BaseCPUUs: 12000, HeadCPUUs: 12000,
+		BaseGPUUs: 10000, HeadGPUUs: 10000,
+	}}
+}
+
+func TestHWBankBranchCoverageGate(t *testing.T) {
+	baseIn := HWBankInput{
+		Scenes: []HWSceneSample{{
+			Scene: "a30", BaseCPUUs: 16000, HeadCPUUs: 15000,
+		}},
+		BankPts:         600,
+		ChangedBranches: 20,
+		BranchCovBps:    9499,
+	}
+	fail := JudgeHWBank(baseIn)
+	if fail.Verdict != "FAIL" || !fail.BranchCovFailed || !strings.Contains(fail.Reason, "changed-branch coverage") {
+		t.Fatalf("expected <95%% branch coverage fail closed: %+v", fail)
+	}
+
+	baseIn.BranchCovBps = 9500
+	pass := JudgeHWBank(baseIn)
+	if pass.Verdict != "PASS" || pass.BranchCovFailed {
+		t.Fatalf("expected 95.00%% branch coverage pass: %+v", pass)
+	}
+
+	baseIn.BranchCovBps = 5000
+	baseIn.Waived = true
+	waived := JudgeHWBank(baseIn)
+	if waived.Verdict != "PASS" || waived.BranchCovFailed {
+		t.Fatalf("expected waived branch coverage pass: %+v", waived)
+	}
+
+	// Zero changed branches does not fail even if BranchCovBps == 0.
+	baseIn.Waived = false
+	baseIn.ChangedBranches = 0
+	baseIn.BranchCovBps = 0
+	if r := JudgeHWBank(baseIn); r.Verdict != "PASS" {
+		t.Fatalf("0 changed branches should pass: %+v", r)
+	}
+}
+
+func TestHWBankNoScenes(t *testing.T) {
+	r := JudgeHWBank(HWBankInput{BankPts: 600})
+	if r.Verdict != "FAIL" || r.Reason == "" {
+		t.Fatalf("empty scenes must fail closed: %+v", r)
+	}
+}
+
+func TestToolBankEqualWeightCPUMemAndExe(t *testing.T) {
+	// Base: 90 ms CPU + (6 MB RSS + 4 MB Exe = 10 MB) -> baseTotal = 100 ms-equiv (100,000 us).
+	// Head: 88 ms CPU + (5 MB RSS + 4 MB Exe = 9 MB) -> saves 2 ms + 1 MB = 3 ms-equiv -> 300 bps (3.00%).
+	// Fee 100 -> bank +200.
+	r := JudgeToolBank(ToolBankInput{
+		Tool:          "h7",
+		BaseCPUMs:     90,
+		HeadCPUMs:     88,
+		BasePeakRSSKB: 6 * 1024,
+		HeadPeakRSSKB: 5 * 1024,
+		BaseExeKB:     4 * 1024,
+		HeadExeKB:     4 * 1024,
+		CPUBandMs:     1,
+		MemBandKB:     64,
+		BankPts:       0,
+	})
+	if r.Key != "tools/bank/h7" || r.Verdict != "PASS" || r.NetPts != 300 || r.Fee != 100 || r.BankDelta != 200 || r.NewBank != 200 {
+		t.Fatalf("unexpected tool bank result: %+v", r)
+	}
+
+	// Executable bloat alone (+2 MB exe on 100 ms-equiv base) costs -200 bps and fails with 0 bank.
+	bloat := JudgeToolBank(ToolBankInput{
+		Tool:          "h7",
+		BaseCPUMs:     90,
+		HeadCPUMs:     90,
+		BasePeakRSSKB: 6 * 1024,
+		HeadPeakRSSKB: 6 * 1024,
+		BaseExeKB:     4 * 1024,
+		HeadExeKB:     6 * 1024,
+		BankPts:       0,
+	})
+	if bloat.Verdict != "FAIL" || bloat.MemDeltaKB != -2048 || bloat.NetPts != -200 || bloat.ShortfallPts != 300 {
+		t.Fatalf("expected exe bloat penalty: %+v", bloat)
+	}
+}
+
+func TestToolBankNoiseClamping(t *testing.T) {
+	// CPU saves 10ms, but 2*NoiseCPUMs = 12ms -> clamped to 0.
+	// Mem saves 800KB, but 2*NoiseMemKB = 1000KB -> clamped to 0.
+	r := JudgeToolBank(ToolBankInput{
+		Tool:          "xbx",
+		BaseCPUMs:     200,
+		HeadCPUMs:     190,
+		NoiseCPUMs:    6,
+		BasePeakRSSKB: 10 * 1024,
+		HeadPeakRSSKB: 10*1024 - 800,
+		NoiseMemKB:    500,
+		BankPts:       0,
+	})
+	if r.CPUDeltaMs != 0 || r.MemDeltaKB != 0 || r.NetPts != 0 || r.Verdict != "FAIL" {
+		t.Fatalf("deltas inside 2*noise must clamp to 0: %+v", r)
+	}
+}
+
+func TestToolBankBranchCoverageGateAndValidation(t *testing.T) {
+	if r := JudgeToolBank(ToolBankInput{}); r.Verdict != "FAIL" || !strings.Contains(r.Reason, "empty tool") {
+		t.Fatalf("empty tool must fail: %+v", r)
+	}
+	if r := JudgeToolBank(ToolBankInput{Tool: "h7", BankPts: 600}); r.Verdict != "FAIL" || !strings.Contains(r.Reason, "unmeasured") {
+		t.Fatalf("unmeasured baseline must fail closed: %+v", r)
+	}
+
+	in := ToolBankInput{
+		Tool:            "h7",
+		BaseCPUMs:       100,
+		HeadCPUMs:       90,
+		BasePeakRSSKB:   10 * 1024,
+		HeadPeakRSSKB:   10 * 1024,
+		BankPts:         300,
+		ChangedBranches: 40,
+		BranchCovBps:    9499,
+	}
+	fail := JudgeToolBank(in)
+	if fail.Verdict != "FAIL" || !fail.BranchCovFailed || !strings.Contains(fail.Line(), "changed-branch coverage") {
+		t.Fatalf("expected <95%% tool branch coverage fail: %+v", fail)
+	}
+
+	in.BranchCovBps = 9500
+	pass := JudgeToolBank(in)
+	if pass.Verdict != "PASS" || pass.BranchCovFailed {
+		t.Fatalf("expected 95.00%% tool branch coverage pass: %+v", pass)
+	}
+
+	in.BranchCovBps = 1000
+	in.Waived = true
+	if w := JudgeToolBank(in); w.Verdict != "PASS" {
+		t.Fatalf("expected waived tool pass: %+v", w)
 	}
 }
