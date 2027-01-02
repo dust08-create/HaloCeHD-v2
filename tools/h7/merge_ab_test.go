@@ -196,6 +196,26 @@ func TestJudgeAndSettleMergeBanks(t *testing.T) {
 		t.Fatalf("expected best/hw/cpu_us/a30=15000, got %d", vals[ratchet.Best+"hw/cpu_us/a30"])
 	}
 
+	// Missing HW receipt must fail closed without owner hw-waive, and pass ONLY when owner posts hw-waive.
+	noHWHead := "fedcba0987654321"
+	noToolsGit := func(_ string, _ ...string) (string, error) { return "", nil }
+	if why := judgeMergeBanks(context.Background(), noToolsGit, ".", "11", "origin/main", noHWHead, &Report{ReleaseChanged: true, MergeBase: mb, Head: noHWHead}, false); why == "" {
+		t.Fatal("missing HW receipt without hw-waive must fail closed")
+	}
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) {
+		return []ghComment{{Login: "other-user", Body: "hw-waive"}}, nil
+	}
+	if why := judgeMergeBanks(context.Background(), noToolsGit, ".", "11", "origin/main", noHWHead, &Report{ReleaseChanged: true, MergeBase: mb, Head: noHWHead}, false); why == "" {
+		t.Fatal("non-owner hw-waive must fail closed")
+	}
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) {
+		return []ghComment{{Login: repoOwner, Body: "hw-waive"}}, nil
+	}
+	if why := judgeMergeBanks(context.Background(), noToolsGit, ".", "11", "origin/main", noHWHead, &Report{ReleaseChanged: true, MergeBase: mb, Head: noHWHead}, false); why != "" {
+		t.Fatalf("owner hw-waive during bootstrap should bypass missing HW receipt: %s", why)
+	}
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) { return nil, nil }
+
 	// Verify CLI help smoke test works cleanly.
 	var out, errb bytes.Buffer
 	if rc := realMain([]string{"help"}, &out, &errb); rc != ExitPass || !strings.Contains(out.String(), "modularity") {

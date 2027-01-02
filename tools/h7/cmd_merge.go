@@ -290,21 +290,25 @@ func hasWaiver(approvals []byte, prefix string) bool {
 func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string, error), repo, ticket, baseRef, headSHA string, rep *Report, bug bool) string {
 	vals, appr := readValues(), ownerApprovals(ctx, repo, ticket)
 	if rep.ReleaseChanged {
+		waived := hasWaiver(appr, "hw-waive")
 		r, path, err := readReceiptJSON[hwReceipt]("", headSHA)
 		if err != nil || !r.OK || !S.EqualFold(r.Mode, "ab") || !shaMatch(r.HeadSHA, headSHA) || !shaMatch(r.BaseSHA, rep.MergeBase) {
-			return xsp("release XBE changed: missing/stale xbx bench AB receipt %s (%v)", path, err)
-		}
-		scenes, totalB, covBps := hwScenesFromReceipt(&r), len(r.HitBlocks)+len(r.MissedBlocks), 10000
-		if totalB > 0 {
-			covBps = (len(r.HitBlocks) * 10000) / totalB
-		}
-		res := ratchet.JudgeHWBank(ratchet.HWBankInput{
-			Scenes: scenes, BankPts: vals[ratchet.HWBankKey], BugIssue: bug, Waived: hasWaiver(appr, "hw-waive"),
-			ChangedBranches: totalB, BranchCovBps: covBps,
-		})
-		rep.HWBank = &HWBankStamp{res, scenes}
-		if res.Verdict != "PASS" {
-			return "hw/bank FAIL: " + res.Line()
+			if !waived {
+				return xsp("release XBE changed: missing/stale xbx bench AB receipt %s (%v)", path, err)
+			}
+		} else {
+			scenes, totalB, covBps := hwScenesFromReceipt(&r), len(r.HitBlocks)+len(r.MissedBlocks), 10000
+			if totalB > 0 {
+				covBps = (len(r.HitBlocks) * 10000) / totalB
+			}
+			res := ratchet.JudgeHWBank(ratchet.HWBankInput{
+				Scenes: scenes, BankPts: vals[ratchet.HWBankKey], BugIssue: bug, Waived: waived,
+				ChangedBranches: totalB, BranchCovBps: covBps,
+			})
+			rep.HWBank = &HWBankStamp{res, scenes}
+			if res.Verdict != "PASS" {
+				return "hw/bank FAIL: " + res.Line()
+			}
 		}
 	}
 	out, err := runGit(repo, "diff", "--name-only", rep.MergeBase+".."+headSHA, "--", "tools/")
