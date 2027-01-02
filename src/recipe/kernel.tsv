@@ -1,10 +1,10 @@
 # key	value
 # Pure-C11 split Xbox kernels (-watchdog 0 release, -watchdog 1 dev/playtest).
 size	212992
-sha256	87b38ee98595542212a6cef5f6293a521c0784e93527d65b8aa9acb64d88bee2
+sha256	7912acfbdff7e17f2d8c9fc28fd0b578ec6c6302654f87a426a913b8fe136130
 dev_size	237568
-dev_sha256	393e28180f60ee077b8e9d255ee13ff995c132862a4362193edc1de1e7a87c4e
-source	HaloCeHD-v2 pure-C11 oxos/ Wave 2 split kernels: -watchdog 0 (release, 36 kept pages, -ffunction-sections -fdata-sections -fomit-frame-pointer) and -watchdog 1 (dev/playtest, 42 kept pages)
+dev_sha256	788bd0077e20218326ee7798b1b30bda479d7f1310926ea9375d62fe6ce76ac6
+source	HaloCeHD-v2 pure-C11 oxos/ Wave 2 split kernels: -watchdog 0 (release, 37 kept pages, -ffunction-sections -fdata-sections -fomit-frame-pointer) and -watchdog 1 (dev/playtest, 42 kept pages)
 tree	oxos/
 build	go run ./tools/oxosbuild kernel -src oxos -out DIR -probe1 1 -level2 1 -version 0.7.0 -stamp "Jan  1 2027 12:00:00"
 flags	-probe1 1 -level2 1 -watchdog 0|1

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // XBE loader and title launch (spec/stock/05 §2-4).
 #include <titles/titles.h>
+#include <titles/xbe_compact_patch.h>
 #include <diagnostics/diagnostics.h>
 #include <io/io.h>
 #include <core/core.h>
@@ -115,38 +116,41 @@ static void LoadPatches(ULONG TitleId, BOOLEAN Dashboard) {
     }
 }
 
-static void ApplyPatches(const XBE_SECTION_HEADER *s) {
+static inline void KernelPatchWrite(uint32_t dstVa, const uint8_t *src, uint32_t len, void *ctx) {
+    (void)ctx;
+    memcpy((PUCHAR)(ULONG_PTR)dstVa, src, len);
+}
+
+static inline void KernelProtectRoRange(uint32_t startVa, uint32_t size, void *ctx) {
+    (void)ctx;
+    PVOID base = (PVOID)(ULONG_PTR)startVa;
+    SIZE_T sz = size;
+    ULONG old;
+    NtProtectVirtualMemory(&base, &sz, PAGE_EXECUTE_READ, &old);
+}
+
+static void ApplyPatches(const XBE_SECTION_HEADER *s, const UCHAR *h7map, ULONG h7mapPages) {
     if (!HotpatchArmedForTitle)
         return;
-    ULONG count = XkHotpatchTable.RecordCount;
-    ULONG dataBytes = XkHotpatchTable.DataBytes;
-    const XK_HOTPATCH_RECORD *recs = XkHotpatchTable.Records;
-    const UCHAR *data = XkHotpatchTable.Data;
-    for (ULONG i = 0; i < count; i++) {
-        const XK_HOTPATCH_RECORD *r = &recs[i];
-        ULONG len = r->Length;
-        if (!len || r->DataOffset > dataBytes || len > dataBytes - r->DataOffset || r->Offset > 0xFFFFFFFFu - len)
-            continue;
-        ULONG recStart = r->Offset, recEnd = recStart + len;
-        ULONG secStart, secEnd, baseVa;
-        if (r->Flags & XK_HOTPATCH_REC_VA) {
-            secStart = s->VirtualAddress;
-            secEnd = secStart + s->VirtualSize;
-            baseVa = secStart;
-        } else {
-            if (!s->SizeOfRawData)
-                continue;
-            secStart = s->PointerToRawData;
-            secEnd = secStart + s->SizeOfRawData;
-            baseVa = s->VirtualAddress;
-        }
-        if (recStart < secEnd && recEnd > secStart) {
-            ULONG lo = recStart > secStart ? recStart : secStart;
-            ULONG hi = recEnd < secEnd ? recEnd : secEnd;
-            memcpy((PUCHAR)(baseVa + (lo - secStart)), data + r->DataOffset + (lo - recStart), hi - lo);
-            XkHotpatchTable.AppliedCount++;
-        }
-    }
+    _Static_assert(sizeof(XK_HOTPATCH_RECORD) == sizeof(XK_COMPACT_PATCH_REC), "hotpatch record size mismatch");
+    _Static_assert(__builtin_offsetof(XK_HOTPATCH_RECORD, Offset) == __builtin_offsetof(XK_COMPACT_PATCH_REC, Offset), "Offset mismatch");
+    _Static_assert(__builtin_offsetof(XK_HOTPATCH_RECORD, Length) == __builtin_offsetof(XK_COMPACT_PATCH_REC, Length), "Length mismatch");
+    _Static_assert(__builtin_offsetof(XK_HOTPATCH_RECORD, Flags) == __builtin_offsetof(XK_COMPACT_PATCH_REC, Flags), "Flags mismatch");
+    _Static_assert(__builtin_offsetof(XK_HOTPATCH_RECORD, DataOffset) == __builtin_offsetof(XK_COMPACT_PATCH_REC, DataOffset), "DataOffset mismatch");
+    XkHotpatchTable.AppliedCount += XkApplySectionPatches(
+        s->VirtualAddress,
+        s->VirtualSize,
+        s->PointerToRawData,
+        s->SizeOfRawData,
+        (const XK_COMPACT_PATCH_REC *)XkHotpatchTable.Records,
+        XkHotpatchTable.RecordCount,
+        XkHotpatchTable.Data,
+        XkHotpatchTable.DataBytes,
+        h7map,
+        h7mapPages,
+        KernelPatchWrite,
+        NULL
+    );
 }
 
 // --- H7MAP compacted XBE page loader metadata (optional non-preloaded XBE section "H7MAP")
@@ -163,21 +167,11 @@ typedef struct _XK_H7MAP_HEADER {
 } XK_H7MAP_HEADER;
 
 static inline bool H7MapPageDead(const UCHAR *bitmap, ULONG bitmapPages, ULONG imagePage) {
-    if (!bitmap || imagePage >= bitmapPages)
-        return false;
-    return (bitmap[imagePage >> 3] & (UCHAR)(1u << (imagePage & 7u))) != 0;
+    return XkH7MapPageDead(bitmap, bitmapPages, imagePage);
 }
 
 static bool H7MapRangeHasDead(const UCHAR *bitmap, ULONG bitmapPages, ULONG startVa, ULONG size) {
-    if (!bitmap || !size || startVa < XBE_BASE)
-        return false;
-    ULONG p0 = (startVa - XBE_BASE) >> 12;
-    ULONG p1 = ((startVa + size - 1u) - XBE_BASE) >> 12;
-    for (ULONG p = p0; p <= p1 && p < bitmapPages; p++) {
-        if (H7MapPageDead(bitmap, bitmapPages, p))
-            return true;
-    }
-    return false;
+    return XkH7MapRangeHasDead(bitmap, bitmapPages, startVa, size);
 }
 
 static PUCHAR ReadH7MapBitmap(HANDLE file, const XBE_SECTION_HEADER *secs, ULONG count, ULONG sizeOfHeaders, ULONG sizeOfImage, ULONG *outPages) {
@@ -217,6 +211,12 @@ static PUCHAR ReadH7MapBitmap(HANDLE file, const XBE_SECTION_HEADER *secs, ULONG
 // --- Sections (refcounted; neighbouring sections share their head/tail pages)
 
 static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, const UCHAR *h7map, ULONG h7mapPages) {
+    if (!s->VirtualSize) {
+        s->SectionReferenceCount = 1;
+        return STATUS_SUCCESS;
+    }
+    if (s->VirtualAddress < XBE_BASE || s->VirtualSize > 0xFFFFF000u - s->VirtualAddress)
+        return STATUS_INVALID_IMAGE_FORMAT;
     bool compacted = H7MapRangeHasDead(h7map, h7mapPages, s->VirtualAddress, s->VirtualSize);
     NTSTATUS status;
     if (!compacted) {
@@ -245,20 +245,16 @@ static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, cons
         return status;
     (*s->HeadSharedPageReferenceCount)++;
     (*s->TailSharedPageReferenceCount)++;
+    ULONG rawLen = XkClampSectionRawLen(s->SizeOfRawData, s->VirtualSize);
     if (!compacted) {
-        if (s->SizeOfRawData)
-            status = ReadWholeFile(file, (PVOID)s->VirtualAddress, s->SizeOfRawData, s->PointerToRawData, NULL);
-        XK_MARK("mark: load: section read");
-        if (NT_SUCCESS(status)) {
-            if (s->VirtualSize > s->SizeOfRawData)
-                memset((PUCHAR)s->VirtualAddress + s->SizeOfRawData, 0, s->VirtualSize - s->SizeOfRawData);
-            ApplyPatches(s);
-            XK_MARK("mark: load: section checked");
-        }
+        if (rawLen)
+            status = ReadWholeFile(file, (PVOID)s->VirtualAddress, rawLen, s->PointerToRawData, NULL);
+        if (NT_SUCCESS(status) && s->VirtualSize > rawLen)
+            memset((PUCHAR)s->VirtualAddress + rawLen, 0, s->VirtualSize - rawLen);
     } else {
         ULONG cur = s->VirtualAddress;
         ULONG end = s->VirtualAddress + s->VirtualSize;
-        ULONG rawEnd = s->VirtualAddress + s->SizeOfRawData;
+        ULONG rawEnd = s->VirtualAddress + rawLen;
         while (NT_SUCCESS(status) && cur < end) {
             ULONG pageVa = cur & ~0xFFFu;
             ULONG nextVa = pageVa + 0x1000u;
@@ -278,11 +274,11 @@ static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, cons
             }
             cur = nextVa;
         }
-        XK_MARK("mark: load: section read");
-        if (NT_SUCCESS(status)) {
-            ApplyPatches(s);
-            XK_MARK("mark: load: section checked");
-        }
+    }
+    XK_MARK("mark: load: section read");
+    if (NT_SUCCESS(status)) {
+        ApplyPatches(s, compacted ? h7map : NULL, compacted ? h7mapPages : 0);
+        XK_MARK("mark: load: section checked");
     }
     if (!NT_SUCCESS(status)) {
         (*s->HeadSharedPageReferenceCount)--;
@@ -443,7 +439,7 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
     ULONG sizeOfHeaders = *(ULONG *)(head + 0x108), sizeOfImage = *(ULONG *)(head + 0x10C);
     bool reserved = false;
     if (NT_SUCCESS(status) && (got < 0x178 || *(ULONG *)head != XBE_MAGIC || sizeOfHeaders < 0x179 || sizeOfImage < sizeOfHeaders ||
-                               *(ULONG *)(head + 0x104) != XBE_BASE))
+                               sizeOfImage > 0xFFFFFFFFu - XBE_BASE || *(ULONG *)(head + 0x104) != XBE_BASE))
         status = STATUS_INVALID_IMAGE_FORMAT;
     if (NT_SUCCESS(status)) {
         PVOID base = (PVOID)XBE_BASE;
@@ -507,6 +503,10 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
     TitleOnHardDisk = media == 1;
     TitleIsDashboard = Dashboard;
     XBE_SECTION_HEADER *sec = (XBE_SECTION_HEADER *)sections;
+    for (ULONG i = 0; NT_SUCCESS(status) && i < count; i++) {
+        if (!XkValidateXbeSectionBounds(sec[i].VirtualAddress, sec[i].VirtualSize, sizeOfImage))
+            status = STATUS_INVALID_IMAGE_FORMAT;
+    }
     if (NT_SUCCESS(status))
         LoadPatches(*(ULONG *)(cert + 8), Dashboard);
     XK_MARK("mark: load: patches read");
@@ -516,8 +516,6 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
         if (sec[i].Flags & XBE_SECTION_PRELOAD)
             status = LoadXbeSectionCompacted(h, &sec[i], h7map, h7mapPages);
     }
-    if (h7map)
-        ExFreePool(h7map);
     // SMC events from now on; an eject handled during boot sends a disc title back (to the dashboard), as the reference does (spec/stock/05 §4.16). A title on
     // the hard disk still starts: a console without a DVD drive reports an eject at every boot.
     XK_MARK("mark: load: sections loaded");
@@ -530,13 +528,11 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
         bool keepOff = Dashboard || (*(ULONG *)(cert + 0x9C) & 0x80000000) || (BootFlags & 4) || (ConsoleGameRegion & 0x80000000);
         if (!keepOff && (!KiQuickRebootFlag || (BootFlags & 8))) {
             BootFlags &= ~8;
-            while (!NT_SUCCESS(HalWriteSMBusValue(0x20, 0x19, FALSE, 0))) {
-                // Retry until the SMC accepts the write.
+            for (ULONG tries = 0; tries < 5u && !NT_SUCCESS(HalWriteSMBusValue(0x20, 0x19, FALSE, 0)); tries++) {
             }
         } else if (keepOff && !KiQuickRebootFlag && !(BootFlags & 8)) {
             BootFlags |= 8;
-            while (!NT_SUCCESS(HalWriteSMBusValue(0x20, 0x19, FALSE, 1))) {
-                // Retry until the SMC accepts the write.
+            for (ULONG tries = 0; tries < 5u && !NT_SUCCESS(HalWriteSMBusValue(0x20, 0x19, FALSE, 1)); tries++) {
             }
         }
     }
@@ -553,12 +549,8 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
                 end &= ~0xFFFu;
             if (!(sec[i].Flags & XBE_SECTION_HEAD_RO))
                 start = (start + 0x1000) & ~0xFFFu;
-            if (start < end) {
-                PVOID base = (PVOID)start;
-                SIZE_T size = end - start;
-                ULONG old;
-                NtProtectVirtualMemory(&base, &size, PAGE_EXECUTE_READ, &old);
-            }
+            if (start < end)
+                XkProtectCompactedRange(start, end, h7map, h7mapPages, KernelProtectRoRange, NULL);
         }
         XK_MARK("mark: load: sections protected");
         // The per-title keys (XboxLANKey, XboxSignatureKey, XboxAlternateSignatureKeys) are exported as zero data: OXOS holds no certificate key (D-arch-314).
@@ -572,6 +564,8 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
         ULONG titleId = *(ULONG *)(cert + 8);
         AllowUpperContiguousMemory(noLimit && (titleId == UPPER_CONTIGUOUS_TITLE_ID_STOCK || titleId == UPPER_CONTIGUOUS_TITLE_ID_H720));
     }
+    if (h7map)
+        ExFreePool(h7map);
     NtClose(h);
     if (NT_SUCCESS(status))
         SetGamePartition(Path); // level 2 (D-arch-285): the partition of the image the kernel really started
