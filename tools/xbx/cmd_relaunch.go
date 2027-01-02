@@ -75,7 +75,7 @@ func (c *Ctx) checkTargetLink(ftag, tag, symDir, verb string, noLink bool) (stri
 }
 
 func (c *Ctx) emitRelaunch(r *BootResult, was, ftag, stag, detailPrefix, textPrefix string, extra M) int {
-	if stag != "" && (r.Hello.Tag == "" || r.Hello.Tag == stag || r.Hello.Tag == ftag) {
+	if stag != "" {
 		keepDeploySyms("", stag, r.Hello.Tag)
 	}
 	if r.Hello.Tag != "" {

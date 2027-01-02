@@ -2,29 +2,30 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"halo720/tools/ratchet"
 )
 
-// Verdicts, in the order of the exit codes.
 const (
 	VPass    = "PASS"
 	VFail    = "FAIL"
 	VRefused = "REFUSED"
 	VTool    = "TOOL"
 	VSkipped = "SKIPPED"
+
+	ExitPass    = 0
+	ExitFail    = 1
+	ExitRefused = 2
+	ExitTool    = 4
 )
 
-// Exit codes (the contract every command keeps).
-const (
-	ExitPass    = 0 // every selected check passed
-	ExitFail    = 1 // a check found a problem
-	ExitRefused = 2 // h7 would not start (dirty tree, bad base, bad arguments): nothing was judged
-	ExitTool    = 4 // a tool a check needs is missing or broke, or the whole gate passed 600 s: nothing can be said (3 is retired)
-)
-
-// exitFor maps a verdict to its exit code.
 func exitFor(v string) int {
 	switch v {
 	case VPass:
@@ -37,7 +38,6 @@ func exitFor(v string) int {
 	return ExitRefused
 }
 
-// Finding is one problem a check found, with the line that tells the author how to fix it.
 type Finding struct {
 	File string `json:"file,omitempty"`
 	Line int    `json:"line,omitempty"`
@@ -46,42 +46,40 @@ type Finding struct {
 	Fix  string `json:"fix"`
 }
 
-// CheckResult is one check's row in the report.
 type CheckResult struct {
 	ID             string    `json:"id"`
-	Verdict        string    `json:"verdict"` // PASS FAIL TOOL, or SKIPPED
+	Verdict        string    `json:"verdict"`
 	WallS          float64   `json:"wall_s"`
-	CPUS           float64   `json:"cpu_s"` // CPU seconds (user + kernel) of the process trees the check started
+	CPUS           float64   `json:"cpu_s"`
 	RanBecause     string    `json:"ran_because,omitempty"`
 	SkippedBecause string    `json:"skipped_because,omitempty"`
 	Findings       []Finding `json:"findings,omitempty"`
 	ToolError      string    `json:"tool_error,omitempty"`
-	Info           []string  `json:"info,omitempty"` // facts the check reports whatever its verdict (the release delta, the cave room)
+	Info           []string  `json:"info,omitempty"`
 }
 
-// Report is the whole run.
+type HWBankStamp struct {
+	Result ratchet.HWBankResult    `json:"result"`
+	Scenes []ratchet.HWSceneSample `json:"scenes,omitempty"`
+}
+
 type Report struct {
-	Command        string                   `json:"command"` // "check" or "gate"
+	Command        string                   `json:"command"`
 	Verdict        string                   `json:"verdict"`
-	Message        string                   `json:"message,omitempty"` // a refusal's reason
+	Message        string                   `json:"message,omitempty"`
 	WallS          float64                  `json:"wall_s"`
-	CPUS           float64                  `json:"cpu_s,omitempty"`   // CPU seconds of the whole run: h7 itself plus the process trees of its checks
-	Ratchet        *ratchet.Report          `json:"ratchet,omitempty"` // the budget stage's judgement of targets.tsv
 	Base           string                   `json:"base,omitempty"`
 	BaseSHA        string                   `json:"base_sha,omitempty"`
 	MergeBase      string                   `json:"merge_base,omitempty"`
-	Merge          bool                     `json:"merge,omitempty"`  // gate --merge: the checks judged the merge result, not the head alone
-	Merged         string                   `json:"merged,omitempty"` // sha of the merge commit the checks judged
+	Merge          bool                     `json:"merge,omitempty"`
+	Merged         string                   `json:"merged,omitempty"`
 	Head           string                   `json:"head,omitempty"`
-	ReleaseChanged bool                     `json:"release_changed,omitempty"` // release XBE bytes differ from main
-	NoRAMBank      bool                     `json:"no_ram_bank,omitempty"`     // owner reverse waiver: lower best RAM without banking
-	HWBank         *HWBankStamp             `json:"hw_bank,omitempty"`         // #1222: console release XBE exchange-rate bank, settled on merge
-	ToolBanks      []ratchet.ToolBankResult `json:"tool_banks,omitempty"`      // #1222: one isolated bank per touched PC tool executable
-	ChangedFuncs   *[]string                `json:"changed_funcs,omitempty"`   // changed C funcs in dev .cave text (#964)
+	ReleaseChanged bool                     `json:"release_changed,omitempty"`
+	HWBank         *HWBankStamp             `json:"hw_bank,omitempty"`
+	ToolBanks      []ratchet.ToolBankResult `json:"tool_banks,omitempty"`
 	Checks         []CheckResult            `json:"checks,omitempty"`
 }
 
-// aggregate is the run's verdict: a FAIL is definitive and wins, then a broken tool. Skipped checks do not count.
 func aggregate(rs []CheckResult) string {
 	v := VPass
 	for _, r := range rs {
@@ -95,14 +93,6 @@ func aggregate(rs []CheckResult) string {
 	return v
 }
 
-func short(sha string) string {
-	if len(sha) > 8 {
-		return sha[:8]
-	}
-	return sha
-}
-
-// Text renders the report: one verdict line, then one line per failure with its fix. verbose adds one line per check.
 func (r *Report) Text(verbose bool) string {
 	var b strings.Builder
 	if r.Verdict == VRefused || (r.Verdict == VTool && len(r.Checks) == 0) || r.Message != "" {
@@ -129,7 +119,7 @@ func (r *Report) Text(verbose bool) string {
 			if c.Verdict == VSkipped {
 				why = c.SkippedBecause
 			}
-			xfp(&b, "  %-12s %-7s %6.2fs wall %6.2fs cpu  %s\n", c.ID, c.Verdict, c.WallS, c.CPUS, why)
+			xfp(&b, "  %-13s %-7s %6.2fs wall %6.2fs cpu  %s\n", c.ID, c.Verdict, c.WallS, c.CPUS, why)
 		}
 		for _, l := range c.Info {
 			xfp(&b, "  %s\n", l)
@@ -151,36 +141,113 @@ func (r *Report) Text(verbose bool) string {
 	return b.String()
 }
 
-// JSON renders the report as indented JSON.
 func (r *Report) JSON() []byte {
 	b, _ := json.MarshalIndent(r, "", "  ")
 	return append(b, '\n')
 }
 
-const toolMsgLines, toolMsgBytes = 12, 2000
-
-// capTool keeps a TOOL message readable: a failed build puts the whole compiler or linker log in the error. It keeps the
-// first lines that name an error (error, undefined reference, fatal, cannot, ld:) and, failing that, the first lines.
 func capTool(s string) string {
 	lines := strings.Split(strings.TrimRight(s, "\r\n"), "\n")
-	if len(lines) <= toolMsgLines && len(s) <= toolMsgBytes {
+	if len(lines) <= 12 && len(s) <= 2000 {
 		return s
 	}
 	var keep []string
 	for _, l := range lines {
 		ll := strings.ToLower(l)
-		if strings.Contains(ll, "error") || strings.Contains(ll, "undefined reference") || strings.Contains(ll, "fatal") ||
-			strings.Contains(ll, "cannot") || strings.HasPrefix(ll, "ld:") {
+		if strings.Contains(ll, "error") || strings.Contains(ll, "undefined reference") ||
+			strings.Contains(ll, "fatal") || strings.Contains(ll, "cannot") || strings.HasPrefix(ll, "ld:") {
 			keep = append(keep, l)
 		}
-		if len(keep) == toolMsgLines {
+		if len(keep) == 12 {
 			break
 		}
 	}
 	if len(keep) == 0 {
-		keep = lines[:min(toolMsgLines, len(lines))]
+		keep = lines[:min(12, len(lines))]
 	}
 	out := strings.Join(keep, "\n")
-	out = out[:min(len(out), toolMsgBytes)]
-	return xsp("%s\n... (%d of %d lines shown; the full log is in the build's own output: rerun the build with h7 build)", out, len(keep), len(lines))
+	if len(out) > 2000 {
+		out = out[:2000]
+	}
+	return xsp("%s\n... (%d of %d lines shown)", out, len(keep), len(lines))
+}
+
+// ---- gate lock ----
+
+const (
+	gateLockStale = 30 * time.Minute
+	gateLockWait  = 3 * time.Hour
+	gateLockTell  = 30 * time.Second
+)
+
+var (
+	heavyCmds = setOf("check", "gate", "merge")
+	pidRe     = regexp.MustCompile(`\bpid (\d+)\b`)
+	pidAlive  = pidAliveOS
+)
+
+func gateLockDir() string {
+	if v := os.Getenv("H7_GATE_LOCK"); v != "" {
+		return v
+	}
+	return h7v2Local("gate.lock")
+}
+
+func lockHolderPID(dir string) int {
+	who, err := os.ReadFile(filepath.Join(dir, "owner"))
+	if err != nil {
+		return 0
+	}
+	m := pidRe.FindStringSubmatch(string(who))
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+func acquireGateLock(errw io.Writer, cmdName string) func() {
+	nop := func() {}
+	dir := gateLockDir()
+	if dir == "" || dir == "off" || os.Getenv("H7_GATE_LOCKED") != "" {
+		return nop
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return nop
+	}
+	cwd, _ := os.Getwd()
+	deadline := time.Now().Add(gateLockWait)
+	lastTold := time.Time{}
+	waitStart := time.Now()
+	for {
+		if err := os.Mkdir(dir, 0o755); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, "owner"),
+				[]byte(xsp("h7 %s, pid %d, dir %s, since %s\n", cmdName, os.Getpid(), filepath.Base(cwd), time.Now().Format("15:04:05"))), 0o644)
+			os.Setenv("H7_GATE_LOCKED", "1")
+			return func() { _ = os.RemoveAll(dir) }
+		}
+		st, serr := os.Stat(dir)
+		if serr != nil {
+			continue
+		}
+		if time.Since(st.ModTime()) > gateLockStale {
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		if pid := lockHolderPID(dir); pid > 0 && pid != os.Getpid() && !pidAlive(pid) && lockHolderPID(dir) == pid {
+			xfp(errw, "h7 %s: reclaiming stale gate.lock from exited pid %d\n", cmdName, pid)
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		if time.Now().After(deadline) {
+			xfp(errw, "h7 %s: waited %v for PC seat; proceeding unlocked\n", cmdName, gateLockWait)
+			return nop
+		}
+		if time.Since(lastTold) >= gateLockTell {
+			who, _ := os.ReadFile(filepath.Join(dir, "owner"))
+			xfp(errw, "h7 %s: PC seat held by [%s]; waiting %s\n", cmdName, trimS(who), time.Since(waitStart).Round(time.Second))
+			lastTold = time.Now()
+		}
+		time.Sleep(2 * time.Second)
+	}
 }

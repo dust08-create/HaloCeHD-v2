@@ -2,40 +2,31 @@ package main
 
 import (
 	"bytes"
+	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
 	"flag"
-	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
-
-// The kernel pin (#806 S1, D-arch-296, D-arch-299, D-arch-305): src/recipe/kernel.tsv names the one kernel image every flavour carries as
-// data in the section H7KRNL (flags 0: not preloaded, not writable, not executable), appended after the cave. The pin holds the size and the
-// SHA-256 of the file, never its bytes (the repository is public). The bytes come from a local store: H7_KERNEL=FILE, else
-// %LOCALAPPDATA%\h7\kernel\<sha256>.bin, filled by `h7 kernel FILE`. A file that does not match the pin is never used.
 
 const (
 	kernelPinFile  = "src/recipe/kernel.tsv"
 	kernelSecName  = "H7KRNL"
 	kernelSecFlags = 0
+	kernelFix      = "run `h7 kernel FILE` (or set H7_KERNEL=FILE)"
 )
 
 type kernelPin struct {
-	Size    int64
-	SHA     string
-	DevSize int64  // optional: watchdog/crash kernel (-watchdog 1) for playtest & dev; 0 means share release pin
-	DevSHA  string // optional: SHA-256 of dev/playtest kernel
+	Size, DevSize int64
+	SHA, DevSHA   string
 }
 
-// hasDevPin reports whether kernel.tsv defines a separate watchdog/crash kernel for playtest and dev.
-func (p *kernelPin) hasDevPin() bool {
-	return p != nil && p.DevSize > 0 && p.DevSHA != ""
-}
+func (p *kernelPin) hasDevPin() bool { return p != nil && p.DevSize > 0 && p.DevSHA != "" }
 
-// forFlavour returns the kernel pin that applies to a build flavour: playtest and dev use dev_size/dev_sha256 when set, release always uses size/sha256.
 func (p *kernelPin) forFlavour(name string) *kernelPin {
 	if p == nil || !p.hasDevPin() || (name != "dev" && name != "playtest") {
 		return p
@@ -43,7 +34,6 @@ func (p *kernelPin) forFlavour(name string) *kernelPin {
 	return &kernelPin{Size: p.DevSize, SHA: p.DevSHA}
 }
 
-// parseKernelPin reads the pin table; ok is false when the table has no size or sha256 row.
 func parseKernelPin(text string) (*kernelPin, error) {
 	t, err := parseTSV(kernelPinFile, text, []string{"key", "value"})
 	if err != nil {
@@ -52,46 +42,33 @@ func parseKernelPin(text string) (*kernelPin, error) {
 	p := &kernelPin{}
 	for _, r := range t.rows {
 		switch r[0] {
-		case "size":
+		case "size", "dev_size":
 			n, err := strconv.ParseInt(r[1], 0, 64)
 			if err != nil || n <= 0 || n > 8<<20 {
-				return nil, xef("%s: size %q is not a size in bytes", kernelPinFile, r[1])
+				return nil, ef("%s: invalid %s %q", kernelPinFile, r[0], r[1])
 			}
-			p.Size = n
-		case "sha256":
-			if len(r[1]) != 64 {
-				return nil, xef("%s: sha256 %q is not 64 hex digits", kernelPinFile, r[1])
+			if r[0] == "size" {
+				p.Size = n
+			} else {
+				p.DevSize = n
 			}
-			if _, err := hex.DecodeString(r[1]); err != nil {
-				return nil, xef("%s: sha256 %q is not hex", kernelPinFile, r[1])
+		case "sha256", "dev_sha256":
+			if _, err := hex.DecodeString(r[1]); len(r[1]) != 64 || err != nil {
+				return nil, ef("%s: invalid %s", kernelPinFile, r[0])
 			}
-			p.SHA = strings.ToLower(r[1])
-		case "dev_size":
-			n, err := strconv.ParseInt(r[1], 0, 64)
-			if err != nil || n <= 0 || n > 8<<20 {
-				return nil, xef("%s: dev_size %q is not a size in bytes", kernelPinFile, r[1])
+			if r[0] == "sha256" {
+				p.SHA = strings.ToLower(r[1])
+			} else {
+				p.DevSHA = strings.ToLower(r[1])
 			}
-			p.DevSize = n
-		case "dev_sha256":
-			if len(r[1]) != 64 {
-				return nil, xef("%s: dev_sha256 %q is not 64 hex digits", kernelPinFile, r[1])
-			}
-			if _, err := hex.DecodeString(r[1]); err != nil {
-				return nil, xef("%s: dev_sha256 %q is not hex", kernelPinFile, r[1])
-			}
-			p.DevSHA = strings.ToLower(r[1])
 		}
 	}
-	if p.Size == 0 || p.SHA == "" {
-		return nil, xef("%s: needs a size row and a sha256 row", kernelPinFile)
-	}
-	if (p.DevSize == 0) != (p.DevSHA == "") {
-		return nil, xef("%s: dev_size and dev_sha256 must be given together", kernelPinFile)
+	if p.Size == 0 || p.SHA == "" || (p.DevSize == 0) != (p.DevSHA == "") {
+		return nil, ef("%s: incomplete pin rows", kernelPinFile)
 	}
 	return p, nil
 }
 
-// loadKernelPin reads the pin of a checkout from the working tree; nil, nil when the checkout has none.
 func loadKernelPin(root string) (*kernelPin, error) {
 	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(kernelPinFile)))
 	if os.IsNotExist(err) {
@@ -103,43 +80,25 @@ func loadKernelPin(root string) (*kernelPin, error) {
 	return parseKernelPin(string(b))
 }
 
-// matches is whether b is the pinned kernel.
-func (p *kernelPin) matches(b []byte) bool {
-	return int64(len(b)) == p.Size && sha256hex(b) == p.SHA
-}
+func (p *kernelPin) matches(b []byte) bool { return int64(len(b)) == p.Size && sha256hex(b) == p.SHA }
 
-// kernelFix is the one-line fix of a missing kernel.
-const kernelFix = "run `h7 kernel FILE` once with the pinned kernel file (or set H7_KERNEL=FILE); the bytes are local only, never committed"
-
-// findBytes returns the pinned kernel's bytes and where they came from, or an error that says how to fix it.
 func (p *kernelPin) findBytes() ([]byte, string, error) {
 	if f := os.Getenv("H7_KERNEL"); f != "" {
 		b, err := os.ReadFile(f)
-		if err != nil {
-			return nil, "", xef("H7_KERNEL=%s: %v", f, err)
-		}
-		if !p.matches(b) {
-			return nil, "", xef("H7_KERNEL=%s is %d B, sha256 %s: not the pinned kernel (%d B, sha256 %s, %s)", f, len(b), short(sha256hex(b)), p.Size, short(p.SHA), kernelPinFile)
+		if err != nil || !p.matches(b) {
+			return nil, "", ef("H7_KERNEL=%s invalid or mismatches pin (%v)", f, err)
 		}
 		return b, f, nil
 	}
-	d := h7Local("kernel")
-	if d == "" {
-		return nil, "", xef("the pinned kernel (%s) is not available and the store folder is unknown: %s", short(p.SHA), kernelFix)
-	}
+	d := kernelStoreDir()
 	f := filepath.Join(d, p.SHA+".bin")
 	b, err := os.ReadFile(f)
-	if err != nil {
-		return nil, "", xef("the pinned kernel (%d B, sha256 %s) is not in the h7 kernel store: %s", p.Size, short(p.SHA), kernelFix)
-	}
-	if !p.matches(b) {
-		return nil, "", xef("the stored kernel %s does not match the pin (%d B, sha256 %s)", f, len(b), short(sha256hex(b)))
+	if d == "" || err != nil || !p.matches(b) {
+		return nil, "", ef("pinned kernel (%d B, sha256 %s) unavailable: %s", p.Size, short(p.SHA), kernelFix)
 	}
 	return b, f, nil
 }
 
-// dev flavours compile the pin into the cave (the reader checks what it read against it): -DKS_SIZE and -DKS_H0..KS_H7, the
-// SHA-256 as eight big-endian words.
 func (p *kernelPin) defines() []string {
 	d := []string{"KS_SIZE=" + strconv.FormatInt(p.Size, 10)}
 	raw, _ := hex.DecodeString(p.SHA)
@@ -149,14 +108,11 @@ func (p *kernelPin) defines() []string {
 	return d
 }
 
-// kernelSection is the H7KRNL section of an xbe: its table row and the raw bytes it holds.
 type kernelSection struct {
-	Flags      uint32
-	VA, VS     int64
-	Raw, RawSz int64
+	Flags              uint32
+	VA, VS, Raw, RawSz int64
 }
 
-// findKernelSection reads the section table of a built xbe and returns the section named H7KRNL (nil when there is none).
 func findKernelSection(x []byte) (*kernelSection, error) {
 	_, _, secs, err := xbeSections(x)
 	if err != nil {
@@ -164,121 +120,173 @@ func findKernelSection(x []byte) (*kernelSection, error) {
 	}
 	for _, s := range secs {
 		if string(s.name) == kernelSecName {
-			return &kernelSection{Flags: s.words[0], VA: int64(s.words[1]), VS: int64(s.words[2]), Raw: int64(s.words[3]), RawSz: int64(s.words[4])}, nil
+			return &kernelSection{s.words[0], int64(s.words[1]), int64(s.words[2]), int64(s.words[3]), int64(s.words[4])}, nil
 		}
 	}
 	return nil, nil
 }
 
-// kernelBytes is the first n bytes of the section's raw data (the rest is zero padding to the page).
 func (s *kernelSection) bytes(x []byte, n int64) ([]byte, error) {
 	if n > s.RawSz || s.Raw < 0 || s.Raw+n > int64(len(x)) {
-		return nil, xef("section %s: %d B raw at 0x%x does not hold %d B in an image of %d B", kernelSecName, s.RawSz, s.Raw, n, len(x))
+		return nil, ef("section %s too small for %d B", kernelSecName, n)
 	}
 	return x[s.Raw : s.Raw+n], nil
 }
 
-// addKernel appends the H7KRNL section holding the pinned kernel to a built xbe.
-func addKernel(x []byte, kern []byte) ([]byte, secInfo, error) {
+func addKernel(x, kern []byte) ([]byte, secInfo, error) {
 	out, info, err := addSection(x, kernelSecName, int64(len(kern)), kernelSecFlags)
-	if err != nil {
-		return nil, info, err
+	if err == nil {
+		copy(out[info.raw:], kern)
 	}
-	copy(out[info.raw:], kern)
-	return out, info, nil
+	return out, info, err
+}
+
+var (
+	mapStampRe = regexp.MustCompile(`(?m)^\s*Timestamp is ([0-9A-Fa-f]{8})`)
+	mapBaseRe  = regexp.MustCompile(`(?m)^\s*Preferred load address is ([0-9A-Fa-f]{8,16})\s*$`)
+	mapPubRe   = regexp.MustCompile(`^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}\s+(\S+)\s+([0-9A-Fa-f]{8,16})(?:\s|$)`)
+	mapSegRe   = regexp.MustCompile(`^\s*([0-9A-Fa-f]{4}):([0-9A-Fa-f]{8})\s+([0-9A-Fa-f]+)H\s+\S+\s+(?:CODE|DATA)\s*$`)
+)
+
+func checkKernelMap(image []byte, text string) (bool, error) {
+	f, err := pe.NewFile(bytes.NewReader(image))
+	if err != nil {
+		return false, ef("not a PE image: %v", err)
+	}
+	oh, ok := f.OptionalHeader.(*pe.OptionalHeader32)
+	if !ok {
+		return false, ef("not a PE32 image")
+	}
+	sm := mapStampRe.FindStringSubmatch(text)
+	if sm == nil {
+		return false, ef("map missing Timestamp line")
+	}
+	if stamp, _ := strconv.ParseUint(sm[1], 16, 32); stamp != 0 {
+		if uint32(stamp) != f.TimeDateStamp {
+			return false, ef("map timestamp 0x%08x != image 0x%08x", stamp, f.TimeDateStamp)
+		}
+		return false, nil
+	}
+	bm := mapBaseRe.FindStringSubmatch(text)
+	if bm == nil {
+		return false, ef("map missing Preferred load address")
+	}
+	if base, err := strconv.ParseUint(bm[1], 16, 64); err != nil || base != uint64(oh.ImageBase) {
+		return false, ef("map base %s != image 0x%08x", bm[1], oh.ImageBase)
+	}
+	n, end := 0, map[int]uint64{}
+	for _, line := range strings.Split(normNL(text), "\n") {
+		if m := mapPubRe.FindStringSubmatch(line); m != nil {
+			if a, err := strconv.ParseUint(m[2], 16, 64); err == nil {
+				if a < uint64(oh.ImageBase) || a >= uint64(oh.ImageBase)+uint64(oh.SizeOfImage) {
+					return false, ef("symbol %s outside image", m[1])
+				}
+				n++
+			}
+		}
+		if m := mapSegRe.FindStringSubmatch(line); m != nil {
+			seg, _ := strconv.ParseUint(m[1], 16, 32)
+			start, _ := strconv.ParseUint(m[2], 16, 64)
+			if ln, err := strconv.ParseUint(m[3], 16, 64); err == nil && start+ln > end[int(seg)] {
+				end[int(seg)] = start + ln
+			}
+		}
+	}
+	if n == 0 || len(end) == 0 {
+		return false, ef("map missing symbols or segments")
+	}
+	for i, s := range f.Sections {
+		if e, ok := end[i+1]; !ok || uint64(s.VirtualSize) < e || (uint64(s.VirtualSize)-e > 0 && (i != 0 || uint64(s.VirtualSize)-e >= 0x1000)) {
+			return false, ef("section %d size mismatch", i+1)
+		}
+	}
+	return true, nil
+}
+
+func storeKernelMap(c *Ctx, p *kernelPin, image []byte, mapPath string) int {
+	raw, err := os.ReadFile(mapPath)
+	if err != nil {
+		return exitf(c.Err, ExitRefused, "h7 kernel: %v", err)
+	}
+	if _, err := checkKernelMap(image, string(raw)); err != nil {
+		xfp(c.Out, "FAIL: %s: %v\n", mapPath, err)
+		return ExitFail
+	}
+	d := kernelStoreDir()
+	dst := filepath.Join(d, p.SHA+".map")
+	if d == "" || os.MkdirAll(d, 0o755) != nil || os.WriteFile(dst, raw, 0o644) != nil {
+		return exitf(c.Err, ExitRefused, "h7 kernel: cannot write %s", dst)
+	}
+	xfp(c.Out, "PASS: kernel map stored in %s\n", dst)
+	return ExitPass
 }
 
 func init() {
 	register(&Cmd{
 		Name:  "kernel",
-		Short: "the pinned kernel (src/recipe/kernel.tsv): check a local file against the pin and store it, or say where it is",
+		Short: "register or inspect split pinned OXOS kernels (src/recipe/kernel.tsv)",
 		Usage: "h7 kernel [FILE] [--map MAP] [--root DIR]",
-		Help: `
-#806 S1 (D-arch-296): every build carries the kernel image as data in the section H7KRNL. src/recipe/kernel.tsv pins its size and SHA-256;
-the bytes are never committed (public repository). With a FILE: the file must match the pin (size and sha256) and is copied to the local
-store %LOCALAPPDATA%\h7\kernel\<sha256>.bin, where h7 build finds it. Without: prints the pin and where the bytes are (H7_KERNEL=FILE
-overrides the store). A build with the pin and no kernel fails with this fix.
-With --map MAP (#825): the kernel's lld-link linker map is stored as <sha256>.map beside <sha256>.bin, so that "xbx sym --kernel" can name addresses in the running
-kernel. The map must belong to the image: its "Timestamp is" must equal the image's PE TimeDateStamp (a mismatch is refused). A reproducible link prints
-00000000 there; then the load address and the range of every symbol are checked against the image instead (weaker, and the output says so).
-Exit: 0 the kernel is available (stored), 1 the file does not match the pin or the map is not this kernel's, 2 bad arguments or no pin, 4 the kernel is not available (no FILE given).
-Example: h7 kernel agent/oxos/probe17c/oxos_probe1_kernel.bin --map agent/oxos/probe17c/oxoskrnl.map`,
+		Help:  "Verifies FILE against src/recipe/kernel.tsv (release or dev pin) and stores it in %LOCALAPPDATA%\\h7\\kernel\\<sha256>.bin.",
 		Setup: func(fs *flag.FlagSet) func(*Ctx, []string) int {
-			root := fs.String("root", "", "the checkout (default: the current directory)")
-			mapFile := fs.String("map", "", "the kernel's linker map (lld-link): stored as <sha256>.map beside the image, tied to it by the PE TimeDateStamp")
+			root := fs.String("root", "", "checkout root")
+			mapFile := fs.String("map", "", "lld-link map file")
 			return func(c *Ctx, pos []string) int {
-				refuse := func(f string, a ...any) int {
-					xfp(c.Err, "h7 kernel: "+f+"\n", a...)
-					return ExitRefused
-				}
-				rt := absSlash(*root)
-				if *root == "" {
-					rt = absSlash(".")
+				rt := absSlash(".")
+				if *root != "" {
+					rt = absSlash(*root)
 				}
 				p, err := loadKernelPin(rt)
-				if err != nil {
-					return refuse("%v", err)
-				}
-				if p == nil {
-					return refuse("%s does not exist: no kernel is pinned", kernelPinFile)
-				}
-				if len(pos) > 1 {
-					return refuse("at most one FILE")
+				if err != nil || p == nil || len(pos) > 1 {
+					return exitf(c.Err, ExitRefused, "h7 kernel: %v (pin=%v)", err, p != nil)
 				}
 				if len(pos) == 0 {
 					b, from, err := p.findBytes()
-					xfp(c.Out, "pin: %d B, sha256 %s\n", p.Size, p.SHA)
+					xfp(c.Out, "release pin: %d B sha256 %s (%s)\n", p.Size, p.SHA, from)
 					if err != nil {
-						xfp(c.Out, "kernel: not available: %v\n", err)
 						return ExitTool
 					}
-					xfp(c.Out, "kernel: available at %s\n", from)
+					if p.hasDevPin() {
+						dp := p.forFlavour("dev")
+						if _, dfrom, derr := dp.findBytes(); derr != nil {
+							return ExitTool
+						} else {
+							xfp(c.Out, "dev pin: %d B sha256 %s (%s)\n", dp.Size, dp.SHA, dfrom)
+						}
+					}
 					if *mapFile != "" {
 						return storeKernelMap(c, p, b, *mapFile)
-					}
-					if mp := kernelMapPath(p.SHA); mp != "" && fileExists(mp) {
-						xfp(c.Out, "map: %s\n", mp)
-					} else {
-						fmt.Fprintln(c.Out, "map: none (h7 kernel FILE --map MAP stores one: xbx sym --kernel names the kernel's addresses with it)")
 					}
 					return ExitPass
 				}
 				b, err := os.ReadFile(pos[0])
 				if err != nil {
-					return refuse("%v", err)
+					return exitf(c.Err, ExitRefused, "h7 kernel: %v", err)
 				}
-				if !p.matches(b) {
+				target := p
+				if !target.matches(b) {
 					if dp := p.forFlavour("dev"); dp.matches(b) {
-						p = dp
+						target = dp
 					} else {
-						xfp(c.Out, "FAIL: %s is %d B, sha256 %s; the pin is %d B, sha256 %s\n", pos[0], len(b), sha256hex(b), p.Size, p.SHA)
+						xfp(c.Out, "FAIL: %s mismatches both release and dev pins\n", pos[0])
 						return ExitFail
 					}
 				}
 				if *mapFile != "" {
-					// refuse a map of another build before anything is stored
-					if _, err := readKernelMap(b, *mapFile); err != nil && err != errWeakTie {
-						return reportMapError(c, err)
+					if raw, err := os.ReadFile(*mapFile); err != nil {
+						return exitf(c.Err, ExitRefused, "h7 kernel: %v", err)
+					} else if _, err := checkKernelMap(b, string(raw)); err != nil {
+						xfp(c.Out, "FAIL: %v\n", err)
+						return ExitFail
 					}
 				}
-				d := h7Local("kernel")
-				if d == "" {
-					return refuse("no store folder (LOCALAPPDATA is not set)")
+				d := kernelStoreDir()
+				dst := filepath.Join(d, target.SHA+".bin")
+				if d == "" || os.MkdirAll(d, 0o755) != nil || os.WriteFile(dst, b, 0o644) != nil {
+					return exitf(c.Err, ExitRefused, "h7 kernel: cannot store %s", dst)
 				}
-				if err := os.MkdirAll(d, 0o755); err != nil {
-					return refuse("%v", err)
-				}
-				f := filepath.Join(d, p.SHA+".bin")
-				if old, err := os.ReadFile(f); err == nil && bytes.Equal(old, b) {
-					xfp(c.Out, "PASS: the pinned kernel (%d B, sha256 %s) is already in %s\n", p.Size, short(p.SHA), f)
-				} else {
-					if err := os.WriteFile(f, b, 0o644); err != nil {
-						return refuse("%v", err)
-					}
-					xfp(c.Out, "PASS: the pinned kernel (%d B, sha256 %s) is stored in %s\n", p.Size, short(p.SHA), f)
-				}
+				xfp(c.Out, "PASS: kernel (%d B, sha256 %s) stored in %s\n", target.Size, short(target.SHA), dst)
 				if *mapFile != "" {
-					return storeKernelMap(c, p, b, *mapFile)
+					return storeKernelMap(c, target, b, *mapFile)
 				}
 				return ExitPass
 			}

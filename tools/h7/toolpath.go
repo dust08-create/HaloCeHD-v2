@@ -1,25 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
-// The program for a build tool: a port of git:archive/gate-pre-h7:gate/crates/build/src/toolpath.rs (#393), so `h7 build` runs the very
-// compilers h720-build runs. kind is one of cc, ld, objcopy, nm, nasm, ar. Order: the env var H720_<KIND>; on
-// Windows the cross toolchain in H720_TOOLCHAIN (a SET but empty variable is the directory "", not the default) or,
-// unset, the first toolchain/bin above the current directory and then above this program, as <prefix>-<tool>.exe for
-// the prefixes i686-elf- and i386-elf- (nasm: PATH, then %LOCALAPPDATA%\bin\NASM, then Program Files); else the bare
-// name (gcc, ld, ...), the Linux default.
-
-// toolProbe is what the lookup reads from the machine; the tests give it a fake one.
 type toolProbe struct {
 	env     func(string) (string, bool)
 	isFile  func(string) bool
-	onPath  func(string) bool
-	starts  []string // where a toolchain/bin is looked for above: the current directory, then this program
+	starts  []string
 	windows bool
 }
 
@@ -31,10 +26,9 @@ func realProbe() toolProbe {
 	if exe, err := os.Executable(); err == nil {
 		starts = append(starts, exe)
 	}
-	return toolProbe{env: os.LookupEnv, isFile: fileExists, onPath: onPathExe, starts: starts, windows: runtime.GOOS == "windows"}
+	return toolProbe{env: os.LookupEnv, isFile: fileExists, starts: starts, windows: runtime.GOOS == "windows"}
 }
 
-// toolProg is the program for build tool kind (toolpath.rs `resolve`).
 func toolProg(kind string, p toolProbe) string {
 	if v, ok := p.env("H720_" + strings.ToUpper(kind)); ok && strings.TrimSpace(v) != "" {
 		return v
@@ -45,21 +39,6 @@ func toolProg(kind string, p toolProbe) string {
 	}
 	if !p.windows {
 		return bare
-	}
-	if kind == "nasm" {
-		if p.onPath("nasm") {
-			return "nasm"
-		}
-		cands := []string{`C:\Program Files\NASM\nasm.exe`}
-		if l, _ := p.env("LOCALAPPDATA"); l != "" {
-			cands = append([]string{l + `\bin\NASM\nasm.exe`}, cands...)
-		}
-		for _, f := range cands {
-			if p.isFile(f) {
-				return f
-			}
-		}
-		return "nasm"
 	}
 	dir, set := p.env("H720_TOOLCHAIN")
 	if !set {
@@ -73,8 +52,6 @@ func toolProg(kind string, p toolProbe) string {
 	return bare
 }
 
-// defaultToolchainDir is the first parent of the current directory (then of this program) that holds a
-// toolchain/bin with the cross gcc; C:\h720\toolchain\bin when none does.
 func defaultToolchainDir(p toolProbe) string {
 	for _, start := range p.starts {
 		for a := start; ; a = filepath.Dir(a) {
@@ -90,25 +67,126 @@ func defaultToolchainDir(p toolProbe) string {
 	return `C:\h720\toolchain\bin`
 }
 
-// onPathExe reports whether name (with an executable extension on Windows) is a file in a directory of PATH.
-func onPathExe(name string) bool {
-	exts := []string{""}
-	if runtime.GOOS == "windows" {
-		exts = []string{".exe", ".cmd", ".bat"}
-	}
-	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
-		for _, e := range exts {
-			if fileExists(filepath.Join(d, name+e)) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// toolCC is the compiler program for `h7 info`: the one lookup, on the machine's own probe.
 func toolCC(lookup func(string) (string, bool)) string {
 	p := realProbe()
 	p.env = lookup
 	return toolProg("cc", p)
+}
+
+type toolchain struct {
+	probe    toolProbe
+	cc, copt string
+}
+
+func newToolchain(r *Recipe, lookup func(string) (string, bool)) *toolchain {
+	p := realProbe()
+	p.env = lookup
+	v, _ := lookup("H720_COPT")
+	return &toolchain{probe: p, cc: toolProg("cc", p), copt: cmp.Or(v, r.defaultCopt())}
+}
+
+func (t *toolchain) prog(kind string) string { return toolProg(kind, t.probe) }
+
+func (t *toolchain) firstLine(ctx context.Context, kind string, args ...string) (string, error) {
+	so, _, err := runCmd(ctx, "", nil, t.prog(kind), args...)
+	if err != nil && len(so) == 0 {
+		return "", ef("%s: %v", t.prog(kind), err)
+	}
+	l, _, _ := strings.Cut(normNL(string(so)), "\n")
+	return strings.TrimSpace(l), nil
+}
+
+// goTool finds go on PATH or under an ancestor toolchain/go/bin.
+func goTool(starts ...string) (prog string, env []string) {
+	exe := "go"
+	if runtime.GOOS == "windows" {
+		exe = "go.exe"
+	}
+	var tc string
+	for _, s := range starts {
+		for a := s; a != ""; a = filepath.Dir(a) {
+			if fileExists(filepath.Join(a, "toolchain", "go", "bin", exe)) {
+				tc = filepath.Join(a, "toolchain")
+				break
+			}
+			if filepath.Dir(a) == a {
+				break
+			}
+		}
+		if tc != "" {
+			break
+		}
+	}
+	if p, err := exec.LookPath("go"); err == nil {
+		prog = p
+	} else if tc != "" {
+		prog = filepath.Join(tc, "go", "bin", exe)
+	}
+	env = os.Environ()
+	if tc != "" && os.Getenv("GOTMPDIR") == "" {
+		if d := filepath.Join(tc, "bin", "gotmp"); dirExists(d) {
+			env = append(env, "GOTMPDIR="+d)
+		}
+	}
+	return prog, env
+}
+
+func selfStarts(root string) []string {
+	s := []string{root}
+	if wd, err := os.Getwd(); err == nil {
+		s = append(s, wd)
+	}
+	if exe, err := os.Executable(); err == nil {
+		s = append(s, filepath.Dir(exe))
+	}
+	return s
+}
+
+func runGo(ctx context.Context, dir, prog string, env []string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, prog, args...)
+	cmd.Dir, cmd.Env = dir, env
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := runTracked(ctx, cmd)
+	return out.Bytes(), err
+}
+
+func stockXBEName(root string) string {
+	b, _ := os.ReadFile(filepath.Join(root, "src", "recipe", "image.tsv"))
+	for _, l := range strings.Split(normNL(string(b)), "\n") {
+		if v, ok := strings.CutPrefix(l, "stock_name\t"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func stockXBEPath(root string) string {
+	if v := os.Getenv("H7_BASE_XBE"); v != "" {
+		return v
+	}
+	name := stockXBEName(root)
+	first := filepath.Join(root, "base", name)
+	if fileExists(first) {
+		return first
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return first
+	}
+	for a := filepath.Dir(abs); ; a = filepath.Dir(a) {
+		for _, c := range []string{
+			filepath.Join(a, "base", name),
+			filepath.Join(a, "HaloCeHD-v2", "base", name),
+			filepath.Join(a, "HaloCeHD", "base", name),
+		} {
+			if fileExists(c) {
+				return c
+			}
+		}
+		if filepath.Dir(a) == a {
+			break
+		}
+	}
+	return first
 }

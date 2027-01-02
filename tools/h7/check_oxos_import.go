@@ -9,21 +9,13 @@ import (
 	"strings"
 )
 
-// oxos-import (#820, #807, D-arch-297): the OXOS fork source lives under oxos/ in this public repo (#152: no
-// secrets, no game, kernel or BIOS bytes). This check refuses what the #807 audit kept out: key patterns (a hex
-// run of 32+ digits, 16+ consecutive 0x bytes, 16+ spaced hex bytes, a base64-like run of 40+ with digits), kernel
-// or BIOS sized binary blobs, and the excluded paths. File-name rules hold for the whole repository (a ROM, a
-// kernel image, an EEPROM or key dump); content rules hold for text under oxos/ and for commit messages. Findings
-// name file and line, never the matched text. data/oxos_import.allow lists files known to hold public table data
-// (a path or a path/ prefix, then the rules it may break: hex, bytes, base64, blob).
-
 //go:embed data/oxos_import.allow
 var oxosImportAllow string
 
-const oxosRoot = "oxos/"
-
-// oxosBlobMax is the size from which a binary file under oxos/ counts as a kernel or BIOS sized blob.
-const oxosBlobMax = 64 * 1024
+const (
+	oxosRoot    = "oxos/"
+	oxosBlobMax = 64 * 1024
+)
 
 var (
 	oxosHexRun   = regexp.MustCompile(`[0-9A-Fa-f]{32,}`)
@@ -33,27 +25,23 @@ var (
 	oxosDigit    = regexp.MustCompile(`[0-9]`)
 	oxosUpper    = regexp.MustCompile(`[A-Z]`)
 	oxosLower    = regexp.MustCompile(`[a-z]`)
+
+	oxosBannedExt    = setOf(".bin", ".rom", ".xbe", ".img", ".iso", ".qcow2", ".cab", ".dll", ".elf", ".o", ".mpg", ".png", ".jpg", ".jpeg", ".gif")
+	oxosBannedPrefix = []string{"spec/stock/01_boot.md", "tools/mkbios.py", "third_party/xbox_trainers/", "third_party/cromwell/",
+		"tools/mcpx_dump/", "build/", "xbox_files/", "xiso/", "xemu_state/"}
 )
-
-// oxosBannedExt are file types that are never source under oxos/: ROMs, images, binaries, media.
-var oxosBannedExt = setOf(".bin", ".rom", ".xbe", ".img", ".iso", ".qcow2", ".cab", ".dll", ".elf", ".o", ".mpg", ".png", ".jpg", ".jpeg", ".gif")
-
-// oxosBannedPrefix are the paths the #807 audit excluded (relative to oxos/); a trailing / is a folder.
-var oxosBannedPrefix = []string{"spec/stock/01_boot.md", "tools/mkbios.py", "third_party/xbox_trainers/", "third_party/cromwell/",
-	"tools/mcpx_dump/", "build/", "xbox_files/", "xiso/", "xemu_state/"}
 
 func init() {
 	registerCheck(&Check{
 		ID:        "oxos-import",
-		Short:     "no key pattern, kernel or BIOS sized blob or audit-excluded path in the OXOS fork import (oxos/)",
+		Short:     "no key pattern, binary blob, or audit-excluded path under oxos/ (GPL-2.0/public-repo boundary)",
 		Rule:      "D-arch-297, #807",
 		Always:    true,
-		AlwaysWhy: "judges names and content of changed files and the commit messages of the range, whatever their paths",
+		AlwaysWhy: "judges changed paths, oxos/ contents, and commit messages",
 		Run:       checkOxosImport,
 	})
 }
 
-// oxosAllowRules parses the allow file: "<path or prefix/> rule rule ..." per line, `#` starts a comment.
 func oxosAllowRules(text string) map[string]map[string]bool {
 	out := map[string]map[string]bool{}
 	for _, ln := range dataLines(text, strings.TrimSpace, true) {
@@ -72,17 +60,15 @@ func oxosAllowRules(text string) map[string]map[string]bool {
 
 func oxosAllowed(allow map[string]map[string]bool, p, rule string) bool {
 	for pre, rules := range allow {
-		if (p == pre || strings.HasSuffix(pre, "/") && strings.HasPrefix(p, pre)) && rules[rule] {
+		if (p == pre || (strings.HasSuffix(pre, "/") && strings.HasPrefix(p, pre))) && rules[rule] {
 			return true
 		}
 	}
 	return false
 }
 
-// oxosNameProblem judges a repository path (no content). It returns a reason or "".
 func oxosNameProblem(p string) string {
-	lp := strings.ToLower(p)
-	base := path.Base(lp)
+	base := path.Base(strings.ToLower(p))
 	ext := path.Ext(base)
 	switch {
 	case base == "xboxkrnl.exe":
@@ -97,25 +83,24 @@ func oxosNameProblem(p string) string {
 	if strings.HasPrefix(p, oxosRoot) {
 		rel := p[len(oxosRoot):]
 		for _, pre := range oxosBannedPrefix {
-			if rel == pre || strings.HasSuffix(pre, "/") && strings.HasPrefix(rel, pre) {
-				return "a path the #807 audit excluded"
+			if rel == pre || (strings.HasSuffix(pre, "/") && strings.HasPrefix(rel, pre)) {
+				return "an audit-excluded oxos/ path"
 			}
 		}
 		switch {
 		case ext == ".py":
-			return "Python (D-proc-142: PC-side programs are Go; the kernel is built by tools/oxosbuild)"
+			return "Python under oxos/ (use Go oxosbuild)"
 		case oxosBannedExt[ext]:
-			return "a binary or media file type (" + ext + ")"
+			return "a banned binary/media file (" + ext + ")"
 		case strings.Contains(base, "keys"):
-			return "a *keys* file name"
+			return "a *keys* filename"
 		case strings.HasPrefix(base, "mcpx") && ext != ".md":
-			return "an mcpx* file name"
+			return "an mcpx* filename"
 		}
 	}
 	return ""
 }
 
-// oxosContentHits returns the rule and line of each offending line of a text body. Never the matched text.
 func oxosContentHits(body []byte, skip map[string]bool) (rules []string, lines []int) {
 	for i, l := range strings.Split(string(body), "\n") {
 		hit := ""
@@ -126,9 +111,7 @@ func oxosContentHits(body []byte, skip map[string]bool) (rules []string, lines [
 			hit = "bytes"
 		case !skip["base64"]:
 			for _, m := range oxosB64.FindAllString(l, -1) {
-				// base64 shape: all three letter/digit classes and a +, / or = (a plain identifier has none)
-				if oxosDigit.MatchString(m) && oxosUpper.MatchString(m) && oxosLower.MatchString(m) && !strings.Contains(m, "//") &&
-					strings.ContainsAny(m, "+/=") {
+				if oxosDigit.MatchString(m) && oxosUpper.MatchString(m) && oxosLower.MatchString(m) && !strings.Contains(m, "//") && strings.ContainsAny(m, "+/=") {
 					hit = "base64"
 					break
 				}
@@ -141,31 +124,21 @@ func oxosContentHits(body []byte, skip map[string]bool) (rules []string, lines [
 	return
 }
 
-var oxosRuleText = map[string]string{
-	"hex":    "a hex run of 32 or more digits (a key or hash shape)",
-	"bytes":  "a list of 16 or more hex bytes (a key or table shape)",
-	"base64": "a base64-like run of 40 or more characters with digits",
-	"blob":   "a binary file of 64 KiB or more (kernel or BIOS sized)",
-}
-
-// judgeOxosImport judges paths and (for paths under oxos/) their contents; bodies[i] is nil when not read.
 func judgeOxosImport(paths []string, bodies [][]byte, allowText string) []Finding {
 	allow := oxosAllowRules(allowText)
 	var out []Finding
 	for i, p := range paths {
 		if why := oxosNameProblem(p); why != "" {
-			out = append(out, Finding{File: p, Rule: "oxos-import", Msg: "the path is " + why,
-				Fix: "remove the file from every commit of the branch; the audit list is on #807"})
+			out = append(out, Finding{File: p, Rule: "oxos-import", Msg: "disallowed path: " + why, Fix: "remove the file from the branch"})
 			continue
 		}
 		if !strings.HasPrefix(p, oxosRoot) || i >= len(bodies) || bodies[i] == nil {
 			continue
 		}
 		body := bodies[i]
-		if bytes.IndexByte(body[:min(len(body), 8000)], 0) >= 0 { // a NUL in the first 8000 bytes: binary
+		if bytes.IndexByte(body[:min(len(body), 8000)], 0) >= 0 {
 			if len(body) >= oxosBlobMax && !oxosAllowed(allow, p, "blob") {
-				out = append(out, Finding{File: p, Rule: "oxos-import", Msg: "the file is " + oxosRuleText["blob"],
-					Fix: "do not import it; or list the path with the rule blob in data/oxos_import.allow with the owner's OK"})
+				out = append(out, Finding{File: p, Rule: "oxos-import", Msg: "binary blob >= 64 KiB under oxos/", Fix: "remove binary or allowlist with owner approval"})
 			}
 			continue
 		}
@@ -173,28 +146,12 @@ func judgeOxosImport(paths []string, bodies [][]byte, allowText string) []Findin
 		for _, r := range []string{"hex", "bytes", "base64"} {
 			skip[r] = oxosAllowed(allow, p, r)
 		}
-		rules, lines := oxosContentHits(body, skip)
-		if len(rules) > 0 {
-			out = append(out, Finding{File: p, Line: lines[0], Rule: "oxos-import",
-				Msg: xsp("%d line(s) hold a key-like pattern; first: %s", len(rules), oxosRuleText[rules[0]]),
-				Fix: "remove the value (a build reads it from outside the repo); if it is public table data, list the path with that rule in data/oxos_import.allow"})
-		}
-	}
-	return out
-}
-
-// judgeOxosMessages scans commit messages (records "\x01sha\x02message") for key-like runs.
-func judgeOxosMessages(log string) []Finding {
-	var out []Finding
-	for _, rec := range strings.Split(log, "\x01") {
-		sha, msg, _ := strings.Cut(rec, "\x02")
-		sha = strings.TrimSpace(sha)
-		if sha == "" {
-			continue
-		}
-		if rules, _ := oxosContentHits([]byte(msg), nil); len(rules) > 0 {
-			out = append(out, Finding{Rule: "oxos-import", Msg: xsp("commit %s message holds a key-like pattern (%s)", short(sha), rules[0]),
-				Fix: "reword the message without the value"})
+		if rules, lines := oxosContentHits(body, skip); len(rules) > 0 {
+			out = append(out, Finding{
+				File: p, Line: lines[0], Rule: "oxos-import",
+				Msg: xsp("%d line(s) hold a key-like pattern (%s)", len(rules), rules[0]),
+				Fix: "remove key material or allowlist public table data in tools/h7/data/oxos_import.allow",
+			})
 		}
 	}
 	return out
@@ -205,7 +162,7 @@ func checkOxosImport(ctx context.Context, e *Env) ([]Finding, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rd []string // content is read only for files under oxos/ that the name rules let through
+	var rd []string
 	var idx []int
 	for i, p := range paths {
 		if strings.HasPrefix(p, oxosRoot) && oxosNameProblem(p) == "" {
@@ -225,7 +182,13 @@ func checkOxosImport(ctx context.Context, e *Env) ([]Finding, error) {
 	if err != nil {
 		return nil, err
 	}
-	out = append(out, judgeOxosMessages(string(log))...)
-	e.Note("oxos-import", "judged %d paths, read %d under oxos/", len(paths), len(rd))
+	for _, rec := range strings.Split(string(log), "\x01") {
+		sha, msg, _ := strings.Cut(rec, "\x02")
+		if sha = strings.TrimSpace(sha); sha != "" {
+			if rules, _ := oxosContentHits([]byte(msg), nil); len(rules) > 0 {
+				out = append(out, Finding{Rule: "oxos-import", Msg: xsp("commit %s message holds key-like pattern (%s)", short(sha), rules[0]), Fix: "reword commit message"})
+			}
+		}
+	}
 	return out, nil
 }
