@@ -1,3 +1,17 @@
+// Package ratchet implements HaloCeHD-v2's unified exchange-rate efficiency banks.
+//
+// Console release XBE (HWBankKey = "hw/bank"):
+//   - Equal weighting: 1 ms = 1 MB = 300 pts (FeePts = 100, MaxBankPts = 600, MaxReleaseRAMKB = 118 MB).
+//   - Measures CPU, GPU, orthogonal stall time (max(0, frame - max(cpu, gpu))), and release RAM.
+//   - Zero credit inside each component's noise band (bandClamp).
+//   - Enforces >= 95.00% changed-branch coverage (MinBranchCovBps = 9500) fail-closed unless waived.
+//
+// PC tools (ToolBankPrefix + tool = "tools/bank/<tool>"):
+//   - Zero LOC metric: measures CPU time (ms) + peak memory inclusive of executable (PeakRSSKB + ExeKB)
+//     at equal 1 ms = 1 MB weighting, scored in basis points (100 bps = 1% = FeePts, MaxBankPts = 600).
+//   - Zero credit inside CPU/Mem noise bands (bandClamp).
+//   - Enforces >= 95.00% changed-branch coverage (MinBranchCovBps = 9500) fail-closed unless waived.
+//   - No borrowing between tools or between tools and console.
 package ratchet
 
 import (
@@ -5,30 +19,28 @@ import (
 	"strings"
 )
 
-// Unified exchange-rate efficiency banks (#1222).
-//
-// Console release XBE: one bank (HWBankKey). CPU ms, GPU ms and RAM MB trade at
-// one rate (300 pts each); wall frame_us is a stall guardrail, never points.
-// PC tools: one bank per executable (ToolBankPrefix+tool); code, CPU and RSS
-// trade at 1% = 100 pts. No borrowing between tools or between tool and console.
-// All math is integer; display helpers alone use floats.
 const (
 	HWBankKey      = "hw/bank"
 	ToolBankPrefix = "tools/bank/"
+	Best           = "best/"
 
 	PtsPerMs   = 300
 	PtsPerMB   = 300
 	FeePts     = 100 // 1% issue-close fee
 	MaxBankPts = 600 // two full 1 ms / 1 MB steps = six fees
 
-	MaxReleaseRAMKB = 118 * 1024 // 120832 KB hard cap
+	MaxReleaseRAMKB = 118 * 1024 // 120832 KB hard non-waivable cap
 
 	DefaultHWCPUBandUs   = 100 // 0.10 ms
 	DefaultHWGPUBandUs   = 100 // 0.10 ms
+	DefaultHWStallBandUs = 100 // 0.10 ms
 	DefaultHWRAMBandKB   = 64
 	DefaultHWFrameBandUs = 500 // 0.50 ms stall guardrail
 
-	DefaultToolPctBandBps = 200 // 2.00%
+	DefaultToolCPUBandMs = 5   // 5 ms minimum noise floor
+	DefaultToolMemBandKB = 512 // 512 KB minimum noise floor
+
+	MinBranchCovBps = 9500 // 95.00% changed-branch coverage gate
 )
 
 func bankAbs(x int64) int64 {
@@ -38,13 +50,6 @@ func bankAbs(x int64) int64 {
 	return x
 }
 
-func bankMin(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 func bankOr(v, def int64) int64 {
 	if v == 0 {
 		return def
@@ -52,26 +57,34 @@ func bankOr(v, def int64) int64 {
 	return v
 }
 
-// bandClamp returns 0 when |delta| <= band, else delta (jitter never mints points).
+// bandClamp returns 0 when |delta| <= band, else delta (noise never mints or drains points).
 func bandClamp(delta, band int64) int64 {
+	if band < 0 {
+		band = 0
+	}
 	if bankAbs(delta) <= band {
 		return 0
 	}
 	return delta
 }
 
-// settle applies fee, cap and drawdown. blocked means a non-bankable failure
-// (hard cap / stall) that is already decided by the caller.
-func settle(net, bank int64, bug, waived, blocked bool) (verdict string, fee, delta, shortfall int64) {
-	if !bug && !waived {
-		fee = FeePts
+func settleFee(bug, waived bool) int64 {
+	if bug || waived {
+		return 0
 	}
+	return FeePts
+}
+
+// settle applies fee, cap, and drawdown. blocked marks a non-bankable failure
+// (hard cap, stall guardrail, unmeasured baseline, or <95% changed-branch coverage).
+func settle(net, bank int64, bug, waived, blocked bool) (verdict string, fee, delta, shortfall int64) {
+	fee = settleFee(bug, waived)
 	if blocked {
 		return "FAIL", fee, 0, 0
 	}
 	after := net - fee
 	if after >= 0 {
-		d := bankMin(after, MaxBankPts-bank)
+		d := min(after, MaxBankPts-bank)
 		if d < 0 {
 			d = 0
 		}
@@ -89,7 +102,7 @@ func settle(net, bank int64, bug, waived, blocked bool) (verdict string, fee, de
 
 // ---------------------------------------------------------------- console
 
-// HWSceneSample is one measured scene, base (main) vs head (branch).
+// HWSceneSample is one measured console scene, base (main) vs head (branch).
 type HWSceneSample struct {
 	Scene                    string
 	BaseCPUUs, HeadCPUUs     int64
@@ -103,29 +116,33 @@ type HWSceneSample struct {
 
 // HWBankInput is the console release XBE judgement input.
 type HWBankInput struct {
-	Scenes      []HWSceneSample
-	BankPts     int64 // current hw/bank balance
-	BugIssue    bool  // fee = 0
-	Waived      bool  // owner hw-waive
-	CPUBandUs   int64 // 0 = default
-	GPUBandUs   int64
-	RAMBandKB   int64
-	FrameBandUs int64
+	Scenes          []HWSceneSample
+	BankPts         int64 // current hw/bank balance
+	BugIssue        bool  // fee = 0
+	Waived          bool  // owner hw-waive (never waives 118 MB hard cap)
+	CPUBandUs       int64 // 0 = default
+	GPUBandUs       int64 // 0 = default
+	StallBandUs     int64 // 0 = default
+	RAMBandKB       int64 // 0 = default
+	FrameBandUs     int64 // 0 = default
+	ChangedBranches int   // changed branches in diff
+	BranchCovBps    int   // 0..10000 (9500 = 95.00%)
 }
 
 // HWBankResult is the console judgement.
 type HWBankResult struct {
-	Verdict        string // PASS or FAIL
-	NetPts         int64  // integer mean over scenes
-	Fee            int64
-	BankDelta      int64
-	NewBank        int64
-	ShortfallPts   int64
-	ScenePts       []int64
-	RAMCapExceeded bool
-	RAMCapScenes   []string
-	StallScenes    []string
-	Reason         string
+	Verdict         string // PASS or FAIL
+	NetPts          int64  // integer mean over scenes
+	Fee             int64
+	BankDelta       int64
+	NewBank         int64
+	ShortfallPts    int64
+	ScenePts        []int64
+	RAMCapExceeded  bool
+	RAMCapScenes    []string
+	StallScenes     []string
+	BranchCovFailed bool
+	Reason          string
 }
 
 // JudgeHWBank settles the console release XBE exchange-rate bank.
@@ -139,6 +156,7 @@ func JudgeHWBank(in HWBankInput) HWBankResult {
 	}
 	cpuBand := bankOr(in.CPUBandUs, DefaultHWCPUBandUs)
 	gpuBand := bankOr(in.GPUBandUs, DefaultHWGPUBandUs)
+	stallBand := bankOr(in.StallBandUs, DefaultHWStallBandUs)
 	ramBand := bankOr(in.RAMBandKB, DefaultHWRAMBandKB)
 	frameBand := bankOr(in.FrameBandUs, DefaultHWFrameBandUs)
 
@@ -151,26 +169,31 @@ func JudgeHWBank(in HWBankInput) HWBankResult {
 		if s.BaseFrameUs > 0 && s.HeadFrameUs > s.BaseFrameUs+max(s.NoiseUs, 0)+frameBand {
 			r.StallScenes = append(r.StallScenes, s.Scene)
 		}
-		cpu := bandClamp(s.BaseCPUUs-s.HeadCPUUs, max(cpuBand, s.CPUNoiseUs)) * 3 / 10
-		gpu := bandClamp(s.BaseGPUUs-s.HeadGPUUs, max(gpuBand, s.GPUNoiseUs)) * 3 / 10
+		cpu := bandClamp(s.BaseCPUUs-s.HeadCPUUs, max(cpuBand, s.CPUNoiseUs)) * PtsPerMs / 1000
+		gpu := bandClamp(s.BaseGPUUs-s.HeadGPUUs, max(gpuBand, s.GPUNoiseUs)) * PtsPerMs / 1000
+		var stall int64
+		if s.BaseFrameUs > 0 && s.HeadFrameUs > 0 {
+			baseStall := max(0, s.BaseFrameUs-max(s.BaseCPUUs, s.BaseGPUUs))
+			headStall := max(0, s.HeadFrameUs-max(s.HeadCPUUs, s.HeadGPUUs))
+			stall = bandClamp(baseStall-headStall, max(stallBand, s.NoiseUs)) * PtsPerMs / 1000
+		}
 		ram := bandClamp(s.BaseRAMKB-s.HeadRAMKB, ramBand) * PtsPerMB / 1024
-		p := cpu + gpu + ram
+		p := cpu + gpu + stall + ram
 		r.ScenePts = append(r.ScenePts, p)
 		sum += p
 	}
 	r.NetPts = sum / int64(len(in.Scenes))
 
-	blocked := r.RAMCapExceeded || (len(r.StallScenes) > 0 && !in.Waived)
+	if in.ChangedBranches > 0 && in.BranchCovBps < MinBranchCovBps && !in.Waived {
+		r.BranchCovFailed = true
+		r.Reason = fmt.Sprintf("changed-branch coverage %.2f%% < 95.00%% (%d changed branches)",
+			float64(in.BranchCovBps)/100, in.ChangedBranches)
+	}
+
+	blocked := r.RAMCapExceeded || (len(r.StallScenes) > 0 && !in.Waived) || r.BranchCovFailed
 	r.Verdict, r.Fee, r.BankDelta, r.ShortfallPts = settle(r.NetPts, in.BankPts, in.BugIssue, in.Waived, blocked)
 	r.NewBank = in.BankPts + r.BankDelta
 	return r
-}
-
-func settleFee(bug, waived bool) int64 {
-	if bug || waived {
-		return 0
-	}
-	return FeePts
 }
 
 // Line is a one-line human summary.
@@ -195,39 +218,37 @@ func (r HWBankResult) Line() string {
 
 // ------------------------------------------------------------------ tools
 
-// ToolBankInput is one PC tool executable judgement input.
+// ToolBankInput is one PC tool executable judgement input (zero LOC: CPU ms + PeakRSSKB + ExeKB at 1 ms = 1 MB).
 type ToolBankInput struct {
-	Tool                   string
-	BaseCode, HeadCode     int64
-	BaseCPUMs, HeadCPUMs   int64
-	BaseRSSKB, HeadRSSKB   int64
-	NoiseCPUMs, NoiseRSSKB int64
-	BankPts                int64
-	BugIssue, Waived       bool
-	PctBandBps             int64 // 0 = default 200
+	Tool                         string
+	BaseCPUMs, HeadCPUMs         int64
+	BasePeakRSSKB, HeadPeakRSSKB int64
+	BaseExeKB, HeadExeKB         int64
+	NoiseCPUMs, NoiseMemKB       int64
+	BankPts                      int64
+	BugIssue, Waived             bool
+	CPUBandMs                    int64 // 0 = default DefaultToolCPUBandMs
+	MemBandKB                    int64 // 0 = default DefaultToolMemBandKB
+	ChangedBranches              int   // changed branches in diff
+	BranchCovBps                 int   // 0..10000 (9500 = 95.00%)
 }
 
 // ToolBankResult is the per-tool judgement.
 type ToolBankResult struct {
-	Tool         string
-	Key          string // tools/bank/<tool>
-	Verdict      string
-	CodePts      int64
-	CPUPts       int64
-	RSSPts       int64
-	NetPts       int64
-	Fee          int64
-	BankDelta    int64
-	NewBank      int64
-	ShortfallPts int64
-	Reason       string
-}
-
-func pctPts(base, head int64) int64 {
-	if base <= 0 {
-		return 0
-	}
-	return (base - head) * 10000 / base
+	Tool            string
+	Key             string // tools/bank/<tool>
+	Verdict         string
+	CPUDeltaMs      int64
+	MemDeltaKB      int64
+	CPUPts          int64
+	MemPts          int64
+	NetPts          int64
+	Fee             int64
+	BankDelta       int64
+	NewBank         int64
+	ShortfallPts    int64
+	BranchCovFailed bool
+	Reason          string
 }
 
 // JudgeToolBank settles one PC tool's isolated bank.
@@ -240,23 +261,38 @@ func JudgeToolBank(in ToolBankInput) ToolBankResult {
 		return r
 	}
 	r.Key = ToolBankPrefix + in.Tool
-	band := bankOr(in.PctBandBps, DefaultToolPctBandBps)
-	cpuBand, rssBand := band, band
-	if in.BaseCPUMs > 0 && in.NoiseCPUMs > 0 {
-		if nb := (2 * in.NoiseCPUMs * 10000) / in.BaseCPUMs; nb > cpuBand {
-			cpuBand = nb
-		}
+
+	baseMemKB := in.BasePeakRSSKB + in.BaseExeKB
+	headMemKB := in.HeadPeakRSSKB + in.HeadExeKB
+	baseTotalUs := in.BaseCPUMs*1000 + baseMemKB*1000/1024
+	if baseTotalUs <= 0 && !in.Waived {
+		r.Verdict = "FAIL"
+		r.Fee = settleFee(in.BugIssue, in.Waived)
+		r.Reason = "unmeasured baseline (cpu=0, mem=0)"
+		return r
 	}
-	if in.BaseRSSKB > 0 && in.NoiseRSSKB > 0 {
-		if nb := (2 * in.NoiseRSSKB * 10000) / in.BaseRSSKB; nb > rssBand {
-			rssBand = nb
-		}
+
+	cpuBandMs := max(bankOr(in.CPUBandMs, DefaultToolCPUBandMs), 2*max(in.NoiseCPUMs, 0))
+	memBandKB := max(bankOr(in.MemBandKB, DefaultToolMemBandKB), 2*max(in.NoiseMemKB, 0))
+	r.CPUDeltaMs = bandClamp(in.BaseCPUMs-in.HeadCPUMs, cpuBandMs)
+	r.MemDeltaKB = bandClamp(baseMemKB-headMemKB, memBandKB)
+
+	if baseTotalUs > 0 {
+		cpuUs := r.CPUDeltaMs * 1000
+		memUs := r.MemDeltaKB * 1000 / 1024
+		deltaUs := cpuUs + memUs
+		r.CPUPts = (cpuUs * 10000) / baseTotalUs
+		r.MemPts = (memUs * 10000) / baseTotalUs
+		r.NetPts = (deltaUs * 10000) / baseTotalUs
 	}
-	r.CodePts = pctPts(in.BaseCode, in.HeadCode)
-	r.CPUPts = bandClamp(pctPts(in.BaseCPUMs, in.HeadCPUMs), cpuBand)
-	r.RSSPts = bandClamp(pctPts(in.BaseRSSKB, in.HeadRSSKB), rssBand)
-	r.NetPts = r.CodePts + r.CPUPts + r.RSSPts
-	r.Verdict, r.Fee, r.BankDelta, r.ShortfallPts = settle(r.NetPts, in.BankPts, in.BugIssue, in.Waived, false)
+
+	if in.ChangedBranches > 0 && in.BranchCovBps < MinBranchCovBps && !in.Waived {
+		r.BranchCovFailed = true
+		r.Reason = fmt.Sprintf("changed-branch coverage %.2f%% < 95.00%% (%d changed branches)",
+			float64(in.BranchCovBps)/100, in.ChangedBranches)
+	}
+
+	r.Verdict, r.Fee, r.BankDelta, r.ShortfallPts = settle(r.NetPts, in.BankPts, in.BugIssue, in.Waived, r.BranchCovFailed)
 	r.NewBank = in.BankPts + r.BankDelta
 	return r
 }
@@ -267,8 +303,8 @@ func (r ToolBankResult) Line() string {
 	if key == "" {
 		key = ToolBankPrefix + "?"
 	}
-	s := fmt.Sprintf("%s %s code=%d cpu=%d rss=%d net=%dpts fee=%d bank%+d->%d", r.Verdict, key,
-		r.CodePts, r.CPUPts, r.RSSPts, r.NetPts, r.Fee, r.BankDelta, r.NewBank)
+	s := fmt.Sprintf("%s %s cpu=%+dms(%+dpts) mem=%+dKB(%+dpts) net=%dpts fee=%d bank%+d->%d",
+		r.Verdict, key, r.CPUDeltaMs, r.CPUPts, r.MemDeltaKB, r.MemPts, r.NetPts, r.Fee, r.BankDelta, r.NewBank)
 	if r.ShortfallPts > 0 {
 		s += fmt.Sprintf(" shortfall=%dpts (~%.2f%%)", r.ShortfallPts, float64(r.ShortfallPts)/100)
 	}

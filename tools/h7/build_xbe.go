@@ -7,20 +7,8 @@ import (
 	"slices"
 )
 
-// addSection adds the .cave section to the stock XBE: a port of git:archive/gate-pre-h7:gate/crates/build/src/xbe.rs `add_section`, which is a
-// port of tools/xbe_add_section.py (a local replacement for grimdoomer's XboxImageXploder). The layout mirrors it byte for byte:
-//
-//	[image hdr][cert...][section table + NEW entry][page-ref words, renumbered sequentially][section names, NEW last]
-//	[align 4][rest of the old header blob shifted; pointers into it fixed]
-//
-// The new section: VA = align_up(max(va+vs), 0x1000); raw = align_up(last raw end, 0x1000), inserted into the file at
-// that offset (later bytes shifted). SizeOfImage becomes align(maxVA+VS)-base, which stays correct for large caves
-// (the retired --image-size xploder, which added the section size, is gone).
-
 const xbeSecSize = 0x38
 
-// xbeHdrPtrs are the image-header fields that are VAs pointing into the header blob after the names (debug paths,
-// library versions, kernel / xapi library, logo).
 var xbeHdrPtrs = [...]int{0x14C, 0x150, 0x154, 0x164, 0x168, 0x16C, 0x170}
 
 type xbeSection struct {
@@ -33,11 +21,9 @@ type xbeSection struct {
 
 type secInfo struct{ va, vs, raw, rs int64 }
 
-func alignUp(v, a int64) int64 { return (v + a - 1) &^ (a - 1) }
-
 func u32At(d []byte, o int64) (uint32, error) {
 	if o < 0 || o+4 > int64(len(d)) {
-		return 0, xef("xbe: read of 4 bytes at 0x%x is outside the image (0x%x bytes)", o, len(d))
+		return 0, ef("xbe: read at 0x%x outside image (0x%x bytes)", o, len(d))
 	}
 	return binary.LittleEndian.Uint32(d[o:]), nil
 }
@@ -67,11 +53,11 @@ func xbeSections(d []byte) (base, sh int64, secs []xbeSection, err error) {
 		}
 		no := int64(w[5]) - base
 		if no < 0 || no >= int64(len(d)) {
-			return 0, 0, nil, xef("xbe: section %d name is outside the image", i)
+			return 0, 0, nil, ef("xbe: section %d name outside image", i)
 		}
 		end := bytes.IndexByte(d[no:], 0)
 		if end < 0 || o+0x38 > int64(len(d)) {
-			return 0, 0, nil, xef("xbe: section %d is malformed", i)
+			return 0, 0, nil, ef("xbe: section %d malformed", i)
 		}
 		sec := xbeSection{words: [5]uint32{w[0], w[1], w[2], w[3], w[4]}, namePtr: w[5], name: d[no : no+int64(end)], refcnt: w[6]}
 		copy(sec.digest[:], d[o+0x24:o+0x38])
@@ -80,20 +66,17 @@ func xbeSections(d []byte) (base, sh int64, secs []xbeSection, err error) {
 	return
 }
 
-// addSection adds a section whose file bytes fill its whole virtual size (H7BOOT, H7KRNL).
 func addSection(d []byte, name string, size int64, flags uint32) ([]byte, secInfo, error) {
 	return addSectionRS(d, name, size, size, flags)
 }
 
-// addSectionRS adds a section of virtual size vs with only rs bytes in the file (#843): the loader zero-fills
-// [rs, vs), so a trailing zero tail costs no file bytes. vs and rs are page-rounded, rs clamped to [0x1000, vs].
 func addSectionRS(d []byte, name string, vs, rs int64, flags uint32) (out []byte, info secInfo, err error) {
 	base, sh, secs, err := xbeSections(d)
 	if err != nil {
 		return
 	}
 	if len(secs) == 0 {
-		return nil, info, xef("xbe: no sections")
+		return nil, info, ef("xbe: no sections")
 	}
 	hdrSize64, err := u32At(d, 0x108)
 	if err != nil {
@@ -112,8 +95,6 @@ func addSectionRS(d []byte, name string, vs, rs int64, flags uint32) (out []byte
 	}
 	blobStart := alignUp(namesEnd, 4)
 	refsStart := tblEnd + xbeSecSize
-	// the page-ref words chain: a section's tail word is the next one's head word. A section the game loads and frees (executable, not preloaded: H7BOOT, #900)
-	// gets a fresh head word, else its head counter is the preloaded neighbour's tail and stays 1 after XeUnloadSection (the head page is not freed)
 	head, skip := make([]int64, n+1), int64(0)
 	for i := range head {
 		if i < len(secs) && secs[i].words[0]&6 == 4 || i == len(secs) && flags&6 == 4 {
@@ -137,13 +118,11 @@ func addSectionRS(d []byte, name string, vs, rs int64, flags uint32) (out []byte
 	blob := slice(blobStart, hdrSize)
 	newHdrEnd := newBlobStart + int64(len(blob))
 	if over := newHdrEnd - firstRaw; over > 0 && over <= int64(len(blob)) && !slices.ContainsFunc(blob[int64(len(blob))-over:], func(b byte) bool { return b != 0 }) {
-		// #806: the second added section (H7KRNL) needs 0x40 bytes more header than the stock padding leaves; the blob's trailing zero
-		// bytes are padding up to the first section's raw data, so they give the room (nothing but zeros is cut, no pointer moves)
 		blob = blob[:int64(len(blob))-over]
 		newHdrEnd = newBlobStart + int64(len(blob))
 	}
 	if newHdrEnd > firstRaw {
-		return nil, info, xef("header would overrun first section raw data (0x%x > 0x%x)", newHdrEnd, firstRaw)
+		return nil, info, ef("header would overrun first section raw data (0x%x > 0x%x)", newHdrEnd, firstRaw)
 	}
 	va := alignUp(maxVA, 0x1000)
 	raw := alignUp(maxRaw, 0x1000)
@@ -153,7 +132,7 @@ func addSectionRS(d []byte, name string, vs, rs int64, flags uint32) (out []byte
 	pack := func(vals ...int64) error {
 		for _, v := range vals {
 			if v < 0 || v > 0xFFFFFFFF {
-				return xef("xbe: value %d does not fit 32 bits", v)
+				return ef("xbe: value %d overflows 32 bits", v)
 			}
 			out = binary.LittleEndian.AppendUint32(out, uint32(v))
 		}
@@ -203,11 +182,6 @@ func addSectionRS(d []byte, name string, vs, rs int64, flags uint32) (out []byte
 	return out, secInfo{va: va, vs: vs, raw: raw, rs: rs}, nil
 }
 
-// #976 (StellarOS BIOS compatibility): relocate the XBE's KernelImageThunkAddress (0x158) to
-// OCC_h7_kthunk inside .cave, containing Halo CE's 134 original ordinals followed by the 7 extra
-// ordinals needed by H7BOOT (not imported by stock Halo CE) and a 0 terminator, and redirect XBE
-// EntryPoint (0x128) to h7_xbe_entry, which copies the 134 resolved Halo CE thunks back to
-// 0x001D6620 before jumping to Halo CE's original EntryPoint (0x00015CC9).
 const (
 	xbeEntryKey     uint32 = 0xA8FC57AB
 	xbeThunkKey     uint32 = 0x5B6D40B6
@@ -226,27 +200,24 @@ var extraKernelOrdinals = [...]uint32{
 	326, // XeImageFileName
 }
 
-func extendKernelThunks(x []byte, cave secInfo, m nasmMap) error {
-	entryVA, ok := m.sym("h7_xbe_entry")
+func extendKernelThunks(x []byte, cave secInfo, syms map[string]int64) error {
+	entryVA, ok := syms["h7_xbe_entry"]
 	if !ok {
-		return xef("xbe: h7_xbe_entry label not found in cave map")
+		return ef("xbe: h7_xbe_entry symbol missing")
 	}
-	kthunkVA, ok := m.sym("h7_kthunk")
+	kthunkVA, ok := syms["h7_kthunk"]
 	if !ok {
-		kthunkVA, ok = m.sym("OCC_h7_kthunk")
-	}
-	if !ok {
-		return xef("xbe: h7_kthunk / OCC_h7_kthunk symbol not found in cave map")
+		return ef("xbe: h7_kthunk symbol missing")
 	}
 	ep, kt, err := u32Pair(x, 0x128, 0x158)
 	if err != nil {
 		return err
 	}
 	if ep^xbeEntryKey != xbeOrigEntryVA {
-		return xef("xbe: unexpected stock EntryPoint 0x%08x (want 0x%08x)", ep^xbeEntryKey, xbeOrigEntryVA)
+		return ef("xbe: unexpected EntryPoint 0x%08x (want 0x%08x)", ep^xbeEntryKey, xbeOrigEntryVA)
 	}
 	if kt^xbeThunkKey != xbeOrigThunkVA {
-		return xef("xbe: unexpected stock KernelImageThunkAddress 0x%08x (want 0x%08x)", kt^xbeThunkKey, xbeOrigThunkVA)
+		return ef("xbe: unexpected KernelImageThunkAddress 0x%08x (want 0x%08x)", kt^xbeThunkKey, xbeOrigThunkVA)
 	}
 	_, _, secs, err := xbeSections(x)
 	if err != nil {
@@ -260,7 +231,7 @@ func extendKernelThunks(x []byte, cave secInfo, m nasmMap) error {
 		}
 	}
 	if origRaw < 0 {
-		return xef("xbe: stock KernelImageThunkAddress 0x%08x is not in any section", xbeOrigThunkVA)
+		return ef("xbe: stock KernelImageThunkAddress 0x%08x not in any section", xbeOrigThunkVA)
 	}
 	var origOrds []uint32
 	for len(origOrds) <= 512 {
@@ -273,19 +244,16 @@ func extendKernelThunks(x []byte, cave secInfo, m nasmMap) error {
 		}
 		origOrds = append(origOrds, v)
 	}
-	if len(origOrds) > 512 {
-		return xef("xbe: stock kernel thunk table is not terminated")
-	}
 	if len(origOrds) != xbeOrigThunkCnt {
-		return xef("xbe: stock kernel thunk table has %d entries (want %d)", len(origOrds), xbeOrigThunkCnt)
+		return ef("xbe: stock kernel thunk table has %d entries (want %d)", len(origOrds), xbeOrigThunkCnt)
 	}
 	total := len(origOrds) + len(extraKernelOrdinals) + 1
 	kthunkOff, need := cave.raw+(kthunkVA-cave.va), int64(total*4)
 	if kthunkVA < cave.va || kthunkVA+need > cave.va+cave.rs || kthunkOff < 0 || kthunkOff+need > int64(len(x)) {
-		return xef("xbe: OCC_h7_kthunk (0x%x, %d dwords) does not fit inside .cave (0x%x+0x%x)", kthunkVA, total, cave.va, cave.rs)
+		return ef("xbe: h7_kthunk (0x%x, %d dwords) outside .cave", kthunkVA, total)
 	}
 	if entryVA < cave.va || entryVA >= cave.va+cave.rs {
-		return xef("xbe: h7_xbe_entry (0x%x) is outside .cave (0x%x+0x%x)", entryVA, cave.va, cave.rs)
+		return ef("xbe: h7_xbe_entry (0x%x) outside .cave", entryVA)
 	}
 	for _, ord := range extraKernelOrdinals {
 		origOrds = append(origOrds, 0x80000000|ord)
@@ -298,8 +266,6 @@ func extendKernelThunks(x []byte, cave secInfo, m nasmMap) error {
 	return nil
 }
 
-// #691: mod Title ID "H720" and Title Name "Halo CE HD" in the XBE certificate (+0x08 / +0x0C..+0x5B).
-// LAN (+0xB0), signature (+0xC0), and alternate (+0xD0) keys stay untouched so imported saves and system link work.
 func patchCertTitle(x []byte) error {
 	base, certVA, err := u32Pair(x, 0x104, 0x118)
 	if err != nil {
@@ -307,7 +273,7 @@ func patchCertTitle(x []byte) error {
 	}
 	cert := int64(certVA) - int64(base)
 	if cert < 0 || cert+0x1D0 > int64(len(x)) {
-		return xef("xbe: certificate 0x%x outside image", cert)
+		return ef("xbe: certificate 0x%x outside image", cert)
 	}
 	p := x[cert+0x08 : cert+0x5C]
 	clear(p)
