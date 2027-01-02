@@ -95,12 +95,15 @@ func TestLayoutXkfReclaimRules(t *testing.T) {
 	if _, err := runLayout(t, okExe, badMap, nil, ""); err == nil || !strings.Contains(err.Error(), "_xkf_dvd_start.._xkf_dvd_end") {
 		t.Fatalf("unaligned _xkf_dvd_end was accepted: %v", err)
 	}
-	// xkfPadAsm returns empty when .xkf_* sections are absent, and exact 4 KB pads when present.
+	// xkfPadDeltas returns ok==false when .xkf_* sections are absent, and exact 4 KB pads when present.
 	dir := t.TempDir()
 	noXkf := filepath.Join(dir, "noxkf.exe")
 	os.WriteFile(noXkf, synthKernel(), 0o644)
-	if asm, err := xkfPadAsm(noXkf); err != nil || asm != "" {
-		t.Fatalf("xkfPadAsm without xkf: %q %v", asm, err)
+	if _, _, _, _, _, ok, err := xkfPadDeltas(noXkf); err != nil || ok {
+		t.Fatalf("xkfPadDeltas without xkf: ok=%v err=%v", ok, err)
+	}
+	if asm := formatXkfPadAsm(0x20, 0x100, 0, 0x40, 0); !strings.Contains(asm, ".section .xkb$z") || !strings.Contains(asm, ".space 32") || !strings.Contains(asm, ".section .xkf_dr$y") {
+		t.Fatalf("formatXkfPadAsm unexpected output: %q", asm)
 	}
 	// Guarded caller check via real llvm-nm: unallowlisted object referencing a .xkf_dvd symbol fails closed (<=8-char name for coffObject).
 	nm := findNm(t)

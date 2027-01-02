@@ -7,13 +7,15 @@
 
 // ---------------------------------------------------------------------------
 // void *XkMemcpyFast(void *dst, const void *src, size_t n) -- cdecl
-//   < 16 B:        strictly-forward bit-test copy (safe for memmove dst < src)
-//   16 B .. 256KB: 8-byte dst alignment + rep movsl + 0..3 tail (L1/L2-hot fast strings)
-//   >= 256 KB:     guarded Ring-0 SSE1 streaming (16 KB chunks, IRQL=DISPATCH_LEVEL,
-//                  IF=1, CR0.TS + xmm0..xmm3 saved/restored, movntps + sfence)
-//                  falling back to aligned rep movsl if IRQL > DISPATCH_LEVEL or pre-PCR.
-//                  (256 KB threshold keeps L2-resident copies in cache while eliminating
-//                  DRAM RFO thrashing on 512 KB+ copies: -99.6% L2 misses on real HW.)
+//   < 32 B:                strictly-forward bit-test copy (safe for memmove dst < src)
+//   32 B .. threshold-1:   8-byte dst alignment + rep movsl + 0..3 tail (L1/L2-hot fast strings)
+//   >= KiMemcpyNtThreshold: guarded Ring-0 SSE1 streaming (16 KB chunks, IRQL=DISPATCH_LEVEL,
+//                          IF=1, CR0.TS + xmm0..xmm3 saved/restored, movntps + sfence)
+//                          falling back to aligned rep movsl if IRQL > DISPATCH_LEVEL or pre-PCR.
+//                          KiMemcpyNtThreshold = L2Bytes / 2 (CPUID leaf 2 at cold boot in .xkb:
+//                          64 KB on stock 733 MHz Coppermine-128, 128 KB on Tualatin-256,
+//                          256 KB on Tualatin-512), keeping L2-resident copies in cache while
+//                          eliminating DRAM RFO thrashing on bulk copies (-99.6% L2 misses on HW).
 // ---------------------------------------------------------------------------
     .p2align 4
     .globl _XkMemcpyFast
@@ -26,7 +28,11 @@ _XkMemcpyFast:
     movl %edi, %eax                 // return dst
     cmpl $32, %ecx
     jb .Lmc_small
+#ifdef XK_HOST_TEST
     cmpl $262144, %ecx
+#else
+    cmpl _KiMemcpyNtThreshold, %ecx
+#endif
     jae .Lmc_large_check
 
 .Lmc_medium:

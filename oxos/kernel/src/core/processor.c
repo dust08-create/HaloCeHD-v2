@@ -209,8 +209,61 @@ static void InitializePcr(void) {
     KiPcr.PrcbData.IdleThread = &IdleThreadObject;
 }
 
-// --- The page attribute table (cold-boot only: PAT MSR 0x277 persists across quick reboots)
+// Non-temporal (SSE1 movntps) streaming threshold for XkMemcpyFast (runtime/memops_p3.S):
+// L2Bytes / 2, detected once at cold boot via CPUID leaf 2 so stock 733 MHz Coppermine-128
+// (128 KB L2 -> 64 KB), Tualatin-256 (256 KB L2 -> 128 KB), and Tualatin-512 (512 KB L2 ->
+// 256 KB) each keep L2-resident copies in cache while streaming DRAM-bound bulk copies with
+// movntps. Defaults to 64 KB (stock Xbox Coppermine-128).
+XK_PERSIST ULONG KiMemcpyNtThreshold = 65536u;
+
+// --- The page attribute table & CPU cache sizing (cold-boot only: PAT MSR 0x277 and
+// KiMemcpyNtThreshold in .persist survive quick reboots; .xkb is reclaimed before title launch)
 #pragma code_seg(".xkb")
+static ULONG DecodeCpuidLeaf2L2Bytes(UCHAR d) {
+    if (d == 0x39u || d == 0x3Bu || d == 0x41u || d == 0x79u || d == 0x81u)
+        return 128u * 1024u;
+    if (d == 0x3Cu || d == 0x42u || d == 0x7Au || d == 0x82u)
+        return 256u * 1024u;
+    if (d == 0x3Eu || d == 0x43u || d == 0x7Bu || d == 0x7Fu || d == 0x83u || d == 0x86u)
+        return 512u * 1024u;
+    if (d == 0x44u || d == 0x7Cu || d == 0x84u || d == 0x87u)
+        return 1024u * 1024u;
+    return 0u;
+}
+
+static __attribute__((noinline)) void DetectL2CacheThreshold(void) {
+    ULONG a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    if (a < 2u)
+        return;
+    ULONG l2 = 0u;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(2));
+    ULONG reps = a & 0xFFu;
+    if (reps == 0u)
+        reps = 1u;
+    for (ULONG r = 0u; r < reps; r++) {
+        if (r != 0u)
+            __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(2));
+        ULONG regs[4] = {a, b, c, d};
+        for (int i = 0; i < 4; i++) {
+            if (regs[i] & 0x80000000u)
+                continue;
+            int startByte = (i == 0) ? 1 : 0;
+            for (int j = startByte; j < 4; j++) {
+                ULONG sz = DecodeCpuidLeaf2L2Bytes((UCHAR)(regs[i] >> (j * 8)));
+                if (sz > l2)
+                    l2 = sz;
+            }
+        }
+    }
+    if (l2 >= 128u * 1024u) {
+        ULONG thr = l2 >> 1;
+        if (thr > 512u * 1024u)
+            thr = 512u * 1024u;
+        KiMemcpyNtThreshold = thr;
+    }
+}
+
 static __attribute__((noinline)) void InitializePat(void) {
     const ULONGLONG RETAIL_PAT = 0x0007010600070106ULL;
     ULONG a, b, c, d;
@@ -228,11 +281,13 @@ static __attribute__((noinline)) void InitializePat(void) {
 }
 #pragma code_seg()
 
-// --- Bring-up (spec/stock/01 §2): PAT first (microcode already loaded by host TSOP BIOS before warm launch), then PCR, GDT, IDT
+// --- Bring-up (spec/stock/01 §2): PAT & L2 sizing first (microcode already loaded by host TSOP BIOS before warm launch), then PCR, GDT, IDT
 
 void InitializeProcessor(void) {
-    if (!KiQuickRebootFlag)
+    if (!KiQuickRebootFlag) {
         InitializePat();
+        DetectL2CacheThreshold();
+    }
     // The PCR must be filled before FS is loaded with a descriptor pointing at it.
     InitializePcr();
     post(POST_PCR);
