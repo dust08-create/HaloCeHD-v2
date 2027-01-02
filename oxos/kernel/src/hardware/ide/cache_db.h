@@ -14,9 +14,7 @@
 //     one, ran a title or a dashboard in between and may have formatted a partition a copy gives to a title), every copy is stale and the real sector is
 //     the table again, until the next write.
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 #define XK_CDB_AT 0x800U
 #define XK_CDB_BYTES 0x200U
@@ -31,11 +29,7 @@ typedef struct _CACHE_DB_COPY {                // two sectors
     unsigned int TableSum;                     // CacheDbSum of Table
     unsigned char Pad[XK_CDB_BYTES - 20];
 } CACHE_DB_COPY;
-#ifdef __cplusplus
-static_assert(sizeof(CACHE_DB_COPY) == 2 * XK_CDB_BYTES, "a copy is two sectors");
-#else
 _Static_assert(sizeof(CACHE_DB_COPY) == 2 * XK_CDB_BYTES, "a copy is two sectors");
-#endif
 
 // FNV-1a over Length bytes.
 static inline unsigned int CacheDbSum(const unsigned char *Data, unsigned int Length) {
@@ -73,25 +67,6 @@ static inline void CacheDbMakePtr(CACHE_DB_COPY *Copy, const unsigned char *Tabl
     Copy->TableSum = CacheDbSum(Copy->Table, XK_CDB_BYTES);
 }
 
-#ifdef __cplusplus
-namespace xk::hardware::ide {
-constexpr unsigned int CACHE_DB_AT = XK_CDB_AT, CACHE_DB_BYTES = XK_CDB_BYTES;
-constexpr unsigned int CACHE_DB_COPY_AT = XK_CDB_COPY_AT;
-constexpr unsigned int CACHE_DB_MAGIC = XK_CDB_MAGIC, CACHE_DB_VERSION = XK_CDB_VERSION;
-using ::CACHE_DB_COPY;
-using ::CacheDbSum;
-using ::CacheDbIsAccess;
-static inline bool CacheDbCopyValid(const CACHE_DB_COPY &Copy) {
-    return CacheDbCopyValidPtr(&Copy);
-}
-static inline bool CacheDbNewer(const CACHE_DB_COPY &Copy, unsigned int RealSum, bool Have, unsigned int BestGeneration) {
-    return CacheDbNewerPtr(&Copy, RealSum, Have, BestGeneration);
-}
-static inline void CacheDbMake(CACHE_DB_COPY &Copy, const unsigned char *Table, unsigned int Generation, unsigned int RealSum) {
-    CacheDbMakePtr(&Copy, Table, Generation, RealSum);
-}
-} // namespace xk::hardware::ide
-#else
 #define CACHE_DB_AT XK_CDB_AT
 #define CACHE_DB_BYTES XK_CDB_BYTES
 #define CACHE_DB_COPY_AT XK_CDB_COPY_AT
@@ -106,4 +81,3 @@ static inline bool CacheDbNewer(const CACHE_DB_COPY *Copy, unsigned int RealSum,
 static inline void CacheDbMake(CACHE_DB_COPY *Copy, const unsigned char *Table, unsigned int Generation, unsigned int RealSum) {
     CacheDbMakePtr(Copy, Table, Generation, RealSum);
 }
-#endif

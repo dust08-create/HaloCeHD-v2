@@ -5,9 +5,7 @@
 // (version 4), the clock chip, the date and time the kernel was built. The first one that is a plausible date (year 2020 to 2099) is taken; the build's date
 // is always plausible, and the last resort is the start of 2020, so the time is never 0. The clock chip is only read.
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 // The build's date and time, in the form of the compiler's __DATE__ / __TIME__. A fixed text, not the compiler's clock, so two builds of the same source are
 // byte-identical (reproducible build). Move it by hand when the kernel is worth a later last-resort clock value, or pass -DXK_BUILD_DATE / -DXK_BUILD_TIME.
@@ -24,7 +22,6 @@ typedef struct _SYSTEM_TIME_CHOICE {
     unsigned char Flags;  // TIME_OK_*: the candidates that were plausible
 } SYSTEM_TIME_CHOICE;
 
-#ifndef __cplusplus
 #define SYSTEM_TIME_2020 132223104000000000LL
 #define SYSTEM_TIME_2100 157469184000000000LL
 #define TIME_FROM_KEPT ((unsigned char)1)
@@ -36,7 +33,6 @@ typedef struct _SYSTEM_TIME_CHOICE {
 #define TIME_OK_RECORD ((unsigned char)2)
 #define TIME_OK_CHIP ((unsigned char)4)
 #define TIME_OK_BUILD ((unsigned char)8)
-#endif
 
 static inline bool SystemTimePlausible(long long T) {
     return T >= 132223104000000000LL && T < 157469184000000000LL;
@@ -109,17 +105,3 @@ static inline long long KeptSystemTime(long long Time, unsigned long SavedPm, un
     return Time;
 }
 
-#ifdef __cplusplus
-namespace xk::core {
-constexpr long long SYSTEM_TIME_2020 = 132223104000000000LL;
-constexpr long long SYSTEM_TIME_2100 = 157469184000000000LL;
-constexpr unsigned char TIME_FROM_KEPT = 1, TIME_FROM_RECORD = 2, TIME_FROM_CHIP = 3, TIME_FROM_BUILD = 4, TIME_FROM_FLOOR = 5;
-constexpr unsigned char TIME_OK_KEPT = 1, TIME_OK_RECORD = 2, TIME_OK_CHIP = 4, TIME_OK_BUILD = 8;
-using ::SYSTEM_TIME_CHOICE;
-using ::SystemTimePlausible;
-using ::SystemTimeFromDate;
-using ::SystemTimeFromBuild;
-using ::ChooseSystemTime;
-using ::KeptSystemTime;
-} // namespace xk::core
-#endif

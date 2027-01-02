@@ -24,28 +24,15 @@ void Pulse(void) {
 XK_PERSIST ULONG H720ApicMsr[2]; // #1476: IA32_APIC_BASE (MSR 0x1B) low/high snapshot before DisableLocalApic
 #endif
 
+#pragma code_seg(".xkb")
+
 static void DisableLocalApic(void) {
     enum { IA32_APIC_BASE = 0x1B };
     const ULONGLONG APIC_GLOBAL_ENABLE = 1ull << 11;
     wrmsr(IA32_APIC_BASE, rdmsr(IA32_APIC_BASE) & ~APIC_GLOBAL_ENABLE);
 }
 
-void InitHalPhase0(bool coldBoot) {
-#if H720_WATCHDOG && !defined(XK_HOST_TEST)
-    {
-        ULONGLONG apic = rdmsr(0x1B);
-        H720ApicMsr[0] = (ULONG)apic;
-        H720ApicMsr[1] = (ULONG)(apic >> 32);
-    }
-#endif
-    if (!coldBoot) {
-        // Quick reboot: the interrupt controller is reprogrammed, and the video overlay the last title may have left running is stopped.
-        Pulse();
-        InitPic();
-        IdleVideoOverlay();
-        return;
-    }
-
+static __attribute__((noinline)) void InitHalPhase0Cold(void) {
     outb(0x61, 0x08); // system control port B: disable IOCHK NMI
     Pulse();
     DisableLocalApic();
@@ -66,6 +53,26 @@ void InitHalPhase0(bool coldBoot) {
     Pulse();
     InitAcpiPm();
     post(POST_ACPI_PM);
+}
+
+#pragma code_seg()
+
+void InitHalPhase0(bool coldBoot) {
+#if H720_WATCHDOG && !defined(XK_HOST_TEST)
+    {
+        ULONGLONG apic = rdmsr(0x1B);
+        H720ApicMsr[0] = (ULONG)apic;
+        H720ApicMsr[1] = (ULONG)(apic >> 32);
+    }
+#endif
+    if (!coldBoot) {
+        // Quick reboot: the interrupt controller is reprogrammed, and the video overlay the last title may have left running is stopped.
+        Pulse();
+        InitPic();
+        IdleVideoOverlay();
+        return;
+    }
+    InitHalPhase0Cold();
 }
 
 // Cold boot only (start-up's !quick call): boot-only code, freed before the first title (spec/oxos_internal/18 §2).

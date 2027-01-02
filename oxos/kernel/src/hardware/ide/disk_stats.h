@@ -207,29 +207,11 @@ static inline ULONG H720DpcBucket(ULONG ticks) {
     return ticks < 68 ? 0 : ticks < 338 ? 1 : ticks < 1688 ? 2 : ticks < 6750 ? 3 : ticks < 33750 ? 4 : 5;
 }
 
-#ifdef __cplusplus
-namespace xk::hardware::ide {
-constexpr ULONG H720_STATS_MAGIC = 0x31423748; // "H7B1"
-constexpr ULONG H720_GAME_MAGIC = 0x31474837;  // "7HG1"
-using ::H720_LOCK_CLASS;
-using ::H720_DISK_STATS;
-using ::H720_GAME_STATUS;
-using ::H720Now;
-using ::H720SizeBucket;
-using ::H720ReadSizeBucket;
-using ::H720TimeBucket;
-using ::H720DpcBucket;
-static inline void H720AddTicks(ULONG &low, ULONG &high, ULONG ticks) {
-    H720AddTicksPtr(&low, &high, ticks);
-}
-extern "C" {
-#else
 #define H720_STATS_MAGIC ((ULONG)0x31423748)
 #define H720_GAME_MAGIC ((ULONG)0x31474837)
 static inline void H720AddTicks(ULONG *low, ULONG *high, ULONG ticks) {
     H720AddTicksPtr(low, high, ticks);
 }
-#endif
 
 extern H720_GAME_STATUS H720Game;
 extern H720_DISK_STATS H720Stats;
@@ -248,7 +230,3 @@ void H720NoteWakeRun(PVOID Irp);
 #endif
 void H720LookAheadAfterReset(void);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::hardware::ide
-#endif

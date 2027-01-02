@@ -12,8 +12,3 @@ static inline __attribute__((always_inline)) void CallTitleEntry(void) {
     __asm__ volatile("call *0x00010128" ::: "eax", "ecx", "edx", "memory", "cc");
 }
 
-#ifdef __cplusplus
-namespace xk::titles {
-using ::CallTitleEntry;
-} // namespace xk::titles
-#endif

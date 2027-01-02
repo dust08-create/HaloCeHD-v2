@@ -10,7 +10,6 @@
 #include <hardware/chipset/chipset.h>
 #include <io/io.h>
 #include <memory/memory.h>
-#include <hardware/usb/pad_reports.h>
 
 #define SWI_APC (1u << APC_LEVEL)
 #define SWI_DISPATCH (1u << DISPATCH_LEVEL)
@@ -292,18 +291,10 @@ XBAPI void KiDispatchHardwareInterrupt(ULONG irq) {
     sti();
     if (irq == 0) {
         ClockInterrupt(old);
-#if !H720_PROBE1 // the probe kernel reads no pad report (D-arch-281)
-        if (KeTickCount % 100 == 0)
-            CheckPadLastResort(); // spec/oxos_internal/48 §5
-#endif
     } else {
         PKINTERRUPT obj = InterruptObjects[irq];
         if (obj) {
             obj->ServiceCount++;
-#if !H720_PROBE1
-            if (irq == 1 || irq == 9) // the USB host controllers: the pads' reports, before the title's routine takes the done list
-                ReadPadReports(irq);
-#endif
             XK_CALL_TITLE_2(obj->ServiceRoutine, obj, obj->ServiceContext);
         }
     }

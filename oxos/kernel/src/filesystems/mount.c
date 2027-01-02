@@ -5,12 +5,11 @@
 #include <filesystems/hddfs/hddfs.h>
 #include <memory/memory.h>
 
-// CD-ROM: XDVDFS first, then UDF (DVD-video) when XDVDFS does not recognise the media (spec/stock/04c §2, spec/stock/04d).
+// CD-ROM: Xbox game discs use XDVDFS (DVD-Video UDF removed).
 static NTSTATUS MountDvdVolume(PDEVICE_OBJECT TargetDevice) {
     if (!XkfHasDvd)
         return STATUS_UNRECOGNIZED_VOLUME;
-    NTSTATUS status = XdvdfsMountVolume(TargetDevice);
-    return status == STATUS_UNRECOGNIZED_VOLUME ? UdfMountVolume(TargetDevice) : status;
+    return XdvdfsMountVolume(TargetDevice);
 }
 
 // Disks: the folder partitions of an exFAT disk mount as exFAT views; every other partition as FATX.
@@ -18,7 +17,7 @@ static NTSTATUS MountDiskVolume(PDEVICE_OBJECT TargetDevice) {
     PCSZ folder = FolderOfPartition(TargetDevice);
     if (folder)
         return XkfHasExfat ? EXFATMountVolume(TargetDevice, folder) : STATUS_UNRECOGNIZED_VOLUME;
-    return FATXMountVolume(TargetDevice);
+    return XkfHasFatx ? FATXMountVolume(TargetDevice) : STATUS_UNRECOGNIZED_VOLUME;
 }
 
 void InitFileSystems(void) {

@@ -7,7 +7,6 @@
 #include <hardware/chipset/chipset.h>
 #include <hardware/video/video.h>
 #include <diagnostics/diagnostics.h>
-#include <hardware/usb/pad_reports.h>
 #include <memory/memory.h>
 #include <storage/storage.h>
 #include <runtime/runtime.h>
@@ -66,9 +65,6 @@ XBAPI void KiSystemStartup(ULONG arg0, const UCHAR *bootKeys, ULONG handOverReco
         CalibrateStall();
     BootStep(STEP_DRAM);
     CheckDramRefresh();
-    if (!KiQuickRebootFlag)
-        // A title delivered by netboot (titles/title_netboot.cpp): before the bank's pages are reused.
-        ReadNetbootTitle();
     SetStage(POST_ENTRY);
 #if XK_DEBUG_SERIAL
     InitSerial();
@@ -139,9 +135,6 @@ XBAPI void KiSystemStartup(ULONG arg0, const UCHAR *bootKeys, ULONG handOverReco
     BootStep(STEP_IO);
     KiBootStep("I/O manager");
     InitIoSystem();
-#if !H720_PROBE1
-    StartPadReports(); // the pads' state while titles run (spec/oxos_internal/22 §9)
-#endif
     InitFileSystems();
     InitializeSystemTime();
     BootStep(STEP_EEPROM);

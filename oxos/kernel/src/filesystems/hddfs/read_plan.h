@@ -86,35 +86,3 @@ static inline NTSTATUS HDDFSTransferRunC(const HDDFS_TRANSFER_OPS *ops, void *ct
     return ops->Cache(ctx, write, disk, buffer, *used);
 }
 
-#ifdef __cplusplus
-namespace xk::filesystems {
-
-using ::HDDFS_PIECE;
-using ::HDDFS_PLAN;
-using ::HDDFSPlanRun;
-
-template <class Touch>
-static inline void HDDFSTouchPages(PUCHAR buffer, ULONG bytes, Touch &&touch) {
-    PUCHAR end = buffer + bytes;
-    for (PUCHAR p = buffer; p < end; p = (PUCHAR)(((ULONG_PTR)p + HDDFS_TOUCH_PAGE_SIZE) & ~(ULONG_PTR)(HDDFS_TOUCH_PAGE_SIZE - 1)))
-        touch(p);
-}
-
-template <class Env>
-static inline NTSTATUS HDDFSTransferRun(Env &env, LONGLONG disk, ULONG run, PUCHAR buffer, bool throughCache, bool write, ULONG mask, ULONG &used) {
-    bool directBuffer = !throughCache && !((ULONG)(ULONG_PTR)buffer & 3);
-    HDDFS_PLAN plan = HDDFSPlanRun((ULONG)disk, run, mask, Env::BLOCK, directBuffer, write);
-    used = plan.Length;
-    if (plan.Kind == HDDFS_PIECE_DIRECT || plan.Kind == HDDFS_PIECE_MIDDLE) {
-        if (plan.Kind == HDDFS_PIECE_MIDDLE)
-            HDDFSTouchPages(buffer, used, [&env](PUCHAR address) { env.TouchByte(address); });
-        return env.Direct(write, disk, buffer, used);
-    }
-    ULONG room = Env::BLOCK - (ULONG)(disk & (Env::BLOCK - 1));
-    if (used > room)
-        used = room;
-    return env.Cache(write, disk, buffer, used);
-}
-
-} // namespace xk::filesystems
-#endif

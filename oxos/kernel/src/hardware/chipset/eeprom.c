@@ -76,14 +76,8 @@ static ULONG EepromChecksum(const UCHAR *p, ULONG n) {
     return s + (s < sum);
 }
 
+#if !H720_PROBE1
 static NTSTATUS WriteEeprom(ULONG offset, ULONG length, const UCHAR *data) {
-#if H720_PROBE1
-    // The probe kernel refuses every EEPROM write (the shadow copy stays as read); callers get STATUS_ACCESS_DENIED, a status they already handle.
-    (void)offset;
-    (void)length;
-    (void)data;
-    return (NTSTATUS)0xC0000022;
-#else
     for (ULONG i = 0; i < length; i += 2) {
         ULONG word = data[i] | ((ULONG)data[i + 1] << 8);
         if (EepromValid && *(USHORT *)(EepromImage + offset + i) == word)
@@ -97,8 +91,8 @@ static NTSTATUS WriteEeprom(ULONG offset, ULONG length, const UCHAR *data) {
         KeStallExecutionProcessor(5000); // EEPROM write cycle
     }
     return STATUS_SUCCESS;
-#endif
 }
+#endif
 
 static const EEPROM_SETTING *FindSetting(ULONG Index, ULONG *sectionOffset, ULONG *sectionSize) {
     const EEPROM_SETTING *table;
@@ -173,6 +167,19 @@ XBAPI NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PV
 
 XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOID Value, ULONG ValueLength) {
     (void)Type;
+#if H720_PROBE1
+    // Probe kernel never writes EEPROM: validate index/length and return STATUS_ACCESS_DENIED.
+    (void)Value;
+    if (ValueIndex == 0xFFFF)
+        return ValueLength == 0x100 ? (NTSTATUS)0xC0000022 : STATUS_INVALID_PARAMETER_;
+    ULONG secOffset, secSize;
+    const EEPROM_SETTING *s = ValueIndex < 0x100 ? FindSetting(ValueIndex, &secOffset, &secSize) : NULL;
+    if (!s)
+        return STATUS_OBJECT_NAME_NOT_FOUND_;
+    if (ValueLength > s->Size)
+        return STATUS_INVALID_PARAMETER_;
+    return (NTSTATUS)0xC0000022;
+#else
     LockEeprom();
     NTSTATUS status;
     if (ValueIndex == 0xFFFF) {
@@ -206,6 +213,7 @@ XBAPI NTSTATUS NTAPI ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOI
     }
     UnlockEeprom();
     return status;
+#endif
 }
 
 // The security section (0x00-0x2F: HD key, game region) is encrypted and OXOS holds no key (D-arch-314): it is not read. The game region keeps its default.
@@ -219,6 +227,10 @@ void InitEeprom(void) {
 XBAPI NTSTATUS NTAPI ExReadWriteRefurbInfo(PULONG RefurbInfo, ULONG ValueLength, BOOLEAN DoWrite) {
     if (ValueLength != 16)
         return STATUS_INVALID_PARAMETER_;
+#if H720_PROBE1
+    if (DoWrite) // sector 3 of the disk (the power-cycle record) is a system area: the probe kernel does not write it
+        return (NTSTATUS)0xC0000022;
+#endif
     HANDLE h;
     NTSTATUS status = OpenFile("\\Device\\Harddisk0\\partition0", (DoWrite ? GENERIC_WRITE : 0) | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, &h);
     if (!NT_SUCCESS(status))
@@ -233,12 +245,13 @@ XBAPI NTSTATUS NTAPI ExReadWriteRefurbInfo(PULONG RefurbInfo, ULONG ValueLength,
     LARGE_INTEGER offset;
     offset.QuadPart = 0x600;
 #if H720_PROBE1
-    if (DoWrite) { // sector 3 of the disk (the power-cycle record) is a system area: the probe kernel does not write it
-        ExFreePool(sector);
-        NtClose(h);
-        return (NTSTATUS)0xC0000022;
+    status = NtReadFile(h, NULL, NULL, NULL, &iosb, sector, 512, &offset);
+    if (NT_SUCCESS(status)) {
+        bool valid = sector[0] == 0x52465242u;
+        for (int i = 0; i < 4; i++)
+            RefurbInfo[i] = valid ? sector[i] : 0;
     }
-#endif
+#else
     if (!DoWrite) {
         status = NtReadFile(h, NULL, NULL, NULL, &iosb, sector, 512, &offset);
         if (NT_SUCCESS(status)) {
@@ -252,6 +265,7 @@ XBAPI NTSTATUS NTAPI ExReadWriteRefurbInfo(PULONG RefurbInfo, ULONG ValueLength,
             sector[i] = RefurbInfo[i];
         status = NtWriteFile(h, NULL, NULL, NULL, &iosb, sector, 512, &offset);
     }
+#endif
     ExFreePool(sector);
     NtClose(h);
     return status;

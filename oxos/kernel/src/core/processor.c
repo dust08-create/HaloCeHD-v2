@@ -53,11 +53,12 @@ static _Alignas(8) SegmentDescriptor KiGdt[GDT_ENTRIES];
 static _Alignas(8) GateDescriptor KiIdt[IDT_ENTRIES];
 static KTSS KiTss, KiDoubleFaultTss, KiNmiTss;
 
-// Double-fault and NMI stacks: 4 KB under H720_WATCHDOG so full H7PK seal + SettleDisk never overflows into triple fault (#763).
+// Double-fault and NMI stacks: 2 KB under H720_WATCHDOG (WdHandoffRegs + WdBuildFullPacket + SettleDisk uses < 400 B before
+// KiQuickReboot switches to _KiQuickRebootStack); 256 B in release (only pushes POST bytes and halts).
 #if H720_PROBE1 && H720_WATCHDOG
-#define FAULT_STACK_SIZE 0x1000U
+#define FAULT_STACK_SIZE 0x800U
 #else
-#define FAULT_STACK_SIZE 0x400U
+#define FAULT_STACK_SIZE 0x100U
 #endif
 static _Alignas(16) UCHAR KiDoubleFaultStack[FAULT_STACK_SIZE];
 static _Alignas(16) UCHAR KiNmiStack[FAULT_STACK_SIZE];
@@ -208,13 +209,9 @@ static void InitializePcr(void) {
     KiPcr.PrcbData.IdleThread = &IdleThreadObject;
 }
 
-// --- The page attribute table and microcode
-
-// The page attribute table as the retail 2BLs leave it (spec/stock/21 §1): PA0 WB, PA1 WC, PA2 UC-, PA3 UC, repeated. With it a PTE's PWT bit means
-// write-combined, which is what PAGE_WRITECOMBINE (PTE_PWT) and the 0xF0000000 window rely on; the power-on table makes PWT write-through, i.e. cached: the CPU
-// then keeps stale copies of memory the GPU writes (fences, push-buffer state) and a title waits for it forever. Set here too so that any 2BL works; the change
-// follows Intel's procedure (caches off and flushed around the write, then a TLB flush).
-static void InitializePat(void) {
+// --- The page attribute table (cold-boot only: PAT MSR 0x277 persists across quick reboots)
+#pragma code_seg(".xkb")
+static __attribute__((noinline)) void InitializePat(void) {
     const ULONGLONG RETAIL_PAT = 0x0007010600070106ULL;
     ULONG a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
@@ -229,44 +226,13 @@ static void InitializePat(void) {
     __asm__ volatile("mov %0, %%cr0" ::"r"(cr0) : "memory");
     restore_flags(flags);
 }
+#pragma code_seg()
 
-// CPU microcode (spec/stock/01 §2 step 3): the reference loads an update at start-up when cpuid(1) reports 0x686 or 0x68A. Ours are Intel's published updates
-// for those steppings on platform 4 (generated into ucode.inc by tools/mkucode.py); one is loaded when both the signature and the platform (MSR 0x17 bits
-// 50-52) match. Only at a cold boot: a quick reboot does not reset the processor, so the update stays loaded, and the table is boot-only memory
-// (spec/oxos_internal/18_boot_memory.md).
-#ifndef XK_HOST_TEST
-static _Alignas(16) XK_BOOT_DATA const ULONG KiMicrocode[][512] = {
-#include "ucode.inc"
-};
-#endif
-ULONG MicrocodeRevision; // after the load (MSR 0x8B high half); 0 = none reported
-
-static void LoadMicrocode(void) {
-#ifndef XK_HOST_TEST
-    ULONG a, b, c, d;
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
-    ULONG platform = (ULONG)(rdmsr(0x17) >> 50) & 7;
-    ULONG count = (ULONG)(sizeof(KiMicrocode) / sizeof(KiMicrocode[0]));
-    for (ULONG i = 0; i < count; i++) {
-        const ULONG *update = KiMicrocode[i];
-        if (KiQuickRebootFlag) // loaded at the cold boot (the table's pages are free memory now)
-            break;
-        if (update[3] != a || !(update[6] & (1u << platform)))
-            continue;
-        wrmsr(0x79, (ULONGLONG)(ULONG)&update[12]); // IA32_BIOS_UPDT_TRIG <- the update data, after the 48-byte header
-        break;
-    }
-    wrmsr(0x8B, 0);
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1) : "memory");
-    MicrocodeRevision = (ULONG)(rdmsr(0x8B) >> 32);
-#endif
-}
-
-// --- Bring-up (spec/stock/01 §2): microcode and PAT first, then the PCR before anything loads FS, the GDT, the IDT
+// --- Bring-up (spec/stock/01 §2): PAT first (microcode already loaded by host TSOP BIOS before warm launch), then PCR, GDT, IDT
 
 void InitializeProcessor(void) {
-    LoadMicrocode();
-    InitializePat();
+    if (!KiQuickRebootFlag)
+        InitializePat();
     // The PCR must be filled before FS is loaded with a descriptor pointing at it.
     InitializePcr();
     post(POST_PCR);

@@ -26,7 +26,7 @@
 XK_PERSIST H720_THERMAL_BLOCK H720Thermal;
 static KDPC ThermalDpc;
 static KTIMER ThermalTimer;
-static UCHAR ThermalLastWritten, ThermalAutoSent, ThermalUseAdm;
+static UCHAR ThermalLastWritten, ThermalAutoSent, ThermalPeriodicCnt;
 #endif
 
 static volatile ULONG CurrentTrayState = 0xFFFFFFFFu, TrayStateChanges; // updated by SMC events
@@ -780,9 +780,10 @@ static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID Syst
     KeResetEvent(&SMBusLock);
     H720_THERMAL_BLOCK *b = &H720Thermal;
     ULONG cpu = 0, board = 0, fan = 0;
-    UCHAR tAddr = ThermalUseAdm ? ADM1032_ADDRESS : SMC_ADDRESS;
-    UCHAR rCpu = ThermalUseAdm ? ADM1032_CPU_TEMP : SMC_CPU_TEMP;
-    UCHAR rBoard = ThermalUseAdm ? ADM1032_BOARD_TEMP : SMC_BOARD_TEMP;
+    bool useAdm = (b->Flags & 8u) != 0;
+    UCHAR tAddr = useAdm ? ADM1032_ADDRESS : SMC_ADDRESS;
+    UCHAR rCpu = useAdm ? ADM1032_CPU_TEMP : SMC_CPU_TEMP;
+    UCHAR rBoard = useAdm ? ADM1032_BOARD_TEMP : SMC_BOARD_TEMP;
     bool ok = NT_SUCCESS(SMBusTransaction(tAddr, rCpu, 1, true, &cpu)) && NT_SUCCESS(SMBusTransaction(tAddr, rBoard, 1, true, &board));
     bool fanOk = NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_READBACK, 1, true, &fan));
     if (ok && cpu >= 10 && cpu <= 115 && board >= 10 && board <= 100) {
@@ -801,8 +802,10 @@ static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID Syst
     }
     if (fanOk && fan <= 50)
         b->FanRead = (UCHAR)fan;
+    bool periodic = ThermalPeriodicCnt == 0;
+    ThermalPeriodicCnt = (UCHAR)(periodic ? 14 : ThermalPeriodicCnt - 1);
     // Poll ATA SMART temp every 30 s (15 ticks) plus first tick (or retry after busy_skip), while not unsupported or disabled by errors.
-    if (b->SmartState != 2 && b->SmartState != 3 && (b->Samples == 0 || b->SmartState == 4 || (b->Samples % 15u) == 0)) {
+    if (b->SmartState != 2 && b->SmartState != 3 && (b->Samples == 0 || b->SmartState == 4 || periodic)) {
         UCHAR hdd = 0;
         UCHAR st = ReadSmartTempIfIdle(&hdd);
         if (st == 1) {
@@ -831,7 +834,7 @@ static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID Syst
         b->FanCmd = duty;
         if (duty > b->PeakFanCmd)
             b->PeakFanCmd = duty;
-        if (duty != ThermalLastWritten || (b->Samples % 15u) == 0) {
+        if (duty != ThermalLastWritten || periodic) {
             ULONG dv = duty, mv = 1;
             if (NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_SPEED, 1, false, &dv)) &&
                 NT_SUCCESS(SMBusTransaction(SMC_ADDRESS, SMC_FAN_MODE, 1, false, &mv)))
@@ -841,6 +844,30 @@ static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID Syst
     b->Samples++;
     SignalEvent(&SMBusLock);
 }
+
+#pragma code_seg(".xkb")
+static __attribute__((noinline)) void InitThermalCold(void) {
+    H720_THERMAL_BLOCK *b = &H720Thermal;
+    if (b->Magic != H720_THERMAL_MAGIC || b->Size != sizeof(*b)) {
+        memset(b, 0, sizeof(*b));
+        b->Magic = H720_THERMAL_MAGIC;
+        b->Size = sizeof(*b);
+        b->TargetCpuC = 60;
+        b->TargetBoardC = 55;
+        b->TargetHddC = 50;
+        b->FloorDuty = 20; // 40%
+        b->Mode = 1;
+    }
+    // Probe ADM1032 (0x98, rev 1.0-1.5) once at cold boot for independent CPU (0x01) vs board (0x00) sensors; fall back to SMC 0x20 on rev 1.6.
+    ULONG pCpu = 0, pBoard = 0;
+    if (NT_SUCCESS(HalReadSMBusValue(ADM1032_ADDRESS, ADM1032_CPU_TEMP, FALSE, &pCpu)) &&
+        NT_SUCCESS(HalReadSMBusValue(ADM1032_ADDRESS, ADM1032_BOARD_TEMP, FALSE, &pBoard)) && pCpu >= 10 && pCpu <= 115 && pBoard >= 10 && pBoard <= 100) {
+        b->Flags |= 8u;
+    } else {
+        b->Flags &= ~8u;
+    }
+}
+#pragma code_seg()
 #endif
 
 // SCI: the PM timer overflow (folded into the performance counter) and the SMC's GPE.
@@ -870,29 +897,11 @@ void StartSmcEvents(void) {
     KeInitializeInterrupt(&SciInterrupt, SciService, NULL, vector, irql, LevelSensitive, TRUE);
     KeConnectInterrupt(&SciInterrupt);
 #if H720_PROBE1
-    H720_THERMAL_BLOCK *b = &H720Thermal;
-    if (b->Magic != H720_THERMAL_MAGIC || b->Size != sizeof(*b)) {
-        memset(b, 0, sizeof(*b));
-        b->Magic = H720_THERMAL_MAGIC;
-        b->Size = sizeof(*b);
-        b->TargetCpuC = 60;
-        b->TargetBoardC = 55;
-        b->TargetHddC = 50;
-        b->FloorDuty = 20; // 40%
-        b->Mode = 1;
-    }
-    // Probe ADM1032 (0x98, rev 1.0-1.5) once at PASSIVE_LEVEL for independent CPU (0x01) vs board (0x00) sensors; fall back to SMC 0x20 (0x09/0x0A) on rev 1.6.
-    ULONG pCpu = 0, pBoard = 0;
-    if (NT_SUCCESS(HalReadSMBusValue(ADM1032_ADDRESS, ADM1032_CPU_TEMP, FALSE, &pCpu)) &&
-        NT_SUCCESS(HalReadSMBusValue(ADM1032_ADDRESS, ADM1032_BOARD_TEMP, FALSE, &pBoard)) && pCpu >= 10 && pCpu <= 115 && pBoard >= 10 && pBoard <= 100) {
-        ThermalUseAdm = 1;
-        b->Flags |= 8u;
-    } else {
-        ThermalUseAdm = 0;
-        b->Flags &= ~8u;
-    }
+    if (!KiQuickRebootFlag)
+        InitThermalCold();
     ThermalLastWritten = 0;
     ThermalAutoSent = 0;
+    ThermalPeriodicCnt = 0;
     KeInitializeDpc(&ThermalDpc, ThermalDpcRoutine, NULL);
     KeInitializeTimerEx(&ThermalTimer, NotificationTimer);
     LARGE_INTEGER due;

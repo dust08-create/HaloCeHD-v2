@@ -54,21 +54,9 @@ static inline bool IsLaunchAwayFromDisc(const char *Path) {
     return !onDisc && strncasecmp(Path, "\\Device\\Harddisk0\\Partition1\\TDATA\\", 35) != 0;
 }
 
-#ifdef __cplusplus
-namespace xk::titles {
-using ::XBE_SECTION_HEADER;
-using ::XK_HOTPATCH_RECORD;
-using ::XK_HOTPATCH_TABLE;
-using ::IsLaunchAwayFromDisc;
-constexpr ULONG KERNEL_FROM_DISK_HANDED_OVER = 0x80000000;
-constexpr ULONG KERNEL_FROM_DISK_BUTTONS_CHECKED = 1;
-enum : ULONG { BOOTED_FROM_FLASH = 1, BOOTED_FROM_NETBOOT = 2, BOOTED_FROM_DISK = 3 };
-extern "C" {
-#else
 #define KERNEL_FROM_DISK_HANDED_OVER ((ULONG)0x80000000)
 #define KERNEL_FROM_DISK_BUTTONS_CHECKED ((ULONG)1)
 enum { BOOTED_FROM_FLASH = 1, BOOTED_FROM_NETBOOT = 2, BOOTED_FROM_DISK = 3 };
-#endif
 
 extern XK_PERSIST XK_HOTPATCH_TABLE XkHotpatchTable;
 
@@ -79,25 +67,15 @@ extern UCHAR TitleOnHardDisk;        // the running title was started from the h
 
 void StartTitleLauncher(void);
 void LaunchAtColdBoot(void);
-bool ServeFileManager(void);
 
-void ReadNetbootTitle(void);
-bool LaunchNetbootTitle(void);
-bool HasNetbootTitle(void);
-NTSTATUS LoadImage(PCSZ Path, BOOLEAN Dashboard, char *Target
-#ifdef __cplusplus
-                   = nullptr
-#endif
-);
+NTSTATUS LoadImage(PCSZ Path, BOOLEAN Dashboard, char *Target);
 NTSTATUS SwitchTitle(const char *Path);
 NTSTATUS PauseTitle(BOOLEAN Pause);
 void SuspendTitleThreadsForShutdown(void);
 void ArmShutdownGuard(void);
 void DisarmShutdownGuard(void);
 PVOID AllocateLaunchDataPage(void);
-char *ReadOXOSFile(PCSZ Path, ULONG MaxSize, ULONG Tag, ULONG *Got, NTSTATUS *Status);
 ULONG KernelExportAddress(ULONG Ordinal);
-bool IsNetbootTitlePage(ULONG pfn);
 
 extern volatile ULONG KernelFromDiskFlags;
 void TakeHandOverGame(char *Out);
@@ -107,11 +85,6 @@ UCHAR *PrepareKernelFromDisk(void);
 void WriteBootRecord(const UCHAR *Stage);
 void BootPreparedKernel(UCHAR *Stage);
 void DiscardPreparedKernel(UCHAR *Stage);
-
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::titles
-#endif
 
 // The import tracer (titles/title_tracer.cpp, TRACE_IMPORTS builds): its ring of calls, read by the bug check report.
 ULONG XkTraceWrap(USHORT ordinal, ULONG target);

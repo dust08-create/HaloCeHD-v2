@@ -82,35 +82,6 @@ static NTSTATUS OpenImage(HANDLE *h) {
     return NtOpenFile(h, GENERIC_READ | SYNCHRONIZE, &a, &iosb, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
 }
 
-// --- Kernel files in C:\OXOS: C: on a FATX disk, /C/OXOS on an exFAT disk
-
-// A whole file of at most MaxSize bytes, in pool memory the caller frees, with its length in *Got. Null when it does not open (*Status says why:
-// STATUS_OBJECT_NAME_NOT_FOUND when it does not exist), is empty or larger, or cannot be read.
-char *ReadOXOSFile(PCSZ Path, ULONG MaxSize, ULONG Tag, ULONG *Got, NTSTATUS *Status) {
-    *Got = 0;
-    HANDLE h;
-    NTSTATUS status = OpenFile(Path, GENERIC_READ, FILE_SHARE_READ, FILE_NON_DIRECTORY_FILE, &h);
-    *Status = status;
-    if (!NT_SUCCESS(status))
-        return NULL;
-    IO_STATUS_BLOCK iosb;
-    ULONG info[6] = {0}; // FILE_STANDARD_INFORMATION: EndOfFile at +8
-    status = NtQueryInformationFile(h, &iosb, info, sizeof(info), FileStandardInformation);
-    ULONG size = info[2];
-    if (NT_SUCCESS(status) && (info[3] || size > MaxSize))
-        status = STATUS_INSUFFICIENT_RESOURCES;
-    char *text = NT_SUCCESS(status) && size ? (char *)ExAllocatePoolWithTag(size, Tag) : NULL;
-    if (text)
-        status = ReadWholeFile(h, text, size, 0, Got);
-    NtClose(h);
-    *Status = status;
-    if (text && !NT_SUCCESS(status)) {
-        ExFreePool(text);
-        return NULL;
-    }
-    return text;
-}
-
 // --- Game-agnostic in-memory .jmp hotpatch engine (Issue #6)
 // A launcher XBE populates XkHotpatchTable in XK_PERSIST (with persisted contiguous Records + Data buffers)
 // before calling XLaunchNewImage("\Device\CdRom0\default.xbe"). When active and matching the loaded title,
@@ -748,14 +719,6 @@ static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool Redirectable)
     return status;
 }
 
-static bool RedirectLaunch(PCSZ Path) {
-    (void)Path;
-    return false;
-}
-
-enum { BOOT_VIDEO_NONE = 0, BOOT_VIDEO_COLD_BOOT = 1, BOOT_VIDEO_QUICK_REBOOT = 2, BOOT_VIDEO_TITLE = 3 };
-XK_PERSIST volatile ULONG BootVideoPlace;
-
 #if H720_PROBE1 && H720_WATCHDOG
 // Flush a sealed 1536 B H7PK packet directly to <game_folder>\h720dev\crash\CRASH.BIN right before
 // launching the fallback/relaunch title so the crash dump survives even if default.xbe swaps kernels
@@ -857,23 +820,13 @@ static void LaunchTitle(ULONG Reason) {
         // this title's own restart or exit falls back to the dashboard, not to that image's title (spec/oxos_internal/16 §5).
         if (IsLaunchAwayFromDisc(path))
             UnmountVirtualDiscs();
-        // The redirect file's target in its place (spec/oxos_internal/33), else the image the page names.
-        if (RedirectLaunch(path)) {
-            TitleLaunched = 3;
-            return;
-        }
         status = LoadFromFolder(path, folder, true);
         if (NT_SUCCESS(status)) {
             TitleLaunched = 3;
             return;
         }
     } else {
-        // B. A title delivered by netboot (titles/title_netboot.c), else the disc, else the dashboard. The netbooted title runs whatever the dashboard would
-        // be asked to do (a console without a clock backup always has a reason: the clock is not set).
-        if (BootPagesPresent() && LaunchNetbootTitle()) {
-            TitleLaunched = 1;
-            return;
-        }
+        // B. The disc, else the dashboard.
         ULONG tray, before, after;
         HalReadSMCTrayState(&tray, &before);
         status = LoadFromFolder("\\Device\\CdRom0\\default.xbe", 0, !LaunchDataPage); // an extension may start its menu in the disc's place
@@ -904,20 +857,8 @@ static void LaunchTitle(ULONG Reason) {
 
 // Whether the launch data page asks for a title: a launch path not yet tried (a return to the dashboard asks for none).
 static void LaunchAfterQuickReboot(void) {
-    ULONG place = BootVideoPlace;
-    BootVideoPlace = BOOT_VIDEO_NONE;
-    if ((place & 0xFF) == BOOT_VIDEO_TITLE) {
-        LaunchReason = place >> 8;
-        LaunchTitle(LaunchReason);
-        return;
-    }
-    if (place == BOOT_VIDEO_COLD_BOOT && (BootFlags & 0x08)) {
-        TitleLaunched = 2;
-        LaunchDashboard();
-        return;
-    }
     LAUNCH_DATA_PAGE *ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
-    if (place == BOOT_VIDEO_NONE && (!ldp || (ldp->Flags & 1)) && !HasVirtualDiscFromLastTitle())
+    if ((!ldp || (ldp->Flags & 1)) && !HasVirtualDiscFromLastTitle())
         UnmountVirtualDiscs();
     LaunchTitle(0);
 }
@@ -1144,10 +1085,6 @@ static ULONG CheckFirstBoot(void) {
     return reason;
 }
 
-bool ServeFileManager(void) {
-    return false;
-}
-
 // Boot flag 0x40 (the tray was opened during boot, spec/stock/05 §3): wait while the tray is closing or settling, then the disc if one is in, otherwise the
 // dashboard. Deviation (spec/oxos_internal/08 §2): no wait without a DVD drive (its tray state stays 0, so the reference's wait would never end), and at most
 // 30 s with one.
@@ -1178,6 +1115,7 @@ void LaunchAtColdBoot(void) {
     TakeHandOverGame(game);
     if (BootFlags & 0x20)
         FatalErrorHalt(21);
+    DetectDiskLayout();
     ReadCachePartitions();
     if (game[0]) {
         ULONG folder = HandOverGameFolder(game);
@@ -1189,7 +1127,7 @@ void LaunchAtColdBoot(void) {
         }
         FatalErrorHalt(21);
     }
-    if (!HasNetbootTitle() && !IsDashboardOnDisk()) {
+    if (!IsDashboardOnDisk()) {
         XK_SERIAL("launch: no dashboard on the disk\n");
         FatalErrorHalt(13);
     }
@@ -1203,10 +1141,6 @@ void LaunchAtColdBoot(void) {
         LaunchTitle(LaunchReason);
         return;
     }
-    if (LaunchNetbootTitle()) {
-        TitleLaunched = 1;
-        return;
-    }
     TitleLaunched = 2;
     if (BootFlags & 0x80) {
         LaunchDashboardWithReason(5, 0);
@@ -1216,7 +1150,6 @@ void LaunchAtColdBoot(void) {
         WaitForTray();
         return;
     }
-    BootVideoPlace = BOOT_VIDEO_NONE;
     if (BootFlags & 0x08) {
         LaunchDashboard();
         return;

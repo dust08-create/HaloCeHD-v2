@@ -116,25 +116,6 @@ enum {
     POST_EXCEPTION = 0xE0, // + vector (low bits)
 };
 
-#ifdef __cplusplus
-namespace post_code {
-enum : UCHAR {
-    Entry = POST_ENTRY,
-    Gdt = POST_GDT,
-    Idt = POST_IDT,
-    Pcr = POST_PCR,
-    HalPhase0 = POST_HAL_PHASE0,
-    Pic = POST_PIC,
-    Rtc = POST_RTC,
-    Pit = POST_PIT,
-    Pci = POST_PCI,
-    AcpiPm = POST_ACPI_PM,
-    Idle = POST_IDLE,
-    Exception = POST_EXCEPTION, // + vector (low bits)
-};
-}
-#endif
-
 // Calls Routine, a routine a title may have supplied (a DPC, an interrupt service routine, an APC, a driver's dispatch or completion routine, a shutdown
 // notification), with Arguments (each 32 bits), and returns its eax as RESULT. The stack pointer is restored after the call, so a routine built cdecl where
 // the kernel expects stdcall (it returns without removing its arguments) leaves the caller's stack intact (spec/oxos_internal/47; context_switch.S).
@@ -165,14 +146,6 @@ static inline ULONG xk_call_title_4(PVOID Routine, ULONG a0, ULONG a1, ULONG a2,
 #define XK_CALL_TITLE_2(fn, a0, a1) xk_call_title_2((PVOID)(fn), (ULONG)(ULONG_PTR)(a0), (ULONG)(ULONG_PTR)(a1))
 #define XK_CALL_TITLE_3(fn, a0, a1, a2) xk_call_title_3((PVOID)(fn), (ULONG)(ULONG_PTR)(a0), (ULONG)(ULONG_PTR)(a1), (ULONG)(ULONG_PTR)(a2))
 #define XK_CALL_TITLE_4(fn, a0, a1, a2, a3) xk_call_title_4((PVOID)(fn), (ULONG)(ULONG_PTR)(a0), (ULONG)(ULONG_PTR)(a1), (ULONG)(ULONG_PTR)(a2), (ULONG)(ULONG_PTR)(a3))
-
-#ifdef __cplusplus
-template <typename RESULT = ULONG, typename... ARGUMENTS>
-inline RESULT CallTitleRoutine(PVOID Routine, ARGUMENTS... Arguments) {
-    const ULONG arguments[] = {(ULONG)(ULONG_PTR)Arguments..., 0}; // the 0 keeps the array non-empty
-    return (RESULT)KiCallTitleRoutine(Routine, sizeof...(ARGUMENTS), arguments);
-}
-#endif
 
 // Defined in assembly: the boot thread's stack (entry.S: its size there must match) and the quick reboot's restart (quick_reboot.S, spec/stock/02 §1).
 XBAPI_EXTERN UCHAR KiBootStack[];

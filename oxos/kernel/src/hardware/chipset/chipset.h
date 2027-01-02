@@ -26,10 +26,6 @@ XBAPI void NTAPI HalDisableSystemInterrupt(ULONG BusInterruptLevel);
 
 #define HAL_IRQ_BASE_VECTOR ((ULONG)0x30)
 
-#ifdef __cplusplus
-namespace xk::hardware::chipset {
-extern "C" {
-#endif
 void InitHalPhase0(bool coldBoot);
 void InitPic(void);
 void InitRtc(void);
@@ -80,10 +76,6 @@ extern volatile ULONG BootFlags;
 void SetBootLed(UCHAR Pattern);
 
 void InitEeprom(void);
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::hardware::chipset
-#endif
 
 // SMBus, the SMC and firmware return (smbus.cpp, spec/stock/12).
 XBAPI NTSTATUS NTAPI HalReadSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN ReadWordValue, PULONG DataValue);

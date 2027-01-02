@@ -207,21 +207,6 @@ typedef struct _EXFAT_SET {
 #define H720_FLUSH H720_PROBE1
 #endif
 
-#ifdef __cplusplus
-namespace xk::filesystems {
-using ::FATX_DIRENT;
-using ::HDDFS_ENTRY;
-using ::HDDFS_VOLUME;
-using ::EXFAT_DISK;
-using ::HDDFS_FCB;
-using ::HDDFS_CCB;
-using ::HDDFS_ALLOC;
-using ::HDDFS_FORMAT;
-using ::EXFAT_SET;
-using ::HDDFSFileSize64;
-extern "C" {
-#endif
-
 // --- Volume layer (volume.c): shared by both formats. One lock serves all volumes; blocks come from the file system
 // cache (filesystems/cache.c) and a block mapped while the lock is held stays usable until the lock is released.
 
@@ -244,18 +229,11 @@ NTSTATUS HDDFSEndBatch(NTSTATUS Status);
 void HDDFSInvalidateRange(HDDFS_VOLUME *v, LONGLONG Offset, ULONG Length);
 
 #if H720_FLUSH
-NTSTATUS HDDFSBarrier(HDDFS_VOLUME *v, bool Force
-#ifdef __cplusplus
-                      = false
-#endif
-);
+NTSTATUS HDDFSBarrier(HDDFS_VOLUME *v, bool Force);
 NTSTATUS HDDFSEndCall(HDDFS_VOLUME *v, NTSTATUS Status);
 bool HDDFSIsGamePartition(HDDFS_VOLUME *v); // a FATX volume of the game's partition that is not X, Y or Z
 #else
 static inline NTSTATUS HDDFSBarrier(HDDFS_VOLUME *v, bool Force
-#ifdef __cplusplus
-                                    = false
-#endif
 ) {
     (void)v;
     (void)Force;
@@ -278,11 +256,7 @@ void HDDFSGrowPublished(HDDFS_FCB *f);
 void HDDFSGrowForget(HDDFS_FCB *f);
 NTSTATUS HDDFSGrowPublish(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG Why);
 NTSTATUS HDDFSGrowAfterWrite(HDDFS_VOLUME *v, HDDFS_FCB *f);
-void HDDFSGrowSweep(bool All
-#ifdef __cplusplus
-                    = false
-#endif
-);
+void HDDFSGrowSweep(bool All);
 void HDDFSGrowPublishVolume(HDDFS_VOLUME *v);
 bool HDDFSGrowHasPending(void);
 void HDDFSPublishPending(bool All);
@@ -290,16 +264,8 @@ void HDDFSPublishPending(bool All);
 // Clusters: the FAT, allocation and the chain of a file.
 NTSTATUS HDDFSGetFatEntry(HDDFS_VOLUME *v, ULONG Cluster, ULONG *Value);
 NTSTATUS HDDFSSetFatEntry(HDDFS_VOLUME *v, ULONG Cluster, ULONG Value);
-NTSTATUS HDDFSAllocateClusters(HDDFS_VOLUME *v, ULONG PreviousLast, ULONG Count, ULONG *First, bool SameSectorLink
-#ifdef __cplusplus
-                               = false
-#endif
-);
-NTSTATUS HDDFSFreeChain(HDDFS_VOLUME *v, ULONG First, ULONG Limit
-#ifdef __cplusplus
-                        = ~0u
-#endif
-);
+NTSTATUS HDDFSAllocateClusters(HDDFS_VOLUME *v, ULONG PreviousLast, ULONG Count, ULONG *First, bool SameSectorLink);
+NTSTATUS HDDFSFreeChain(HDDFS_VOLUME *v, ULONG First, ULONG Limit);
 NTSTATUS HDDFSFileChain(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG *Count, ULONG *Last);
 NTSTATUS HDDFSClusterAtIndex(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG Index, ULONG *Cluster);
 NTSTATUS HDDFSChainLength(HDDFS_VOLUME *v, ULONG First, ULONG *Count, ULONG *Last);
@@ -307,11 +273,7 @@ NTSTATUS HDDFSNextCluster(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG Cluster, ULONG *N
 LONGLONG HDDFSClusterOffset(HDDFS_VOLUME *v, ULONG Cluster);
 bool HDDFSIsValidCluster(HDDFS_VOLUME *v, ULONG Cluster);
 void HDDFSVolumeSize(HDDFS_VOLUME *v, ULONG *Total, ULONG *Free, ULONG *SectorsPerUnit);
-NTSTATUS HDDFSSetFileSize(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONGLONG NewSize, bool LeaveSize
-#ifdef __cplusplus
-                          = false
-#endif
-);
+NTSTATUS HDDFSSetFileSize(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONGLONG NewSize, bool LeaveSize);
 
 // Names (FATX's rules, on both formats) and timestamps (FATX's format in the FCB).
 bool HDDFSIsValidName(const HDDFS_VOLUME *v, const OBJECT_STRING *Name);
@@ -379,10 +341,6 @@ NTSTATUS EXFATFreeFile(HDDFS_VOLUME *v, HDDFS_FCB *f);
 
 extern DRIVER_OBJECT HDDFSDriverObject;
 
-#ifdef __cplusplus
-} // extern "C"
-#endif
-
 // --- Directory layer inline dispatch wrappers
 
 static inline NTSTATUS HDDFSLookup(HDDFS_VOLUME *v, HDDFS_FCB *dir, const OBJECT_STRING *Name, HDDFS_ENTRY *Found, ULONG *Index) {
@@ -433,6 +391,3 @@ static inline HDDFS_VOLUME *HDDFSVolume(PDEVICE_OBJECT dev) {
     return (HDDFS_VOLUME *)dev->DeviceExtension;
 }
 
-#ifdef __cplusplus
-} // namespace xk::filesystems
-#endif

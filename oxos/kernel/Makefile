@@ -173,32 +173,26 @@ all: $(BUILD)/oxoskrnl.exe
 
 # Boot-only code (spec/oxos_internal/18_boot_memory.md): these files may call one another's boot-only functions.
 BOOT_OBJS := splash.obj,card.obj,network.obj,ip.obj,mdns.obj,tcp.obj,webserver.obj,webpage.obj
-BOOT_OBJS := $(BOOT_OBJS),host_controller.obj,devices.obj,gamepad.obj,file_manager_screen.obj,vector_renderer.obj,ac97.obj
+BOOT_OBJS := $(BOOT_OBJS),gamepad.obj,file_manager_screen.obj,vector_renderer.obj,ac97.obj
 # ... and the boot-only functions kept code calls during a cold boot, before the pages are freed, or that a kept file defines for the boot-only code.
 BOOT_ENTRIES := boot_splash::StartSplash,boot_splash::WaitForSplash,webserver::Start,webserver::Stop
 BOOT_ENTRIES := $(BOOT_ENTRIES),user_interface::NoDashboardError,user_interface::ShowGameNotLoaded
 BOOT_ENTRIES := $(BOOT_ENTRIES),gamepad::WaitForXButton
-# The disk checks of a cold boot (storage/disk_format.cpp), called by storage/disk_layout.cpp's boot-only code.
-BOOT_ENTRIES := $(BOOT_ENTRIES),storage::BlankDiskCountdown,storage::IsDiskBlank,storage::DescribeDisk,BlankDiskCountdown,IsDiskBlank,DescribeDisk
-# The kernel modules' cache, written at a cold boot from the boot-only copy (kernel_modules/kernel_module_loader.cpp).
-BOOT_ENTRIES := $(BOOT_ENTRIES),kernel_modules::WriteKernelModulesCache
-# The cache partitions' formats, read at a cold boot on an exFAT disk (filesystems/hddfs/volume_exfat.cpp); the self-tests call it too.
+# The cache partitions' formats, read at a cold boot on an exFAT disk (filesystems/hddfs/volume_exfat.c).
 BOOT_ENTRIES := $(BOOT_ENTRIES),filesystems::ReadCachePartitions,ReadCachePartitions
-# The netboot title's installation and whether there is one (titles/title_netboot.cpp): a package only ever comes with a cold boot.
-BOOT_ENTRIES := $(BOOT_ENTRIES),titles::LaunchNetbootTitle,titles::HasNetbootTitle,LaunchNetbootTitle,HasNetbootTitle
-# The cold boot's launch choice and the File Manager (titles/title_loader.cpp).
-BOOT_ENTRIES := $(BOOT_ENTRIES),titles::LaunchAtColdBoot,titles::ServeFileManager,LaunchAtColdBoot,ServeFileManager
+# The cold boot's launch choice (titles/title_loader.c).
+BOOT_ENTRIES := $(BOOT_ENTRIES),titles::LaunchAtColdBoot,LaunchAtColdBoot
 # Kernel From Disk (titles/kernel_from_disk.cpp, spec/oxos_internal/54) and the splash's and display's parts of the hand-over.
 BOOT_ENTRIES := $(BOOT_ENTRIES),titles::PrepareKernelFromDisk,titles::WriteBootRecord,titles::BootPreparedKernel,titles::DiscardPreparedKernel,titles::TakeBootRecords,titles::TakeHandOverGame,PrepareKernelFromDisk,WriteBootRecord,BootPreparedKernel,DiscardPreparedKernel,TakeBootRecords,TakeHandOverGame
 BOOT_ENTRIES := $(BOOT_ENTRIES),extensions::SetKernelVersionText,boot_splash::HandOverSplash,boot_splash::TakeHandedScreen
 BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::video::GetDisplayState,hardware::video::SetDisplayState,GetDisplayState,SetDisplayState
-# The host's partitions adopted at cold start / quick restart (hardware/ide/host_proof.cpp, H720_PROBE1 only).
-BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::ide::HostAdoptLayout,hardware::ide::HostProofTake,hardware::ide::HostProofClear,HostAdoptLayout,HostProofTake,HostProofClear
+# The host's partitions adopted at cold start (hardware/ide/host_proof.c, H720_PROBE1 only).
+BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::ide::HostAdoptLayout,hardware::ide::HostProofTake,hardware::ide::HostProofClear,HostAdoptLayout,HostProofTake,HostProofClear,HostProofHasTable,ProveWritePartition
 # The cold-boot init chain (HAL phase 0's cold branch and start-up's !quick calls, #790): kept code calls these before the boot pages are freed.
 BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::chipset::InitRtc,hardware::chipset::InitRtcLate,hardware::chipset::InitPit,InitRtc,InitRtcLate,InitPit
 BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::chipset::InitPci,hardware::chipset::InitAcpiPm,hardware::video::InitGraphicsEngine,InitPci,InitAcpiPm,InitGraphicsEngine
 BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::chipset::DetectHardware,hardware::chipset::InitSmcColdBoot,core::CalibrateStall,DetectHardware,InitSmcColdBoot,CalibrateStall
-BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::video::InitVideo,hardware::ide::CountDiskPowerCycle,InitVideo,CountDiskPowerCycle
+BOOT_ENTRIES := $(BOOT_ENTRIES),hardware::video::InitVideo,InitVideo,QueryRealTimeClock,ReadRtcRaw,CmosSignatureValid
 # The quick-reboot copy of the initialised .data (src/arch/entry.S).
 KI_DATA_COPY_SIZE := $(shell sed -n 's/^\#define KI_DATA_COPY_SIZE \(0x[0-9A-Fa-f]*\).*/\1/p' src/arch/entry.S)
 

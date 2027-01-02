@@ -7,9 +7,7 @@
 //            proven (the host kernel reported the same start and length). C: (partition 2) and its place are never written, proven or not (D-arch-285)
 // Sectors below 0x400 (the config area, the boot sectors), the whole-disk device and the partition tables are never allowed.
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 #include "../../titles/hand_over_record.h"
 
 #define XK_WG_CACHE_FIRST 0x400ULL
@@ -192,43 +190,6 @@ static inline HOST_PART_OUT HostAdoptPartitionPtr(unsigned long number, const HO
     return out;
 }
 
-#ifdef __cplusplus
-namespace xk::hardware::ide {
-constexpr unsigned long long WRITE_CACHE_FIRST = XK_WG_CACHE_FIRST, WRITE_CACHE_SECTORS = XK_WG_CACHE_SECTORS, WRITE_CACHE_END = XK_WG_CACHE_END;
-constexpr unsigned long WRITE_LEVEL_OFF = XK_WG_LEVEL_OFF, WRITE_LEVEL_CACHE = XK_WG_LEVEL_CACHE, WRITE_LEVEL_PROVEN = XK_WG_LEVEL_PROVEN, WRITE_PARTITIONS = XK_WG_PARTITIONS;
-constexpr unsigned long long WRITE_C_FIRST = XK_WG_C_FIRST, WRITE_C_SECTORS = XK_WG_C_SECTORS;
-constexpr unsigned char LEVEL2_UNDECIDED = XK_WG_LEVEL2_UNDECIDED;
-constexpr unsigned char LEVEL2_STARTED = XK_WG_LEVEL2_STARTED;
-constexpr unsigned char LEVEL2_NOT_ASKED = XK_WG_LEVEL2_NOT_ASKED;
-constexpr unsigned char LEVEL2_NO_PROOF = XK_WG_LEVEL2_NO_PROOF;
-constexpr unsigned char LEVEL2_NOTHING = XK_WG_LEVEL2_NOTHING;
-constexpr unsigned char HOST_ADOPT_NONE = XK_WG_HOST_ADOPT_NONE;
-constexpr unsigned char HOST_ADOPT_PROVEN = XK_WG_HOST_ADOPT_PROVEN;
-constexpr unsigned char HOST_ADOPT_READONLY_C = XK_WG_HOST_ADOPT_READONLY_C;
-constexpr unsigned char HOST_ADOPT_BAD_RANGE = XK_WG_HOST_ADOPT_BAD_RANGE;
-constexpr unsigned char HOST_ADOPT_TOUCHES_C = XK_WG_HOST_ADOPT_TOUCHES_C;
-constexpr unsigned char HOST_ADOPT_OVERLAP = XK_WG_HOST_ADOPT_OVERLAP;
-constexpr unsigned char HOST_ADOPT_BAD_FATX = XK_WG_HOST_ADOPT_BAD_FATX;
-constexpr unsigned char HOST_ADOPT_BAD_NUMBER = XK_WG_HOST_ADOPT_BAD_NUMBER;
-using ::WRITE_PROVEN;
-using ::HOST_PART_IN;
-using ::HOST_PART_OUT;
-using ::WriteRangeInside;
-using ::WriteIsCachePartition;
-using ::WriteTouchesC;
-using ::WriteStartLevel;
-using ::WriteGamePartitionValid;
-using ::WriteGamePartitionOfPath;
-using ::WritePartitionAllowed;
-using ::WriteSectorsAllowed;
-using ::WriteRangesOverlap;
-using ::HostAdoptReasonReadable;
-static inline HOST_PART_OUT HostAdoptPartition(unsigned long number, const HOST_PART_IN &in, unsigned long long diskSectors,
-                                               const HOST_PART_OUT *adopted, bool fatxOk) {
-    return HostAdoptPartitionPtr(number, &in, diskSectors, adopted, fatxOk);
-}
-} // namespace xk::hardware::ide
-#else
 #define WRITE_CACHE_FIRST XK_WG_CACHE_FIRST
 #define WRITE_CACHE_SECTORS XK_WG_CACHE_SECTORS
 #define WRITE_CACHE_END XK_WG_CACHE_END
@@ -255,4 +216,3 @@ static inline HOST_PART_OUT HostAdoptPartition(unsigned long number, const HOST_
                                                const HOST_PART_OUT *adopted, bool fatxOk) {
     return HostAdoptPartitionPtr(number, in, diskSectors, adopted, fatxOk);
 }
-#endif

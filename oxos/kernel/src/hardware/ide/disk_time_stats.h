@@ -2,9 +2,7 @@
 // (tests/unit/disk_time_stats_sim.cpp) compile the same code. Times are PM timer ticks (3.375 MHz, 3375 per ms). Sums are 32 bits: they wrap after 1272 s of
 // summed time (one level load is far below that; poke StatsReset between measurements).
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 // One stage: how many times it was measured, the sum, the worst.
 typedef struct _H720_STAGE {
@@ -32,15 +30,9 @@ static inline void H720StageAddPtr(H720_STAGE *S, unsigned int Ticks) {
         S->Max = Ticks;
 }
 
-#ifdef __cplusplus
-static inline void H720StageAdd(H720_STAGE &S, unsigned int Ticks) {
-    H720StageAddPtr(&S, Ticks);
-}
-#else
 static inline void H720StageAdd(H720_STAGE *S, unsigned int Ticks) {
     H720StageAddPtr(S, Ticks);
 }
-#endif
 
 // The wake histogram (completion call to the thread running): under 0.1, 0.25, 0.5, 1, 2, 5, 10 ms, 10 ms and over.
 static inline unsigned int H720WakeBucket(unsigned int Ticks) {

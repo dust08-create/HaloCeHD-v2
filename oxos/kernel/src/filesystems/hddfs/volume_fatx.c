@@ -4,6 +4,9 @@
 #include <diagnostics/diagnostics.h>
 #include <io/io.h>
 
+#pragma code_seg(".xkf_fat$m")
+#pragma const_seg(".xkf_fr")
+
 static void FATXInitFcb(HDDFS_FCB *f, ULONG Flags) {
     memset(f, 0, sizeof(*f));
     InitializeListHead(&f->SiblingLink);
@@ -101,3 +104,6 @@ NTSTATUS FATXMountVolume(PDEVICE_OBJECT TargetDevice) {
     TargetDevice->MountedOrSelfDevice = dev;
     return STATUS_SUCCESS;
 }
+
+#pragma code_seg()
+#pragma const_seg()

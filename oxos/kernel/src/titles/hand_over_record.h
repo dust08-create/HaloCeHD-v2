@@ -17,9 +17,7 @@
 // Flags HOST_PART_*, Start and Length in sectors as the host reported them, Sum the checksum of the partition's first sector (HostSectorSum) when the loader
 // read it, Number the partition number the host's answer carried (0: none).
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 typedef struct _KERNEL_ID {
     unsigned long Magic;    // KERNEL_ID_MAGIC
@@ -105,7 +103,6 @@ typedef struct _HOST_OURS {
 #define XK_HPR_SUM_DIFFERS ((unsigned char)14)
 #define XK_HPR_SKIPPED ((unsigned char)15)
 
-#ifndef __cplusplus
 #define HAND_OVER_MAGIC XK_HO_MAGIC
 #define HAND_OVER_V1_BYTES XK_HO_V1_BYTES
 #define HAND_OVER_VERSION XK_HO_VERSION
@@ -164,7 +161,6 @@ typedef struct _HOST_OURS {
 #define HOST_PROOF_UNREAD XK_HPR_UNREAD
 #define HOST_PROOF_SUM_DIFFERS XK_HPR_SUM_DIFFERS
 #define HOST_PROOF_SKIPPED XK_HPR_SKIPPED
-#endif
 
 static inline bool HandOverAddressOk(unsigned long Address, unsigned long Bytes) {
     return Address >= XK_HO_ADDRESS_MIN && Address <= XK_HO_ADDRESS_END - Bytes && !(Address & 3);
@@ -340,76 +336,6 @@ static inline unsigned char HostProofReasonPtr(const HOST_ENTRY *Host, const HOS
     return XK_HPR_NO_SUM;
 }
 
-#ifdef __cplusplus
-namespace xk::titles {
-constexpr unsigned long HAND_OVER_MAGIC = XK_HO_MAGIC;
-constexpr unsigned long HAND_OVER_V1_BYTES = XK_HO_V1_BYTES;
-constexpr unsigned long HAND_OVER_VERSION = XK_HO_VERSION;
-constexpr unsigned long HAND_OVER_V3_BYTES = XK_HO_V3_BYTES;
-constexpr unsigned long HAND_OVER_VERSION_4 = XK_HO_VERSION_4;
-constexpr unsigned long HAND_OVER_V4_BYTES = XK_HO_V4_BYTES;
-constexpr unsigned long HAND_OVER_TIME_AT = XK_HO_TIME_AT, HAND_OVER_TIME_END_AT = XK_HO_TIME_END_AT;
-constexpr unsigned long HAND_OVER_TIME_END_MAGIC = XK_HO_TIME_END_MAGIC;
-constexpr unsigned long HAND_OVER_VERSION_5 = XK_HO_VERSION_5;
-constexpr unsigned long HAND_OVER_V5_BYTES = XK_HO_V5_BYTES;
-constexpr unsigned long HAND_OVER_SHA_AT = XK_HO_SHA_AT, HAND_OVER_SHA_BYTES = XK_HO_SHA_BYTES, HAND_OVER_SHA_END_AT = XK_HO_SHA_END_AT;
-constexpr unsigned long HAND_OVER_SHA_END_MAGIC = XK_HO_SHA_END_MAGIC;
-constexpr unsigned long HAND_OVER_TERMINATOR = XK_HO_TERMINATOR;
-constexpr unsigned long HAND_OVER_PATH_BYTES = XK_HO_PATH_BYTES;
-constexpr unsigned long HAND_OVER_TERMINATOR_AT = XK_HO_TERMINATOR_AT;
-constexpr unsigned long HAND_OVER_PARTS_MAGIC = XK_HO_PARTS_MAGIC;
-constexpr unsigned long HAND_OVER_END_MAGIC = XK_HO_END_MAGIC;
-constexpr unsigned long HAND_OVER_PARTS_AT = XK_HO_PARTS_AT, HAND_OVER_PART_TABLE = XK_HO_PART_TABLE, HAND_OVER_END_AT = XK_HO_END_AT;
-constexpr unsigned long HAND_OVER_PART_COUNT = XK_HO_PART_COUNT, HAND_OVER_PART_WORDS = XK_HO_PART_WORDS;
-constexpr unsigned long HAND_OVER_ADDRESS_MIN = XK_HO_ADDRESS_MIN, HAND_OVER_ADDRESS_END = XK_HO_ADDRESS_END;
-constexpr unsigned long KERNEL_ID_MAGIC = XK_HO_KID_MAGIC;
-constexpr unsigned long KERNEL_ID_VERSION = XK_HO_KID_VERSION;
-constexpr unsigned long KERNEL_ID_HAS_SHA = XK_HO_KID_HAS_SHA;
-constexpr unsigned long HOST_PART_LENGTH = XK_HP_LENGTH;
-constexpr unsigned long HOST_PART_START = XK_HP_START;
-constexpr unsigned long HOST_PART_SUM = XK_HP_SUM;
-constexpr unsigned long HOST_PART_OPENED = XK_HP_OPENED;
-constexpr unsigned long HOST_PART_KNOWN = XK_HP_KNOWN;
-constexpr unsigned long long HOST_LBA48_LIMIT = XK_HO_LBA48_LIMIT;
-constexpr unsigned char HOST_KEPT_OK = XK_HK_OK;
-constexpr unsigned char HOST_KEPT_LENGTH = XK_HK_LENGTH;
-constexpr unsigned char HOST_KEPT_START = XK_HK_START;
-constexpr unsigned char HOST_KEPT_SUM = XK_HK_SUM;
-constexpr unsigned char HOST_KEPT_BIG = XK_HK_BIG;
-constexpr unsigned char HOST_KEPT_NUMBER = XK_HK_NUMBER;
-constexpr unsigned char HOST_PROOF_NOT_RUN = XK_HPR_NOT_RUN;
-constexpr unsigned char HOST_PROOF_PLACE = XK_HPR_PLACE;
-constexpr unsigned char HOST_PROOF_SUM = XK_HPR_SUM;
-constexpr unsigned char HOST_PROOF_NO_TABLE = XK_HPR_NO_TABLE;
-constexpr unsigned char HOST_PROOF_MISSING = XK_HPR_MISSING;
-constexpr unsigned char HOST_PROOF_NO_LENGTH = XK_HPR_NO_LENGTH;
-constexpr unsigned char HOST_PROOF_LENGTH = XK_HPR_LENGTH;
-constexpr unsigned char HOST_PROOF_START = XK_HPR_START;
-constexpr unsigned char HOST_PROOF_NOT_OURS = XK_HPR_NOT_OURS;
-constexpr unsigned char HOST_PROOF_NO_SUM = XK_HPR_NO_SUM;
-constexpr unsigned char HOST_PROOF_BIG = XK_HPR_BIG;
-constexpr unsigned char HOST_PROOF_NUMBER = XK_HPR_NUMBER;
-constexpr unsigned char HOST_PROOF_BAD_TABLE = XK_HPR_BAD_TABLE;
-constexpr unsigned char HOST_PROOF_UNREAD = XK_HPR_UNREAD;
-constexpr unsigned char HOST_PROOF_SUM_DIFFERS = XK_HPR_SUM_DIFFERS;
-constexpr unsigned char HOST_PROOF_SKIPPED = XK_HPR_SKIPPED;
-using ::KERNEL_ID;
-using ::HOST_ENTRY;
-using ::HOST_OURS;
-using ::HandOverAddressOk;
-using ::HandOverVersionKnown;
-using ::HandOverRecordBytes;
-using ::HandOverSystemTime;
-using ::HandOverKernelSha;
-using ::HandOverGamePath;
-using ::HandOverGameFolder;
-using ::HandOverParts;
-static inline unsigned char HostProofReason(const HOST_ENTRY &Host, const HOST_OURS &Ours) {
-    return HostProofReasonPtr(&Host, &Ours);
-}
-} // namespace xk::titles
-#else
 static inline unsigned char HostProofReason(const HOST_ENTRY *Host, const HOST_OURS *Ours) {
     return HostProofReasonPtr(Host, Ours);
 }
-#endif

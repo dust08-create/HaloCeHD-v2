@@ -92,20 +92,7 @@ static inline UCHAR SmartParseTempC(const UCHAR sector[512]) {
     return t194 ? t194 : t190;
 }
 
-#ifdef __cplusplus
-namespace xk::hardware::chipset {
-constexpr ULONG H720_THERMAL_MAGIC = 0x31543748; // "H7T1"
-using ::H720_THERMAL_BLOCK;
-using ::ThermalClampU8;
-using ::ThermalSensorDemand;
-using ::SmartParseTempC;
-static inline UCHAR ThermalComputeDuty(H720_THERMAL_BLOCK &b, UCHAR cpuC, UCHAR boardC, UCHAR hddC) {
-    return ThermalComputeDutyPtr(&b, cpuC, boardC, hddC);
-}
-} // namespace xk::hardware::chipset
-#else
 #define H720_THERMAL_MAGIC ((ULONG)0x31543748)
 static inline UCHAR ThermalComputeDuty(H720_THERMAL_BLOCK *b, UCHAR cpuC, UCHAR boardC, UCHAR hddC) {
     return ThermalComputeDutyPtr(b, cpuC, boardC, hddC);
 }
-#endif

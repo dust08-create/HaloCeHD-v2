@@ -212,9 +212,11 @@ void InitPit(void) {
     outb(0x40, PIT_COUNT >> 8);
 }
 
+#if !H720_PROBE1
 #pragma code_seg()
+#endif
 
-// --- Real-time clock (BCD; century in register 0x7F). Fields: year, month, day, hour, minute, second, ms, weekday.
+// --- Real-time clock (BCD; century in register 0x7F). Cold-boot only under H720_PROBE1 (quick reboot uses KiKeptTime).
 
 static UCHAR FromBcd(UCHAR v) {
     return (UCHAR)((v >> 4) * 10 + (v & 15));
@@ -259,6 +261,34 @@ void ReadRtcRaw(UCHAR Out[16]) {
     restore_flags(flags);
 }
 
+// The "clock has been set" signature in the second CMOS bank (spec/stock/05 §1): checked before the first title launch (cold boot).
+static bool CmosPattern(UCHAR first, ULONG count, bool write) {
+    ULONG flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags));
+    UCHAR expect = 0x55;
+    bool ok = true;
+    for (ULONG i = 0; i < count && ok; i++, expect = (UCHAR)~expect) {
+        __asm__ volatile("outb %0, $0x72" ::"a"((UCHAR)(first + i)));
+        if (write) {
+            __asm__ volatile("outb %0, $0x71" ::"a"(expect));
+        } else {
+            UCHAR v;
+            __asm__ volatile("inb $0x71, %0" : "=a"(v));
+            ok = v == expect;
+        }
+    }
+    __asm__ volatile("pushl %0; popfl" ::"r"(flags) : "cc");
+    return ok;
+}
+
+bool CmosSignatureValid(void) {
+    return CmosPattern(0x10, 0x60, false) && CmosPattern(0x80, 0x80, false);
+}
+
+#if H720_PROBE1
+#pragma code_seg()
+#endif
+
 void SetRealTimeClock(const TIME_FIELDS *t) {
 #if H720_PROBE1
     (void)t;
@@ -279,27 +309,6 @@ void SetRealTimeClock(const TIME_FIELDS *t) {
 #endif
 }
 
-// The "clock has been set" signature in the second CMOS bank (spec/stock/05 §1): bytes 0x10-0x6F and 0x80-0xFF hold 0x55, 0xAA, 0x55, ... Written by
-// NtSetSystemTime; checked before the first title launch. As the reference does it: the index goes to port 0x72, the data through port 0x71.
-static bool CmosPattern(UCHAR first, ULONG count, bool write) {
-    ULONG flags;
-    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags));
-    UCHAR expect = 0x55;
-    bool ok = true;
-    for (ULONG i = 0; i < count && ok; i++, expect = (UCHAR)~expect) {
-        __asm__ volatile("outb %0, $0x72" ::"a"((UCHAR)(first + i)));
-        if (write) {
-            __asm__ volatile("outb %0, $0x71" ::"a"(expect));
-        } else {
-            UCHAR v;
-            __asm__ volatile("inb $0x71, %0" : "=a"(v));
-            ok = v == expect;
-        }
-    }
-    __asm__ volatile("pushl %0; popfl" ::"r"(flags) : "cc");
-    return ok;
-}
-
 void WriteCmosSignature(void) {
 #if H720_PROBE1
     return;
@@ -307,8 +316,4 @@ void WriteCmosSignature(void) {
     CmosPattern(0x10, 0x60, true);
     CmosPattern(0x80, 0x80, true);
 #endif
-}
-
-bool CmosSignatureValid(void) {
-    return CmosPattern(0x10, 0x60, false) && CmosPattern(0x80, 0x80, false);
 }

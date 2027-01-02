@@ -102,7 +102,7 @@ void ReportPadCalibration(void) {
 void ReportMachineChecksAtBoot(bool Quick) {
     ULONG a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
-    XK_SERIAL("cpu: signature %08lx, microcode revision %lu\n", a, MicrocodeRevision);
+    XK_SERIAL("cpu: signature %08lx\n", a);
     if (!(d & (1u << 7)) || !(d & (1u << 14))) // no machine-check exception or architecture
         return;
     MachineCheckBanks = (ULONG)rdmsr(0x179) & 0xFFu;

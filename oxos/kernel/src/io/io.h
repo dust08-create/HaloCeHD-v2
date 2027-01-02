@@ -487,11 +487,6 @@ typedef struct _IO_FILE_SYSTEM {
 XBAPI NTSTATUS NTAPI IoDismountVolume(PDEVICE_OBJECT DeviceObject);
 XBAPI NTSTATUS NTAPI IoDismountVolumeByName(POBJECT_STRING DeviceName);
 
-#ifdef __cplusplus
-namespace xk::io {
-extern "C" {
-#endif
-
 extern IO_FILE_SYSTEM RegisteredFileSystems;
 
 void InitIoSystem(void);
@@ -499,11 +494,7 @@ void InitIoSystem(void);
 // OXOS's own files, by path (io/file.cpp): every handle is synchronous (SYNCHRONIZE and FILE_SYNCHRONOUS_IO_NONALERT are added), names any case.
 NTSTATUS OpenFile(const char *Path, ACCESS_MASK Access, ULONG Share, ULONG Options, HANDLE *File);
 // Disposition and Options as NtCreateFile takes them; Size, when not 0, is the space a new file starts with.
-NTSTATUS CreateFile(const char *Path, ACCESS_MASK Access, ULONG Share, ULONG Disposition, ULONG Options, HANDLE *File, ULONGLONG Size
-#ifdef __cplusplus
-                    = 0
-#endif
-);
+NTSTATUS CreateFile(const char *Path, ACCESS_MASK Access, ULONG Share, ULONG Disposition, ULONG Options, HANDLE *File, ULONGLONG Size);
 NTSTATUS DeleteFile(const char *Path); // a file or an empty folder
 NTSTATUS RenameFile(HANDLE File, const char *NewName, bool Replace);
 bool PathExists(const char *Path);
@@ -528,10 +519,6 @@ NTSTATUS NTAPI ParseFile(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Attri
 // The file-system control routine of a file system that only handles dismount requests (io/device.cpp).
 NTSTATUS NTAPI DismountOnlyFsControl(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::io
-#endif
 XBAPI NTSTATUS NTAPI NtReadFileScatter(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock,
                                        PFILE_SEGMENT_ELEMENT SegmentArray, ULONG Length, PLARGE_INTEGER ByteOffset);
 XBAPI NTSTATUS NTAPI NtWriteFileGather(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock,

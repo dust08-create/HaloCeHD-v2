@@ -9,9 +9,7 @@
 // other bits of 0x70 to 0x7E hold). So byte 5, which lives in 0x7D, keeps 6 bits and the other (older) sample takes 26 bits: its two lowest bits are dropped
 // (EIP bits 0 and 1). The newer of the two keeps all 28. 54 of the 56 record bits are used; bits 46 and 47 never are.
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 static const unsigned char HANG_SAMPLE_CMOS[7] = {0x73, 0x74, 0x75, 0x76, 0x77, 0x7D, 0x7E};
 
@@ -54,15 +52,3 @@ static inline unsigned char HangUnpackIdle(unsigned char B) {
     return B >> 5 & 1;
 }
 
-#ifdef __cplusplus
-namespace xk::diagnostics {
-using ::HANG_SAMPLE_CMOS;
-using ::HangPack28;
-using ::HangUnpack28;
-using ::HangPackSamples;
-using ::HangUnpackSamples;
-using ::HangPackIrql;
-using ::HangUnpackIrql;
-using ::HangUnpackIdle;
-} // namespace xk::diagnostics
-#endif

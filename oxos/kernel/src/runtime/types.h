@@ -1,9 +1,7 @@
 // Basic NT-style types for the Xbox kernel ABI (i386, MSVC layout).
 #pragma once
 
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 typedef unsigned char UCHAR, BOOLEAN, KIRQL, *PUCHAR, *PKIRQL, *PBOOLEAN;
 typedef char CHAR, CCHAR, *PCHAR;
@@ -32,15 +30,9 @@ typedef ULONG PHYSICAL_ADDRESS;
 #define NTAPI __stdcall
 #define FASTCALL __fastcall
 #endif
-#ifdef __cplusplus
-#define XBAPI extern "C"
-#define XBAPI_EXTERN extern "C"
-#define XK_NORETURN [[noreturn]]
-#else
 #define XBAPI
 #define XBAPI_EXTERN extern
 #define XK_NORETURN _Noreturn
-#endif
 // State that survives a quick reboot (spec/stock/02 §1): neither re-copied from flash nor zeroed.
 #define XK_PERSIST __attribute__((section(".persist")))
 // Boot-only memory (spec/oxos_internal/18_boot_memory.md): code under #pragma code_seg(".xkb") and read-only data marked XK_BOOT_DATA (or under #pragma
@@ -49,11 +41,7 @@ typedef ULONG PHYSICAL_ADDRESS;
 
 #define TRUE 1
 #define FALSE 0
-#ifdef __cplusplus
-#define NULL nullptr
-#else
 #define NULL ((void *)0)
-#endif
 
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
@@ -68,15 +56,9 @@ typedef struct _LIST_ENTRY {
 } LIST_ENTRY, *PLIST_ENTRY;
 
 // Compile-time ABI layout checks.
-#ifdef __cplusplus
-#define XK_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
-#define XK_OFFSET(type, field, off) static_assert(__builtin_offsetof(type, field) == (off), #type "." #field)
-#define XK_SIZE(type, size) static_assert(sizeof(type) == (size), "sizeof " #type)
-#else
 #define XK_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #define XK_OFFSET(type, field, off) _Static_assert(__builtin_offsetof(type, field) == (off), #type "." #field)
 #define XK_SIZE(type, size) _Static_assert(sizeof(type) == (size), "sizeof " #type)
-#endif
 
 XK_SIZE(LARGE_INTEGER, 8);
 XK_SIZE(LIST_ENTRY, 8);

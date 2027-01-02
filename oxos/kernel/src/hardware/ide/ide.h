@@ -132,15 +132,6 @@ static inline void SetGamePartition(const char *Path) { (void)Path; }
 static inline UCHAR ReadSmartTempIfIdle(UCHAR *OutTempC) { (void)OutTempC; return 2; }
 #endif
 
-#ifdef __cplusplus
-namespace xk::hardware::ide {
-#if !H720_PROBE1
-using ::SetGamePartition;
-using ::ReadSmartTempIfIdle;
-#endif
-extern "C" {
-#endif
-
 // The channel (ide_channel.cpp).
 void InitIdeChannel(void);
 void StartIdeReset(bool Dvd);
@@ -155,13 +146,7 @@ void InitDisk(void);
 extern ULONGLONG DiskLengthInSectors;
 extern BOOLEAN DiskSupportsLba48;
 extern volatile UCHAR DiskLastStatus;
-void CountDiskPowerCycle(void);
-void DiskModelLine(char *Line, ULONG Size);
-NTSTATUS CreateDiskDevice(ULONG Number, LONGLONG Start, LONGLONG Length, PDEVICE_OBJECT *Out, UCHAR Kind
-#ifdef __cplusplus
-                          = IDE_KIND_PARTITION
-#endif
-);
+NTSTATUS CreateDiskDevice(ULONG Number, LONGLONG Start, LONGLONG Length, PDEVICE_OBJECT *Out, UCHAR Kind);
 PCSZ FolderOfPartition(PDEVICE_OBJECT Device);
 void SettleDisk(bool Flush);
 void ProveWritePartition(ULONG Number, ULONGLONG Start, ULONGLONG Length);
@@ -177,7 +162,3 @@ extern volatile ULONG DvdAbsentReason;
 void EmulatedDvdSecurityReply(const UCHAR *cdb, PUCHAR data, ULONG length, NTSTATUS *status, ULONG *got);
 bool IsDvdSecurityCommand(const UCHAR *cdb, const UCHAR *data, ULONG length);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::hardware::ide
-#endif

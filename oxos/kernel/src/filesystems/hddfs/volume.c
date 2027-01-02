@@ -24,24 +24,28 @@ static HDDFS_RWLOCK HDDFSRw;
 #define HDDFS_SHARED_HELD 2U
 #define HDDFS_SHARED_SLOTS 4U
 
+typedef struct _HDDFS_HELD_ENTRY {
+    PVOID Buffer;
+    HDDFS_VOLUME *Volume;
+    LONGLONG Block;
+} HDDFS_HELD_ENTRY;
+
 typedef struct _HDDFS_HELDSET {
-    struct {
-        PVOID Buffer;
-        HDDFS_VOLUME *Volume;
-        LONGLONG Block;
-    } Held[HDDFS_MAX_HELD];
+    HDDFS_HELD_ENTRY *Held;
     ULONG Count;
     ULONG Max;     // blocks this holder may keep mapped
     ULONG Changed; // bit N: Held[N] was changed in a batch and is not written yet (only the exclusive holder changes blocks)
 } HDDFS_HELDSET;
 
+static HDDFS_HELD_ENTRY HDDFSExclEntries[HDDFS_MAX_HELD];
 static HDDFS_HELDSET HDDFSExcl;
 
-// A shared holder: its thread, its blocks, and the PM timer reading when it took the lock (the hold time).
+// A shared holder: its thread, its blocks (only HDDFS_SHARED_HELD = 2 entries, not 12 -> saves 640 B .bss), and hold start tick.
 typedef struct _HDDFS_HOLDER {
     bool Used;
     PKTHREAD Thread;
     HDDFS_HELDSET Set;
+    HDDFS_HELD_ENTRY Entries[HDDFS_SHARED_HELD];
     ULONG HoldTick;
 } HDDFS_HOLDER;
 
@@ -67,6 +71,7 @@ void HDDFSInitialize(void) {
     HDDFSRw.MaxShared = HDDFS_SHARED_SLOTS;
     memset(HDDFSHolder, 0, sizeof(HDDFSHolder));
     memset(&HDDFSExcl, 0, sizeof(HDDFSExcl));
+    HDDFSExcl.Held = HDDFSExclEntries;
     HDDFSExcl.Max = HDDFS_MAX_HELD;
     HDDFSStartSweeper();
 }
@@ -101,6 +106,7 @@ static HDDFS_HOLDER *HDDFSClaimHolder(PKTHREAD Thread) {
         if (!h->Used) {
             h->Used = true;
             h->Thread = Thread;
+            h->Set.Held = h->Entries;
             h->Set.Count = h->Set.Changed = 0;
             h->Set.Max = HDDFS_SHARED_HELD;
             return h;

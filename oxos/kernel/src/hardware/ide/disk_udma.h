@@ -2,9 +2,7 @@
 // (tests/unit/disk_udma_sim.cpp) compile the same code. The kernel starts every title at UDMA 2 and never raises the mode by itself: a running title asks for
 // UDMA 0 to 6 (SET FEATURES 0xEF, feature 0x03, count 0x40 + N through the IDE pass-through request), and the driver sends it only if the drive lists it.
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 #ifndef H720_UDMA
 #define H720_UDMA H720_PROBE1 // on in the probe kernel; -DH720_UDMA=0 leaves the request out
@@ -34,14 +32,6 @@ static inline bool UdmaStepDown(unsigned char IcrcCount, unsigned char Mode) {
 // two of its clock cases. UDMA 6 (#790, D-arch-291) is MEASURED on the console's drive, not taken from a table (probes 15d to 15e): the drive at UDMA 6 with the
 // controller byte 0xC6 (the UDMA 5 timing) writes fastest; every other byte, 0xC7 included, made writes slower, and bits 3 to 5 of the byte never stick. So UDMA 6
 // is the drive at 6 with the controller at the UDMA 5 timing, and 0xC6 stands for both modes 5 and 6 below.
-#ifdef __cplusplus
-constexpr unsigned char UDMA_CTL_BYTE_PCI = 0x63; // the hard disk's UDMA timing byte in the IDE function's configuration space (bus 0, device 9, function 0)
-constexpr unsigned char UDMA_CTL_SAFE = 0xC0;     // UDMA 2: what the kernel sets at every start, and what the controller falls back to when a mode change failed
-constexpr unsigned char UDMA_CTL_TOP = 6;         // the fastest mode there is
-constexpr unsigned UDMA_STATS_KEPT_END = 0x161;
-constexpr unsigned char IDE_ST_BSY = 0x80, IDE_ST_DRDY = 0x40, IDE_ST_DRQ = 0x08;
-constexpr unsigned UDMA_START_TRIES = 3;
-#else
 #define UDMA_CTL_BYTE_PCI ((unsigned char)0x63)
 #define UDMA_CTL_SAFE ((unsigned char)0xC0)
 #define UDMA_CTL_TOP ((unsigned char)6)
@@ -50,7 +40,6 @@ constexpr unsigned UDMA_START_TRIES = 3;
 #define IDE_ST_DRDY ((unsigned char)0x40)
 #define IDE_ST_DRQ ((unsigned char)0x08)
 #define UDMA_START_TRIES 3U
-#endif
 
 // The mode the controller can follow: a request above 6 becomes 6 (the callers refuse it before, UdmaChangeMode).
 static inline unsigned char UdmaClampMode(unsigned char Mode) {
@@ -124,43 +113,9 @@ static inline bool UdmaChangeModeEnv(const UDMA_ENV *E, unsigned char Mode, bool
     return true;
 }
 
-#ifdef __cplusplus
-template <class Env>
-static inline bool UdmaChangeMode(Env &E, unsigned char Mode, bool *Worked) {
-    if (Worked)
-        *Worked = false;
-    if (Mode > 6)
-        return false;
-    Mode = UdmaClampMode(Mode);
-    if (!E.Listed(Mode))
-        return false;
-    unsigned char previous = E.Current();
-    bool ok = E.Send(Mode);
-    if (ok)
-        E.Accepted(Mode);
-    else
-        E.Refused();
-    if (!E.SetController(UdmaCtlAfter(ok, Mode, previous))) {
-        E.Mismatch();
-        ok = false;
-        if (!E.SetController(UDMA_CTL_SAFE))
-            E.Mismatch();
-        if (E.Current() != 2) { // the drive may be faster than the controller we can be sure of
-            if (E.Send(2))
-                E.Accepted(2);
-            else
-                E.Refused();
-        }
-    }
-    if (Worked)
-        *Worked = ok;
-    return true;
-}
-#else
 static inline bool UdmaChangeMode(const UDMA_ENV *E, unsigned char Mode, bool *Worked) {
     return UdmaChangeModeEnv(E, Mode, Worked);
 }
-#endif
 
 // The request the first command of a start sends (UdmaAsk, mode + 1 or 0 for none): after a quick restart the drive may be in any mode (a title raised it, an
 // older kernel put it at UDMA 6, or the drive was reset and is at its default) and the controller was just set to UDMA 2 by the boot, so mode 2 is sent whatever

@@ -24,8 +24,8 @@ ULONG VirtualDiscReads, VirtualDiscErrors;    // diagnostics (tests/boot_test.py
 volatile NTSTATUS VirtualDiscLastMountStatus; // the last mount or unmount request's result
 volatile ULONG VirtualDiscLaunchUnmounts;     // diagnostics (tests/boot_test.py): launches away from the disc that unmounted a mounted image
 
-#define VD_SLOTS 2U    // images 1 and 2 (0 is the control device)
-#define VD_NAME 0x106U // the longest path or link name kept
+#define VD_SLOTS 2U // images 1 and 2 (0 is the control device)
+#define VD_NAME 159U // longest path or link name kept (160 B with NUL; saves 620 B .persist)
 #define VD_SECTOR 0x800U
 #define VD_GAME_PARTITION 0x18300000ULL // full disc dumps: where the game partition starts
 #define IOCTL_VD_PRESENT ((ULONG)0x1EE7CD00)

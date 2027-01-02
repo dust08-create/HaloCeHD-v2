@@ -120,27 +120,12 @@ static inline OBJECT_STRING ObjectName(const char *Text) {
     return s;
 }
 
-#ifdef __cplusplus
-namespace xk::objects {
-using ::ObjectName;
-extern "C" {
-#endif
-
 void InitObjectManager(void);
 // OpenPathTarget: a target that goes past a device into a path must be an existing folder (IoCreateSymbolicLink, spec/stock/26 §3).
-NTSTATUS CreateSymbolicLink(POBJECT_STRING LinkName, POBJECT_STRING TargetName, bool OpenPathTarget
-#ifdef __cplusplus
-                            = false
-#endif
-);
+NTSTATUS CreateSymbolicLink(POBJECT_STRING LinkName, POBJECT_STRING TargetName, bool OpenPathTarget);
 POBJECT_DIRECTORY CreateDirectory(const char *Path); // a permanent object directory (\Device, \Device\Virtual0), or null; object_manager.c
 // Waitable dispatcher header for an object (applies the type's DefaultObject rule).
 PVOID GetWaitableObject(PVOID Object);
-
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::objects
-#endif
 
 #define STATUS_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000)
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)

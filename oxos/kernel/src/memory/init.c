@@ -285,20 +285,22 @@ bool BootPagesPresent(void) {
     return !(BootPagesFreed[0] | BootPagesFreed[1]);
 }
 
-// --- Conditional boot-reclaim sections (.xkf_exfat, .xkf_vdvd, .xkf_dvd) (#1413).
+// --- Conditional boot-reclaim sections (.xkf_exf, .xkf_vdv, .xkf_dvd, .xkf_fat) (#1413, #4).
 extern UCHAR xkf_exfat_start[], xkf_exfat_end[];
 extern UCHAR xkf_vdvd_start[], xkf_vdvd_end[];
 extern UCHAR xkf_dvd_start[], xkf_dvd_end[];
+extern UCHAR xkf_fatx_start[], xkf_fatx_end[];
 
 XK_PERSIST volatile UCHAR XkfHasExfat;
 XK_PERSIST volatile UCHAR XkfHasVdvd;
 XK_PERSIST volatile UCHAR XkfHasDvd;
+XK_PERSIST volatile UCHAR XkfHasFatx;
 XK_PERSIST H720_XKF_STATS H720XkfStats;
 
 static bool XkfPageFreed(ULONG pfn) {
     if (H720XkfStats.Magic != H720_XKF_MAGIC)
         return false;
-    for (ULONG i = 0; i < 3; i++) {
+    for (ULONG i = 0; i < 4; i++) {
         if ((H720XkfStats.ReclaimedMask & (1u << i)) && pfn >= H720XkfStats.RangePfn[i][0] && pfn < H720XkfStats.RangePfn[i][1])
             return true;
     }
@@ -326,20 +328,21 @@ ULONG ReclaimUnusedXkfPages(bool IsExfatDisk, bool IsVdvdMounted, bool IsDvdBoot
 #else
     if (H720XkfStats.Magic != H720_XKF_MAGIC)
         return 0;
-    uint8_t keepExfat = 1, keepVdvd = 1, keepDvd = 1;
+    uint8_t keepExfat = 1, keepVdvd = 1, keepDvd = 1, keepFatx = 1;
     oxos_xkf_select_active(IsExfatDisk ? 1u : 0u, IsVdvdMounted ? 1u : 0u, IsDvdBoot ? 1u : 0u, IsDashboard ? 1u : 0u,
-                           &keepExfat, &keepVdvd, &keepDvd);
+                           &keepExfat, &keepVdvd, &keepDvd, &keepFatx);
     struct {
         uintptr_t start, end;
         volatile UCHAR *guard;
         uint8_t keep;
-    } regions[3] = {
+    } regions[4] = {
         {(uintptr_t)xkf_exfat_start, (uintptr_t)xkf_exfat_end, &XkfHasExfat, keepExfat},
         {(uintptr_t)xkf_vdvd_start, (uintptr_t)xkf_vdvd_end, &XkfHasVdvd, keepVdvd},
         {(uintptr_t)xkf_dvd_start, (uintptr_t)xkf_dvd_end, &XkfHasDvd, keepDvd},
+        {(uintptr_t)xkf_fatx_start, (uintptr_t)xkf_fatx_end, &XkfHasFatx, keepFatx},
     };
     ULONG total = 0;
-    for (ULONG i = 0; i < 3; i++) {
+    for (ULONG i = 0; i < 4; i++) {
         if (H720XkfStats.ReclaimedMask & (1u << i))
             continue; // already reclaimed on an earlier boot (quick reboot)
         if (regions[i].keep)
@@ -778,7 +781,7 @@ ULONG HighestContiguousPfn(void) {
 static bool IsAllocatablePage(ULONG pfn, ULONG imageEndPfn, ULONG pageTablesEndPfn) {
     bool low = (pfn >= 1 && pfn < MM_LOW_RESERVED_PFN) || (pfn >= imageEndPfn && pfn <= MM_HIGHEST_CONTIGUOUS_PFN);
     bool upper = pfn >= pageTablesEndPfn && !IsTraceRingPage(pfn);
-    return (low || upper || BootPageFreed(pfn) || XkfPageFreed(pfn)) && !IsNetbootTitlePage(pfn);
+    return low || upper || BootPageFreed(pfn) || XkfPageFreed(pfn);
 }
 
 void InitMemoryManager(bool QuickReboot) {
@@ -830,6 +833,7 @@ void InitMemoryManager(bool QuickReboot) {
         XkfHasExfat = 1;
         XkfHasVdvd = 1;
         XkfHasDvd = 1;
+        XkfHasFatx = 1;
         memset(&H720XkfStats, 0, sizeof(H720XkfStats));
         H720XkfStats.Magic = H720_XKF_MAGIC;
     }
@@ -850,8 +854,8 @@ void InitMemoryManager(bool QuickReboot) {
         } else if (IsGpuInstancePage(pfn)) {
             pte = (pfn << PAGE_SHIFT) | rw | PTE_PWT | PTE_PCD;
         } else if (!IsAllocatablePage(pfn, imageEndPfn, pageTablesEndPfn)) {
-            // Held (contiguous usage): a netbooted title's files and the splash copy until used, the tracer's ring.
-            if (IsNetbootTitlePage(pfn) || IsTraceRingPage(pfn))
+            // Held (contiguous usage): the tracer's ring.
+            if (IsTraceRingPage(pfn))
                 pte = (pfn << PAGE_SHIFT) | rw;
             if (pfn < imageEndPfn) // the kernel image (.text read-only) and the reserved low pages
                 pte = ((pfn << PAGE_SHIFT) | rw | PTE_PERSIST) & ((pfn >= 0x10 && pfn < textEndPfn) ? ~PTE_WRITE : ~0u);

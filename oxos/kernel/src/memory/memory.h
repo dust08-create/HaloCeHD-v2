@@ -46,15 +46,9 @@ static inline ULONG ContiguousHighestPfn(bool UpperAllowed, ULONG HighestPhysica
 
 #define PTE_ADDRESS_OF(va) ((ULONG)(0xC0000000UL + (((ULONG)(va) >> 12) << 2)))
 
-#ifdef __cplusplus
-constexpr ULONG PteAddressOf(ULONG va) {
-    return 0xC0000000UL + ((va >> 12) << 2);
-}
-#else
 static inline ULONG PteAddressOf(ULONG va) {
     return PTE_ADDRESS_OF(va);
 }
-#endif
 
 static inline ULONG *PteAddress(ULONG va) {
     return (ULONG *)PTE_ADDRESS_OF(va);
@@ -72,35 +66,12 @@ static inline void FlushCaches(void) {
     __asm__ volatile("wbinvd" ::: "memory");
 }
 
-#ifdef __cplusplus
-namespace xk::memory {
-using ::PteAddressOf;
-using ::PteAddress;
-using ::PdeAddress;
-using ::InvalidatePage;
-using ::FlushCaches;
-extern "C" {
-#endif
-
-void InitMemoryManager(bool QuickReboot
-#ifdef __cplusplus
-                       = false
-#endif
-);
+void InitMemoryManager(bool QuickReboot);
 void InitializeVirtualMemory(void);
 bool ProtectToPte(ULONG protect, ULONG *pteBits);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::memory
-#endif
-
 // Physical pages (spec/stock/09 §7).
-#ifdef __cplusplus
-enum MMPFN_USAGE : ULONG {
-#else
 enum MMPFN_USAGE {
-#endif
     MmUnknownUsage, MmStackUsage, MmVirtualPageTableUsage, MmSystemPageTableUsage, MmPoolUsage,
     MmVirtualMemoryUsage, MmSystemMemoryUsage, MmImageUsage, MmFsCacheUsage, MmContiguousUsage, MmDebuggerUsage,
     MmMaximumUsage
@@ -108,19 +79,12 @@ enum MMPFN_USAGE {
 
 typedef struct _H720_XKF_STATS {
     ULONG Magic;
-    ULONG ReclaimedMask;  // bit 0 = .xkf_exfat, bit 1 = .xkf_vdvd, bit 2 = .xkf_dvd
+    ULONG ReclaimedMask;  // bit 0 = .xkf_exfat, bit 1 = .xkf_vdvd, bit 2 = .xkf_dvd, bit 3 = .xkf_fatx
     ULONG ReclaimedPages; // total 4 KB pages returned to physical free pool
-    ULONG RangePfn[3][2]; // {firstPfn, endPfn} freed per region (0,0 if kept)
+    ULONG RangePfn[4][2]; // {firstPfn, endPfn} freed per region (0,0 if kept)
 } H720_XKF_STATS;
 
-#ifdef __cplusplus
-namespace xk::memory {
-using ::H720_XKF_STATS;
-constexpr ULONG H720_XKF_MAGIC = 0x4B583748; // "H7XK"
-extern "C" {
-#else
 #define H720_XKF_MAGIC ((ULONG)0x4B583748)
-#endif
 
 extern ULONG AllocatedPagesByUsage[MmMaximumUsage];
 extern ULONG AvailablePages, NumberOfPhysicalPages;
@@ -136,22 +100,10 @@ void FreeCodePages(PVOID Base, ULONG Bytes);
 extern volatile ULONG UnmovablePagesForTitle;
 void CountUnmovablePagesForTitle(PVOID Allowed);
 #endif
-ULONG AllocatePage(ULONG usage, ULONG *ownerPte, bool zero
-#ifdef __cplusplus
-                   = true
-#endif
-);
+ULONG AllocatePage(ULONG usage, ULONG *ownerPte, bool zero);
 void FreePage(ULONG pfn);
-bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG alignPages, ULONG pteBits, ULONG *firstPfn, bool moveBusy
-#ifdef __cplusplus
-                             = true
-#endif
-);
-PVOID AllocateKeptMemory(ULONG Bytes, ULONG Lowest, ULONG Highest, ULONG Protect, bool BeforeTitle
-#ifdef __cplusplus
-                         = false
-#endif
-);
+bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG alignPages, ULONG pteBits, ULONG *firstPfn, bool moveBusy);
+PVOID AllocateKeptMemory(ULONG Bytes, ULONG Lowest, ULONG Highest, ULONG Protect, bool BeforeTitle);
 void FreeContiguousPage(ULONG pfn);
 void QueueKeptPagesLast(void);
 #if XK_DEBUG_SERIAL
@@ -160,18 +112,13 @@ void LogKeptPages(const char *When);
 ULONG FreeBootPages(ULONG_PTR KeepStart, ULONG_PTR KeepEnd);
 bool BootPagesPresent(void);
 
-extern volatile UCHAR XkfHasExfat, XkfHasVdvd, XkfHasDvd;
+extern volatile UCHAR XkfHasExfat, XkfHasVdvd, XkfHasDvd, XkfHasFatx;
 extern H720_XKF_STATS H720XkfStats;
 ULONG ReclaimUnusedXkfPages(bool IsExfatDisk, bool IsVdvdMounted, bool IsDvdBoot, bool IsDashboard);
 
 // System PTE range 0xD0000000-0xEFFFFFFF
 PVOID ReserveSystemPtes(ULONG count);
 void ReleaseSystemPtes(PVOID va, ULONG count);
-
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::memory
-#endif
 
 XBAPI PVOID NTAPI MmAllocateContiguousMemory(ULONG NumberOfBytes);
 XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG LowestAcceptableAddress, ULONG HighestAcceptableAddress, ULONG Alignment,
@@ -198,15 +145,7 @@ XBAPI PVOID NTAPI ExAllocatePool(SIZE_T NumberOfBytes);
 XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag);
 XBAPI void NTAPI ExFreePool(PVOID P);
 XBAPI ULONG NTAPI ExQueryPoolBlockSize(PVOID PoolBlock);
-#ifdef __cplusplus
-namespace xk::memory {
-extern "C" {
-#endif
 void InitPool(void);
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::memory
-#endif
 
 // --- Title virtual memory (spec/stock/09 §6)
 #define MEM_COMMIT ((ULONG)0x1000)
@@ -263,12 +202,6 @@ XBAPI NTSTATUS NTAPI MmQueryStatistics(PMM_STATISTICS Statistics);
 // Game-agnostic compacted XBE page loader (zero-fragmentation dead-section reclamation; memory/virtual.c).
 XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, const UCHAR *DeadPageBitmap, ULONG BitmapPages);
 
-#ifdef __cplusplus
-namespace xk::memory {
-using ::xk_mm_commit_image_compacted;
-extern "C" {
-#endif
-
 PVOID AllocateMappedPages(ULONG pages, ULONG pteBits, bool guardPage, ULONG usage);
 NTSTATUS CommitImageMemory(PVOID *BaseAddress, PSIZE_T RegionSize);
 extern volatile ULONG PoolPages, PoolLargePages, PoolBlocks;
@@ -279,11 +212,6 @@ extern volatile ULONG CommitFailures;
 extern volatile ULONG RamProbe;
 extern volatile ULONG GpuSizeBefore, GpuSizeAfter;
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::memory
-#endif
-
 // The reference's free-page region (MmGlobalData->RetailPfnRegion, memory/init.cpp): per-colour list heads, then the page count.
 #define MM_COLORS 32U
 typedef struct _MMPFNFREE {
@@ -293,15 +221,7 @@ typedef struct _MMPFNREGION {
     MMPFNFREE FreePagesByColor[MM_COLORS];
     ULONG AvailablePages;
 } MMPFNREGION;
-#ifdef __cplusplus
-namespace xk::memory {
-extern "C" {
-#endif
 extern MMPFNREGION RetailPfnRegion;
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::memory
-#endif
 
 // A range of system PTEs and its free runs (memory/init.cpp, MmGlobalData->SystemPteRange).
 typedef struct _MMPTERANGE {
@@ -310,13 +230,5 @@ typedef struct _MMPTERANGE {
     ULONG *AvailablePages;
     ULONG (*AllocatePageTable)(ULONG usage, ULONG *ownerPte, bool zero);
 } MMPTERANGE;
-#ifdef __cplusplus
-namespace xk::memory {
-extern "C" {
-#endif
 extern MMPTERANGE SystemPteRange;
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::memory
-#endif
 

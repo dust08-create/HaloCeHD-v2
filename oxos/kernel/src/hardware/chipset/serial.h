@@ -4,16 +4,8 @@
 #include <runtime/types.h>
 
 #if XK_DEBUG_SERIAL
-#ifdef __cplusplus
-namespace xk::hardware::chipset {
-extern "C" {
-#endif
 void InitSerial(void);
 void WriteSerial(const char *Text, ULONG Length);
 void WriteSerialWithInterruptsOn(const char *Text, ULONG Length);
 extern volatile BOOLEAN SerialPresent;
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::hardware::chipset
-#endif
 #endif

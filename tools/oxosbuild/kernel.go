@@ -67,26 +67,6 @@ func versionHeader(version string) (header, imageVersion string) {
 	return fmt.Sprintf("#define XK_VERSION_TEXT \"%s\"\n#define XK_VERSION_NUMBER \"%s\"\n#define XK_RELEASE_VERSION %s\n", text, number, release), imageVersion
 }
 
-// checkUcodeSums verifies the vendored Intel microcode files against SHA256SUMS.
-func checkUcodeSums(dir string) error {
-	sums, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
-	if err != nil {
-		return err
-	}
-	for _, line := range strings.Split(string(sums), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		d, err := os.ReadFile(filepath.Join(dir, strings.TrimPrefix(f[1], "*")))
-		h := sha256.Sum256(d)
-		if err != nil || hex.EncodeToString(h[:]) != f[0] {
-			return fmt.Errorf("ucode checksum %s", f[1])
-		}
-	}
-	return nil
-}
-
 // buildKernel compiles the kernel and its modules, links and strips them, links the modules against the kernel and writes the flat kernel:
 // <Out>/oxoskrnl.exe, kernel_modules.exe, oxoskrnl.flat.exe (plus maps, the .def and the debug links). The boot parts (2BL, xcodes) and the BIOS image
 // are not built here.
@@ -140,6 +120,7 @@ func buildKernel(cfg kernelConfig) error {
 		fpFlag = "-fomit-frame-pointer"
 	}
 	common := []string{"-ffreestanding", "-fno-builtin", "-fno-stack-protector", fpFlag, "-nostdlib", "-Oz",
+		"-ffunction-sections", "-fdata-sections",
 		"-g", "-gdwarf-4", "-mllvm", "-dwarf-linkage-names=Abstract", "-mllvm", "-enable-shrink-wrap=false",
 		"-fdebug-prefix-map=" + filepath.ToSlash(src) + "=/oxos",
 		"-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Isrc", "-DOXOS_KERNEL", "-DH720_WATCHDOG=" + b.Watchdog, "-DH720_BESPOKE=" + b.Bespoke}
@@ -154,15 +135,6 @@ func buildKernel(cfg kernelConfig) error {
 		cflagsC = append(cflagsC, `-DXK_BUILD_DATE="`+b.Stamp[:11]+`"`, `-DXK_BUILD_TIME="`+b.Stamp[12:]+`"`)
 	}
 	asflags := append(slices.Clone(target), "-Isrc")
-
-	// Ucode include (processor.obj).
-	ucodeDir := filepath.Join(src, "third_party", "intel_ucode")
-	if err := checkUcodeSums(ucodeDir); err != nil {
-		return err
-	}
-	if err := mkUcode(filepath.Join(out, "ucode.inc"), []string{filepath.Join(ucodeDir, "06-08-06"), filepath.Join(ucodeDir, "06-08-0a")}); err != nil {
-		return err
-	}
 
 	// Pure C11 kernel sources + minimal assembly stubs (zero C++).
 	var csrcs []string
@@ -208,9 +180,6 @@ func buildKernel(cfg kernelConfig) error {
 	}
 	for _, f := range csrcs {
 		var ex []string
-		if f == "src/core/processor.c" {
-			ex = append(ex, "-I"+B)
-		}
 		if slices.Contains(fast, f) {
 			ex = append(ex, "-O2")
 		}
@@ -263,8 +232,8 @@ func buildKernel(cfg kernelConfig) error {
 	}
 	rsp := filepath.Join(out, "objs.rsp")
 	ldArgs := []string{"/DRIVER", "/NODEFAULTLIB", "/ENTRY:KernelEntry", "/SUBSYSTEM:NATIVE", "/BASE:0x80010000", "/FIXED", "/ALIGN:0x20", "/FILEALIGN:0x20",
-		"/MERGE:.rdata=.text", "/MERGE:.bss=.data", "/MERGE:.xkf_dr=.xkf_dvd", "/MERGE:.xkf_er=.xkf_exf", "/MERGE:.xkf_vr=.xkf_vdv",
-		"/SAFESEH:NO", "/SECTION:.xka,D", "/SECTION:.xkb,D", "/SECTION:.xkf_dvd,ER", "/SECTION:.xkf_exf,ER", "/SECTION:.xkf_vdv,ER",
+		"/MERGE:.rdata=.text", "/MERGE:.bss=.data", "/MERGE:.xkf_dr=.xkf_dvd", "/MERGE:.xkf_er=.xkf_exf", "/MERGE:.xkf_vr=.xkf_vdv", "/MERGE:.xkf_fr=.xkf_fat",
+		"/SAFESEH:NO", "/SECTION:.xka,D", "/SECTION:.xkb,D", "/SECTION:.xkf_dvd,ER", "/SECTION:.xkf_exf,ER", "/SECTION:.xkf_vdv,ER", "/SECTION:.xkf_fat,ER",
 		"/Brepro", "/MAP:" + B + "/oxoskrnl.map", "/DEBUG:DWARF", "/OPT:REF", "/OPT:ICF", "/DEF:" + B + "/oxoskrnl.def", "/OUT:" + B + "/oxoskrnl.dbg.exe"}
 	link := func(list []string) error {
 		if err := os.WriteFile(rsp, []byte(strings.Join(list, "\n")), 0o644); err != nil {
@@ -338,7 +307,7 @@ func xkfPadAsm(exePath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var xkb, dvd, exf, vdv *peSection
+	var xkb, dvd, exf, vdv, fat *peSection
 	for i := range p.sections {
 		switch p.sections[i].name {
 		case ".xkb":
@@ -349,14 +318,16 @@ func xkfPadAsm(exePath string) (string, error) {
 			exf = &p.sections[i]
 		case ".xkf_vdv":
 			vdv = &p.sections[i]
+		case ".xkf_fat":
+			fat = &p.sections[i]
 		}
 	}
-	if xkb == nil || dvd == nil || exf == nil || vdv == nil {
+	if xkb == nil || dvd == nil || exf == nil || vdv == nil || fat == nil {
 		return "", nil
 	}
 	pad := func(v uint32) uint32 { return (0x1000 - (v & 0xFFF)) & 0xFFF }
-	return fmt.Sprintf(".section .xkb$z,\"xr\"\n.space %d\n.section .xkf_dr$y,\"r\"\n.space %d\n.section .xkf_er$y,\"r\"\n.space %d\n.section .xkf_vr$y,\"r\"\n.space %d\n",
-		pad(xkb.va+xkb.vsize), pad(dvd.vsize), pad(exf.vsize), pad(vdv.vsize)), nil
+	return fmt.Sprintf(".section .xkb$z,\"xr\"\n.space %d\n.section .xkf_dr$y,\"r\"\n.space %d\n.section .xkf_er$y,\"r\"\n.space %d\n.section .xkf_vr$y,\"r\"\n.space %d\n.section .xkf_fr$y,\"r\"\n.space %d\n",
+		pad(xkb.va+xkb.vsize), pad(dvd.vsize), pad(exf.vsize), pad(vdv.vsize), pad(fat.vsize)), nil
 }
 
 func absAll(dir string, rel []string) []string {

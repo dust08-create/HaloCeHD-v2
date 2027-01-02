@@ -9,9 +9,7 @@
 //
 // The caller serialises every call (the kernel: DISPATCH_LEVEL on the one processor; the test: one thread).
 #pragma once
-#ifndef __cplusplus
 #include <stdbool.h>
-#endif
 
 typedef struct _HDDFS_RWWAITER {
     struct _HDDFS_RWWAITER *Next;
@@ -87,42 +85,3 @@ static inline void RwReleaseExclusivePtr(HDDFS_RWLOCK *L) {
     L->Writer = false;
 }
 
-#ifdef __cplusplus
-static inline bool RwTryAcquire(HDDFS_RWLOCK &L, bool Writer) {
-    return RwTryAcquirePtr(&L, Writer);
-}
-
-static inline void RwQueue(HDDFS_RWLOCK &L, HDDFS_RWWAITER *W) {
-    RwQueuePtr(&L, W);
-}
-
-template <class GRANT>
-static inline void RwGrantNext(HDDFS_RWLOCK &L, GRANT Grant) {
-    while (HDDFS_RWWAITER *w = L.Head) {
-        if (w->Writer) {
-            if (L.Writer || L.Readers)
-                break;
-            L.Writer = true;
-        } else {
-            if (L.Writer || L.Readers >= L.MaxShared)
-                break;
-            if (L.Readers)
-                L.Overlaps++;
-            if (++L.Readers > L.PeakReaders)
-                L.PeakReaders = L.Readers;
-        }
-        L.Head = w->Next;
-        if (!L.Head)
-            L.Tail = nullptr;
-        Grant(w);
-    }
-}
-
-static inline void RwReleaseShared(HDDFS_RWLOCK &L) {
-    RwReleaseSharedPtr(&L);
-}
-
-static inline void RwReleaseExclusive(HDDFS_RWLOCK &L) {
-    RwReleaseExclusivePtr(&L);
-}
-#endif

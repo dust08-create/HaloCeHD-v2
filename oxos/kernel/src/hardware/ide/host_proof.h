@@ -35,16 +35,6 @@ static inline void HostProofClear(void) {}
 static inline void HostProofTake(const volatile ULONG *Record) { (void)Record; }
 #endif
 
-#ifdef __cplusplus
-namespace xk::hardware::ide {
-using ::H720_HOST_PROOF;
-#if !H720_PROBE1
-using ::HostProofClear;
-using ::HostProofTake;
-#endif
-extern "C" {
-#endif
-
 #if H720_PROBE1
 extern H720_HOST_PROOF H720HostProof;
 void HostProofClear(void);
@@ -54,7 +44,3 @@ void HostAdoptLayout(ULONGLONG DiskSectors, bool (*CheckFatx)(ULONGLONG, ULONGLO
 void HostProofAfterLayout(void);
 #endif
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::hardware::ide
-#endif

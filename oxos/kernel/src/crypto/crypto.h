@@ -26,10 +26,6 @@ XBAPI void NTAPI XcBlockCryptCBC(ULONG dwCipher, ULONG dwInputLength, PUCHAR pbO
 XBAPI ULONG NTAPI XcCryptService(ULONG dwOp, PVOID pArgs);
 
 // The implementations behind the exports above (crypto/crypto.c), which XcUpdateCrypto can replace.
-#ifdef __cplusplus
-namespace xk::crypto {
-extern "C" {
-#endif
 void NTAPI InitSHA(PUCHAR pbSHAContext);
 void NTAPI UpdateSHA(PUCHAR pbSHAContext, const UCHAR *pbInput, ULONG dwInputLength);
 void NTAPI FinishSHA(PUCHAR pbSHAContext, PUCHAR pbDigest);
@@ -37,10 +33,6 @@ void NTAPI InitRC4Key(PUCHAR pbKeyStruct, ULONG dwKeyLength, const UCHAR *pbKey)
 void NTAPI CryptRC4(PUCHAR pbKeyStruct, ULONG dwInputLength, PUCHAR pbInput);
 void NTAPI ComputeHMAC(const UCHAR *pbKeyMaterial, ULONG cbKeyMaterial, const UCHAR *pbData, ULONG cbData, const UCHAR *pbData2, ULONG cbData2,
                        PUCHAR HmacData);
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::crypto
-#endif
 
 // The crypto vector: the exports above call through it; XcUpdateCrypto replaces its non-null entries.
 typedef struct _CRYPTO_VECTOR {

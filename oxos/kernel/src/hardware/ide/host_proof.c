@@ -14,26 +14,19 @@
 
 XK_PERSIST H720_HOST_PROOF H720HostProof; // kept over quick restarts with the proof; a cold start writes it afresh (HostProofClear)
 
+// Cold-boot adoption and hand-over intake: runs once before FreeBootPages(), then reclaimed from .xkb.
+#pragma code_seg(".xkb")
+
 bool HostProofHasTable(void) {
     return H720HostProof.Table == 1;
 }
 
-// Cold boot: validates each host-reported partition against hard safety guards and CheckFatx, populates Parts[1..7], and proves
-// valid non-C: partitions for level-2 writes. Quick restart (Run == 1): restores Parts[1..7] from persisted H720HostProof
-// without re-running boot-only FATX checks.
+// Cold boot: validates each host-reported partition against hard safety guards and CheckFatx, populates DiskPartitions[1..7],
+// and proves valid non-C: partitions for level-2 writes. Quick restarts reuse persisted DiskPartitions directly.
 void HostAdoptLayout(ULONGLONG DiskSectors, bool (*CheckFatx)(ULONGLONG, ULONGLONG, void *), void *Ctx) {
     H720_HOST_PROOF *p = &H720HostProof;
     if (p->Table != 1)
         return;
-    if (p->Run == 1) {
-        for (ULONG n = 1; n < WRITE_PARTITIONS; n++) {
-            if (HostAdoptReasonReadable(p->Reason[n]) && p->Length[n]) {
-                DiskPartitions[n].Start = p->Start[n];
-                DiskPartitions[n].Length = p->Length[n];
-            }
-        }
-        return;
-    }
     if (!CheckFatx) {
         p->Run = 2;
         for (ULONG n = 1; n < WRITE_PARTITIONS; n++)
@@ -63,9 +56,6 @@ void HostAdoptLayout(ULONGLONG DiskSectors, bool (*CheckFatx)(ULONGLONG, ULONGLO
                   n, adopted[n].Start, adopted[n].Length, (ULONG)adopted[n].Reason);
     }
 }
-
-// Cold-start intake of the hand-over record's partition table, while boot-only pages are present.
-#pragma code_seg(".xkb")
 
 void HostProofClear(void) {
     memset(&H720HostProof, 0, sizeof(H720HostProof));

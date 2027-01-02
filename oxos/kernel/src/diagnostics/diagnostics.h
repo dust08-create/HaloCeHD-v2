@@ -86,31 +86,8 @@ static inline void SaveBugCheckLastWords(ULONG Code, ULONG P1, ULONG Caller) { (
 static inline void ReportLastWords(void) {}
 #endif
 
-#ifdef __cplusplus
-namespace xk::diagnostics {
-using ::H720_HANG_RECORD;
-using ::H720_HANG_BLOCK;
-using ::WdFaultRegs;
-constexpr ULONG H720_HANG_MAGIC = 0x31483748; // "H7H1"
-#if H720_BESPOKE && !H720_WATCHDOG
-using ::BootMark;
-using ::BootMarkCallback;
-using ::LastBootStep;
-using ::BootMarkWatchdog;
-using ::BootMarksDone;
-using ::TakePreviousBootMarks;
-using ::ReportPreviousBootMarks;
-using ::BootStep;
-using ::BootMarksResume;
-using ::SaveExceptionLastWords;
-using ::SaveBugCheckLastWords;
-using ::ReportLastWords;
-#endif
-enum : ULONG {
-#else
 #define H720_HANG_MAGIC ((ULONG)0x31483748)
 enum {
-#endif
     STEP_ENTRY,           // 0 kernel entry, record of the previous start taken
     STEP_STALL_CAL,       // 1 stall calibration (PM timer)
     STEP_DRAM,            // 2 DRAM refresh check
@@ -156,10 +133,6 @@ enum {
     STEP_DISK_IDENTIFY_DONE, // 42 the 256 words are read
     STEP_COUNT
 };
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 // --- Start-up marks (boot_marks.c)
 #if !H720_BESPOKE || H720_WATCHDOG
@@ -231,20 +204,10 @@ void PrintLogText(const char *Text, ULONG Length);
 void AppendLogLine(const char *LogName, const char *Format, ...);
 void CreateOXOSFolders(void);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::diagnostics
-#endif
-
 // --- Log points in kernel code
 
-#ifdef __cplusplus
-#define XK_MARK_ID() ([] { static const char XkMark = 0; return &XkMark; }())
-#define XK_DIAG_NS(fn) ::xk::diagnostics::fn
-#else
 #define XK_MARK_ID() ({ static const char XkMark = 0; &XkMark; })
 #define XK_DIAG_NS(fn) fn
-#endif
 #if XK_DEBUG_SERIAL
 #define XK_MARK(Label) XK_DIAG_NS(BootMark)(Label)
 #define XK_SERIAL(...) XK_DIAG_NS(LogLine)(__VA_ARGS__)

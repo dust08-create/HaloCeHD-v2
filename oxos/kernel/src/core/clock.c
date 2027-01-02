@@ -284,17 +284,16 @@ static void PutTimeWords(ULONG *Out, LONGLONG V) {
     Out[1] = (ULONG)((ULONGLONG)V >> 32);
 }
 
-void InitializeSystemTime(void) {
+#pragma code_seg(".xkb")
+#pragma const_seg(".xka$y")
+static __attribute__((noinline)) void InitializeSystemTimeCold(void) {
     TIME_FIELDS f;
     QueryRealTimeClock(&f);
     H720_DISK_STATS *st = &H720Stats;
     ReadRtcRaw(st->RtcRaw);
     LONGLONG chip = SystemTimeFromDate(f.Year, f.Month, f.Day, f.Hour, f.Minute, f.Second);
-    LONGLONG kept = 0;
-    if (KiQuickRebootFlag && KiKeptTime.Magic == KEPT_TIME_MAGIC)
-        kept = KeptSystemTime((LONGLONG)(((ULONGLONG)KiKeptTime.TimeHigh << 32) | KiKeptTime.TimeLow), KiKeptTime.Pm, inl(ACPI_PM_TIMER));
     LONGLONG build = SystemTimeFromBuild(XK_BUILD_DATE, XK_BUILD_TIME);
-    SYSTEM_TIME_CHOICE c = ChooseSystemTime(kept, HandedSystemTime, chip, build);
+    SYSTEM_TIME_CHOICE c = ChooseSystemTime(0, HandedSystemTime, chip, build);
     SetSystemTime(c.Time);
     SaveKeptTime((ULONGLONG)c.Time);
     TimeStarted = true;
@@ -303,8 +302,28 @@ void InitializeSystemTime(void) {
     PutTimeWords(st->TimeUsed, c.Time);
     PutTimeWords(st->TimeRecord, HandedSystemTime);
     PutTimeWords(st->TimeChip, chip);
-    PutTimeWords(st->TimeKept, kept);
+    PutTimeWords(st->TimeKept, 0);
     PutTimeWords(st->TimeBuild, build);
+}
+#pragma const_seg()
+#pragma code_seg()
+
+void InitializeSystemTime(void) {
+    if (!KiQuickRebootFlag) {
+        InitializeSystemTimeCold();
+        return;
+    }
+    LONGLONG kept = KiKeptTime.Magic == KEPT_TIME_MAGIC
+                        ? KeptSystemTime((LONGLONG)(((ULONGLONG)KiKeptTime.TimeHigh << 32) | KiKeptTime.TimeLow), KiKeptTime.Pm, inl(ACPI_PM_TIMER))
+                        : SYSTEM_TIME_2020;
+    SetSystemTime(kept);
+    SaveKeptTime((ULONGLONG)kept);
+    TimeStarted = true;
+    H720_DISK_STATS *st = &H720Stats;
+    st->TimeSource = TIME_FROM_KEPT;
+    st->TimeOk = TIME_OK_KEPT;
+    PutTimeWords(st->TimeUsed, kept);
+    PutTimeWords(st->TimeKept, kept);
 }
 
 XBAPI NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER PreviousTime) {
@@ -314,9 +333,12 @@ XBAPI NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER P
     if (PreviousTime)
         KeQuerySystemTime(PreviousTime);
     SetSystemTime(t.QuadPart);
+    SaveKeptTime((ULONGLONG)t.QuadPart);
+#if !H720_PROBE1
     TIME_FIELDS f;
     RtlTimeToTimeFields(&t, &f);
     SetRealTimeClock(&f);
     WriteCmosSignature();
+#endif
     return STATUS_SUCCESS;
 }

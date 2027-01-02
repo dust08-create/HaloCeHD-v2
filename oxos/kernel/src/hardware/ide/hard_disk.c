@@ -255,16 +255,6 @@ void H720InitDiskStats(void) {
     H720Stats.GrowMs = 2000;
 }
 
-void DiskModelLine(char *Line, ULONG Size) {
-    ULONG n = HalDiskModelNumber.Length;
-    while (n && HalDiskModelNumber.Buffer[n - 1] == ' ')
-        n--;
-    if (n)
-        snprintf(Line, Size, "Disk: %.*s", (int)(n > 39 ? 39 : n), HalDiskModelNumber.Buffer);
-    else
-        Line[0] = 0;
-}
-
 static PDEVICE_OBJECT DiskPartitionTable[IDE_MAX_PARTITIONS];
 
 typedef struct _IDE_DISK_DEVICE {
@@ -318,7 +308,7 @@ static UCHAR WriteDenied(PDEVICE_OBJECT Device, UCHAR Kind) {
         return 5;
     if (!HostProofDone)
         return 6;
-    if (Kind != IDE_KIND_PARTITION || n >= WRITE_PARTITIONS || DiskHasEXFATLayout || DiskHasForeignLayout || DiskReformatted)
+    if (Kind != IDE_KIND_PARTITION || n >= WRITE_PARTITIONS || DiskHasEXFATLayout || DiskHasForeignLayout)
         return 2;
     ULONGLONG start = (ULONGLONG)p->StartingOffset.QuadPart >> 9, length = (ULONGLONG)p->PartitionLength.QuadPart >> 9;
     const IDE_PARTITION *entry = &DiskPartitions[n];
@@ -392,7 +382,7 @@ static NTSTATUS NTAPI DiskReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UCHAR kind = DiskKind(DeviceObject);
 #if H720_PROBE1
     // Partition0's cache database sector on a FATX disk: served from the kernel's copies (cache_db.h); the sector itself is never written.
-    if (kind == IDE_KIND_PARTITION && !part->PartitionNumber && !DiskHasEXFATLayout && !DiskHasForeignLayout && !DiskReformatted &&
+    if (kind == IDE_KIND_PARTITION && !part->PartitionNumber && !DiskHasEXFATLayout && !DiskHasForeignLayout &&
         CacheDbIsAccess(offset, len) && !((ULONG)buffer & 1u) && !Irp->SegmentArray) {
         NTSTATUS status = CacheDbTransfer(s->MajorFunction == IRP_MJ_WRITE, buffer);
         Irp->IoStatus.Status = status;
@@ -405,7 +395,7 @@ static NTSTATUS NTAPI DiskReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     bool remap = DiskHasEXFATLayout && kind == IDE_KIND_PARTITION;
     // Writes refused on a foreign disk, and after a format or a partition delete until the next boot (the old partitions' file systems would write into the new
     // layout); the whole-disk device writes the new layout.
-    bool foreignWrite = (DiskHasForeignLayout || DiskReformatted) && s->MajorFunction == IRP_MJ_WRITE && kind != IDE_KIND_PHYSICAL;
+    bool foreignWrite = DiskHasForeignLayout && s->MajorFunction == IRP_MJ_WRITE && kind != IDE_KIND_PHYSICAL;
 #if H720_PROBE1
     // The probe kernel refuses every write that is not proven to land in a place that is known right (disk_write_guard.h; a layout this kernel maps differently
     // from the host kernel would put a write on the wrong sectors): the whole-disk and exFAT devices, the partition tables, the config area, and every
@@ -921,16 +911,29 @@ UCHAR ReadSmartTempIfIdle(UCHAR *OutTempC) {
         KfLowerIrql(old);
         return 3;
     }
-    static UCHAR SmartBuf[512];
+    // Stream ATA SMART sector directly word-by-word (equivalent to SmartParseTempC, zero .bss/stack buffer).
+    UCHAR sum = 0, curId = 0, t194 = 0, t190 = 0, off = 0;
     for (ULONG i = 0; i < 256; i++) {
         USHORT w = inw(IDE_DATA);
-        SmartBuf[2 * i] = (UCHAR)w;
-        SmartBuf[2 * i + 1] = (UCHAR)(w >> 8);
+        UCHAR lo = (UCHAR)w, hi = (UCHAR)(w >> 8);
+        sum = (UCHAR)(sum + lo + hi);
+        if (i >= 1 && i <= 180) {
+            if (off == 0)
+                curId = lo;
+            else if (off == 2 && hi >= 10 && hi <= 85) {
+                if (curId == 194)
+                    t194 = hi;
+                else if (curId == 190)
+                    t190 = hi;
+            }
+            if (++off == 6)
+                off = 0;
+        }
     }
     inb(IDE_STATUS);
     outb(IDE_CONTROL, 0);
     KfLowerIrql(old);
-    UCHAR t = SmartParseTempC(SmartBuf);
+    UCHAR t = sum == 0 ? (t194 ? t194 : t190) : 0;
     if (!t)
         return 3;
     if (OutTempC)
@@ -1010,6 +1013,7 @@ void SetGamePartition(const char *Path) {
 }
 #endif
 
+#pragma code_seg(".xkb")
 void ProveWritePartition(ULONG Number, ULONGLONG Start, ULONGLONG Length) {
     if (Number < 1 || Number >= WRITE_PARTITIONS || Number == 2 || !Length || Start < WRITE_CACHE_FIRST || WriteTouchesC(Start, Length) ||
         Start >= HOST_LBA48_LIMIT || Length >= HOST_LBA48_LIMIT || Length > HOST_LBA48_LIMIT - Start)
@@ -1018,6 +1022,7 @@ void ProveWritePartition(ULONG Number, ULONGLONG Start, ULONGLONG Length) {
     WriteProven[Number].Length = Length;
     H720Stats.ProvenMask |= (UCHAR)(1u << Number);
 }
+#pragma code_seg()
 
 #if H720_PROBE1
 // The layout was just read (storage::DetectDiskLayout, under its lock, before any partition device is used): compare the host's partitions with it while the
@@ -1300,39 +1305,6 @@ static void CopyIdentifyString(const USHORT *words, ULONG count, char *out, STRI
     }
     SetIdentifyStringLength(s);
 }
-
-// End of disk init (cold boot, retail units): count the power cycle in the refurb record (on the disk, so it runs on a system thread: the title launcher calls
-// it). Boot-only code (.xkb).
-#pragma code_seg(".xkb")
-void CountDiskPowerCycle(void) {
-    if (ConsoleGameRegion & 0x80000000u)
-        return;
-    // Only on a disk known to be ours: exFAT (the record goes to the reserved-area copy), or FATX with a FATX volume on C: or E:. A disk taken for FATX by
-    // mistake (its layout could not be read) keeps sector 3 untouched.
-    DetectDiskLayout();
-    if (DiskHasForeignLayout)
-        return;
-    if (!DiskHasEXFATLayout) {
-        PUCHAR sector = (PUCHAR)ExAllocatePoolWithTag(512, 'cpLI');
-        bool foundFATX = false;
-        for (ULONG n = 1; sector && n <= 2 && !foundFATX; n++) {
-            foundFATX = DiskPartitions[n].Length && NT_SUCCESS(ReadDiskSectors(DiskPartitions[n].Start, sector, 512)) &&
-                        memcmp(sector, "FATX", 4) == 0;
-        }
-        if (sector)
-            ExFreePool(sector);
-        if (!foundFATX) {
-            XK_SERIAL("disk: no FATX volume on C: or E:; power cycle not counted\n");
-            return;
-        }
-    }
-    ULONG info[4];
-    if (NT_SUCCESS(ExReadWriteRefurbInfo(info, sizeof(info), FALSE))) {
-        info[1]++;
-        ExReadWriteRefurbInfo(info, sizeof(info), TRUE);
-    }
-}
-#pragma code_seg()
 
 // #790 (probe 15c): the first thing of every disk start-up, quick or cold, whatever the kernel before left the drive and the bus master doing (probes 15 and 15b
 // froze on a start after a title had put the drive above UDMA 2): the bus master is stopped and its status cleared, the controller goes to UDMA 2 (the byte the

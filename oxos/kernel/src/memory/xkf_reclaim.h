@@ -18,6 +18,7 @@ extern "C" {
 #define OXOS_XKF_BIT_EXFAT  (1u << 0)
 #define OXOS_XKF_BIT_VDVD   (1u << 1)
 #define OXOS_XKF_BIT_DVD    (1u << 2)
+#define OXOS_XKF_BIT_FATX   (1u << 3)
 
 typedef int (*oxos_free_page_fn)(uint32_t va);
 
@@ -51,16 +52,18 @@ static inline int oxos_reclaim_xkf_region(uintptr_t start_va, uintptr_t end_va,
     return (int)reclaimed;
 }
 
-/* Computes active subsystem guards for all 4 supported boot media (FATX HDD, exFAT HDD, .iso vDVD, retail DVD).
+/* Computes active subsystem guards for all 4 supported boot media (FATX HDD, exFAT HDD, .iso/.cci vDVD, retail DVD).
+ * Only the active HDD filesystem stays resident: FATX consoles reclaim .xkf_exf, exFAT consoles reclaim .xkf_fat.
  * Dashboard launches keep vDVD and DVD resident so a dashboard can still launch any disc or ISO. */
 static inline void oxos_xkf_select_active(uint8_t is_exfat_disk, uint8_t is_vdvd_mounted,
                                           uint8_t is_dvd_boot, uint8_t is_dashboard,
                                           uint8_t *out_has_exfat, uint8_t *out_has_vdvd,
-                                          uint8_t *out_has_dvd)
+                                          uint8_t *out_has_dvd, uint8_t *out_has_fatx)
 {
     if (out_has_exfat) *out_has_exfat = is_exfat_disk ? 1u : 0u;
     if (out_has_vdvd)  *out_has_vdvd  = (is_vdvd_mounted || is_dashboard) ? 1u : 0u;
     if (out_has_dvd)   *out_has_dvd   = (is_dvd_boot || is_vdvd_mounted || is_dashboard) ? 1u : 0u;
+    if (out_has_fatx)  *out_has_fatx  = is_exfat_disk ? 0u : 1u;
 }
 
 /* Verifies that every non-empty range is 4 KB aligned and pairwise page-disjoint (zero page-aliasing).

@@ -11,28 +11,17 @@ XBAPI void NTAPI AvSendTVEncoderOption(PVOID RegisterBase, ULONG Option, ULONG P
 XBAPI PVOID NTAPI AvGetSavedDataAddress(void);
 XBAPI_EXTERN ULONG HalBootSMCVideoMode;
 
-#ifdef __cplusplus
-namespace xk::hardware::video {
-constexpr LONG DISPLAY_FREE = 0, DISPLAY_MODE_CHANGE = 1, DISPLAY_PICTURE = 2;
-constexpr ULONG XC_SHADOW_REGISTERS = 0x90;
-extern "C" {
-#else
 #define DISPLAY_FREE ((LONG)0)
 #define DISPLAY_MODE_CHANGE ((LONG)1)
 #define DISPLAY_PICTURE ((LONG)2)
 #define XC_SHADOW_REGISTERS 0x90U
-#endif
 
 void InitVideo(void);
 void ResetQuickRebootVideo(void);
-ULONG BootModeWord(void);
-void PrepareBootDisplay(void);
 ULONG GetDisplayState(UCHAR *Cr25Bits);
 void SetDisplayState(ULONG Mode, UCHAR Cr25Bits);
-void LoadBootGamma(void);
 void VideoTablesInUse(ULONG_PTR *Start, ULONG_PTR *End);
 void SmcSetOutputs(bool Enable);
-void KeepScreenUntilNextMode(PVOID Screen);
 bool LockDisplay(LONG User);
 void UnlockDisplay(LONG User);
 bool IsDisplayModeChanging(void);
@@ -40,13 +29,11 @@ void MoveSavedDisplay(void);
 extern volatile UCHAR EncoderAddress;
 extern volatile ULONG ScreenWidth;
 extern volatile bool ScreenInterlaced;
+#if !H720_BESPOKE
 extern volatile ULONG EncoderProgrammed;
 extern volatile ULONG EncoderMismatches;
+#endif
 extern volatile ULONG XcShadow[XC_SHADOW_REGISTERS];
 
 void InitGraphicsEngine(void);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::hardware::video
-#endif

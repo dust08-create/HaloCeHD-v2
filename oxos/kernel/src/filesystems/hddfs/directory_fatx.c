@@ -2,6 +2,9 @@
 // FATX directories: 64-byte entries, ended by an end marker (spec/stock/04b). A FATX volume reaches its directory operations through FATXFormat (at the end).
 #include <filesystems/hddfs/hddfs.h>
 
+#pragma code_seg(".xkf_fat$m")
+#pragma const_seg(".xkf_fr")
+
 // A cluster of end markers: what a new directory cluster holds.
 static NTSTATUS FATXFillDirectoryCluster(HDDFS_VOLUME *v, ULONG Cluster) {
     LONGLONG base = HDDFSClusterOffset(v, Cluster);
@@ -250,3 +253,6 @@ NTSTATUS FATXIsDirectoryEmpty(HDDFS_VOLUME *v, HDDFS_FCB *dir) {
 // The directory operations of a FATX volume (HDDFS_VOLUME::Format).
 const HDDFS_FORMAT FATXFormat = {FATXLookup, FATXReadEntry, FATXNextEntry, FATXInitDirectory, FATXRemoveDirent, FATXCreateDirent, FATXFlushFcb,
                                  FATXDeleteDirent, FATXIsDirectoryEmpty};
+
+#pragma code_seg()
+#pragma const_seg()

@@ -16,11 +16,7 @@ typedef char SCHAR;
 
 // --- Dispatcher objects (spec/stock/06)
 
-#ifdef __cplusplus
-enum KOBJECTS : UCHAR {
-#else
 enum KOBJECTS {
-#endif
     EventNotificationObject = 0,
     EventSynchronizationObject = 1,
     MutantObject = 2,
@@ -205,11 +201,7 @@ typedef struct _KDEVICE_QUEUE_ENTRY {
 } KDEVICE_QUEUE_ENTRY, *PKDEVICE_QUEUE_ENTRY;
 XK_SIZE(KDEVICE_QUEUE_ENTRY, 0x10);
 
-#ifdef __cplusplus
-enum KTHREAD_STATE : UCHAR {
-#else
 enum KTHREAD_STATE {
-#endif
     Initialized, Ready, Running, Standby, Terminated, Waiting
 };
 
@@ -333,15 +325,7 @@ typedef struct _XBOX_HARDWARE_INFO {
 } XBOX_HARDWARE_INFO;
 
 XBAPI_EXTERN KPCR KiPcr;
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
 extern KTHREAD IdleThreadObject;
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 
 // --- Exported data (ordinals in oxoskrnl.def)
 XBAPI_EXTERN volatile ULONG KeTickCount;
@@ -486,43 +470,20 @@ static inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY h) {
 #define CONTAINING_RECORD(addr, type, field) ((type *)((UCHAR *)(addr) - __builtin_offsetof(type, field)))
 
 // --- Internal
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
 extern volatile ULONG BootStage;
 extern KPROCESS IdleProcess, SystemProcess;
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 XBAPI void KiSystemStartup(ULONG arg0, const UCHAR *bootKeys, ULONG handOverRecord);
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
 void InitializeProcessor(void);
 void InitializeTimers(void);
 void InitializeScheduler(PVOID bootStackTop, PVOID bootStackLimit);
 void IdleLoop(void) __attribute__((noreturn));
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 // The dispatcher's unlock: a pending thread switch happens when the IRQL drops (exported; core/scheduler.cpp).
 XBAPI void FASTCALL KiUnlockDispatcherDatabase(KIRQL OldIrql);
 
 // Thread creation (Ps* exports wrap this once the object manager exists).
 typedef void(NTAPI *PKSYSTEM_ROUTINE)(PVOID StartRoutine, PVOID StartContext);
-#ifdef __cplusplus
-namespace xk::core {
-constexpr ULONG FLOOR_RAISED = 1; // the floor changed the thread's priorities
-constexpr ULONG FLOOR_BUSY = 2;   // refused: another thread has the floor (its owner never reached Leave)
-extern "C" {
-#else
 #define FLOOR_RAISED ((ULONG)1)
 #define FLOOR_BUSY ((ULONG)2)
-#endif
 PKTHREAD CreateSystemThread(void(NTAPI *StartRoutine)(PVOID), PVOID Context, ULONG StackSize, LONG Priority);
 void TerminateThread(void) __attribute__((noreturn));
 // The calling thread sleeps for Milliseconds (a wait in kernel mode that nothing alerts; 0 yields): the kernel's own pauses, in one place.
@@ -536,10 +497,6 @@ ULONG FloorEnter(PKTHREAD Thread, SCHAR Level);  // FLOOR_ flags
 ULONG FloorEnsure(PKTHREAD Thread, SCHAR Level); // Enter unless the thread has the floor already
 void FloorLeave(PKTHREAD Thread);
 SCHAR FloorRealBase(PKTHREAD Thread); // the base priority the thread really has
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 XBAPI void KiThreadReturned(void); // a system thread's routine returned instead of terminating the thread
 
 #define OXOS_KEPT_MEMORY_HIGHEST 0x00060FFF
@@ -548,13 +505,6 @@ typedef struct OXOS_SECTOR_RUN {
     ULONGLONG FirstSector;
     ULONG Sectors;
 } OXOS_SECTOR_RUN;
-
-typedef struct OXOS_PAD_STATE {
-    ULONG Port;
-    ULONG Buttons;
-    UCHAR Analog[8];
-    SHORT ThumbLX, ThumbLY, ThumbRX, ThumbRY;
-} OXOS_PAD_STATE;
 
 typedef struct OXOS_TRAP_FRAME {
     ULONG Edi, Esi, Ebp, EspIgnored, Ebx, Edx, Ecx, Eax;
@@ -579,13 +529,6 @@ XK_SIZE(CONTEXT, 0x238);
 XK_OFFSET(CONTEXT, Eip, 0x224);
 
 // Entered from the interrupt and exception stubs (arch).
-#ifdef __cplusplus
-namespace xk::core {
-using ::KTRAP_FRAME_XK;
-using ::CONTEXT;
-using ::PCONTEXT;
-extern "C" {
-#endif
 extern const char KernelVersionText[16];
 void ShowBugCheckStatus(const char *Line1, const char *Line2);
 XK_NORETURN void FatalErrorHalt(ULONG Code);
@@ -595,20 +538,12 @@ XK_NORETURN void FatalErrorHalt(ULONG Code);
 NTSTATUS SetTrapHandler(BOOLEAN (*Handler)(OXOS_TRAP_FRAME *Frame, void *Context), void *Context);
 void ForgetTrapHandler(void);
 void KiContinueContext(PCONTEXT Context) __attribute__((noreturn)); // arch/exceptions.S: resume with Context, at its stack pointer
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 XBAPI void KiDispatchHardwareInterrupt(ULONG irq);
 XBAPI void UnexpectedException(ULONG vector, ULONG errorCode, ULONG eip);
 
 // Clock, time and the performance counter (core/clock.cpp); run-time accounting (core/scheduler.cpp).
 XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(void);
 XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceFrequency(void);
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
 void InitializeSystemTime(void);
 #if H720_WATCHDOG
 ULONG WatchdogNowTicks(void); // #1476: strictly monotonic 1 kHz IRQ0 counter (never goes backwards when ClockInterrupt is deferred)
@@ -616,23 +551,11 @@ ULONG WatchdogNowTicks(void); // #1476: strictly monotonic 1 kHz IRQ0 counter (n
 extern LONGLONG HandedSystemTime; // the host kernel's system time from a version 4 hand-over record (titles/kernel_from_disk.cpp); 0 = none
 void PerfCounterOverflow(void);
 void CalibrateStall(void); // H720 probe 1b: measure the stall loop against the PM timer (clock.cpp)
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 XBAPI NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER PreviousTime);
 
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
 // DPC set-up (core/deferred_calls.cpp) and yielding the processor (core/scheduler.cpp, NtYieldExecution).
 void InitializeDpcs(void);
 NTSTATUS YieldExecution(void);
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 XBAPI void NTAPI KeSetEventBoostPriority(PKEVENT Event, PKTHREAD *Thread);
 
 // The FPU: lazy switching, each thread's save area, and kernel code's use of it (core/float_state.cpp). The caller's 0x18-byte block for
@@ -648,25 +571,10 @@ XBAPI void KiNpxNotAvailable(void); // the device-not-available trap (#NM)
 XBAPI NTSTATUS NTAPI KeSaveFloatingPointState(KFLOATING_SAVE_ *FloatSave);
 XBAPI NTSTATUS NTAPI KeRestoreFloatingPointState(KFLOATING_SAVE_ *FloatSave);
 
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
-// Start-up (core/processor.cpp): the microcode loaded.
-extern ULONG MicrocodeRevision;
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
-
 // Quick reboot (spec/stock/02 §1): the flag and count (core/startup.cpp); the restart itself is in arch/arch.h.
 XBAPI_EXTERN volatile UCHAR KiQuickRebootFlag;
 XBAPI_EXTERN volatile ULONG KiQuickRebootCount;
 
-#ifdef __cplusplus
-namespace xk::core {
-extern "C" {
-#endif
 // Diagnostics: the last fatal exception (core/startup.cpp), interrupt counts (core/interrupts.cpp), a title's debug output (core/debug.cpp). The debug log
 // itself, the start-up marks and the last-words records are in diagnostics/diagnostics.h.
 extern volatile ULONG LastExceptionVector, LastExceptionCode, LastExceptionEip, LastExceptionEsp;
@@ -680,10 +588,6 @@ extern volatile ULONG LastExceptionHasFrame;
 #endif
 extern volatile ULONG IrqCounts[16];
 void PrintDebugString(const char *Text, ULONG Length);
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
 XBAPI ULONG __cdecl DbgPrint(const char *Format, ...);
 
 // --- System threads as executive objects (core/system_threads.cpp; spec/stock/07, spec/stock/10 §5)

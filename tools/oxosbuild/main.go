@@ -2,7 +2,6 @@
 //
 //	oxosbuild kernel -src TREE -out DIR [-version 0.6.9] [-llvm DIR]   compile, link and pack the kernel: oxoskrnl.exe, kernel_modules.exe, oxoskrnl.flat.exe
 //	oxosbuild flat -kernel oxoskrnl.exe -modules kernel_modules.exe -out oxoskrnl.flat.exe   pack the two PE files as the flat kernel
-//	oxosbuild ucode -out ucode.inc FILE...                              the Intel microcode include (was tools/mkucode.py)
 //	oxosbuild def -table exports.txt -out oxoskrnl.def [-nm llvm-nm] OBJECT...   the kernel's ordinal .def (was tools/gen_def.py)
 //	oxosbuild modules -kernel EXE -map MAP -out EXE [-base 0xB0000000] OBJECT...   link the kernel modules (was tools/link_kernel_modules.py)
 //	oxosbuild layout -tree KERNEL_DIR -exe EXE -map MAP [-nm llvm-nm] [-dir D] OBJECT...   check the linked kernel's layout (was tools/check_kernel_layout.py)
@@ -48,10 +47,6 @@ func main() {
 		} else {
 			err = buildKernel(c)
 		}
-	case "ucode":
-		out := fs.String("out", "", "ucode.inc")
-		fs.Parse(args)
-		err = mkUcode(*out, fs.Args())
 	case "def":
 		table := fs.String("table", "exports.txt", "export table")
 		out := fs.String("out", "", ".def file")
@@ -107,7 +102,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: oxosbuild kernel|flat|ucode|def|modules|clib [flags]  (see tools/oxosbuild/main.go)")
+	fmt.Fprintln(os.Stderr, "usage: oxosbuild kernel|flat|def|modules|clib|layout [flags]  (see tools/oxosbuild/main.go)")
 	os.Exit(2)
 }
 

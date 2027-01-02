@@ -7,14 +7,6 @@
 static inline void WdCheckPassiveIf(ULONG Tag) { (void)Tag; }
 #endif
 
-#ifdef __cplusplus
-namespace xk::core {
-#if !(H720_WATCHDOG && !defined(XK_HOST_TEST))
-using ::WdCheckPassiveIf;
-#endif
-extern "C" {
-#endif
-
 // --- Interrupts and the clock (interrupts.cpp, clock.cpp, deferred_calls.cpp)
 
 void ClockInterrupt(KIRQL interruptedIrql);
@@ -31,11 +23,7 @@ void UpdateRunTime(KIRQL interruptedIrql); // run-time accounting (scheduler.cpp
 
 // --- Scheduling (scheduler.cpp, thread.cpp)
 
-void ReadyThread(PKTHREAD Thread, bool PreemptEqual
-#ifdef __cplusplus
-                 = false
-#endif
-);
+void ReadyThread(PKTHREAD Thread, bool PreemptEqual);
 void SetPriorityThread(PKTHREAD Thread, SCHAR Priority);
 bool SelectYieldThread(PKTHREAD Current);
 LONG SwapThread(void); // caller at DISPATCH_LEVEL with its wait state set up
@@ -70,7 +58,3 @@ void InitializeNpxArea(PKTHREAD t);
 void NpxPrepareSwitch(PKTHREAD next);
 void NpxRelease(PKTHREAD t);
 
-#ifdef __cplusplus
-} // extern "C"
-} // namespace xk::core
-#endif
