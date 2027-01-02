@@ -274,7 +274,8 @@ func TestJudgeAndSettleKernelBank(t *testing.T) {
 			{Category: "sched_sync", BaseCyc: 500, HeadCyc: 495, DeltaBps: 100, NoiseBps: 10},
 			{Category: "storage_fs_cci", BaseCyc: 2000, HeadCyc: 1970, DeltaBps: 150, NoiseBps: 15},
 			{Category: "hw_loader", BaseCyc: 600, HeadCyc: 591, DeltaBps: 150, NoiseBps: 10},
-		}, // mean perf = (200+150+100+150+150)/5 = +150 pts; total net = +250 pts; fee 100 -> bank +150 (50 -> 200)
+			{Category: "game_load", BaseCyc: 5000000, HeadCyc: 4925000, DeltaBps: 150, NoiseBps: 20},
+		}, // mean perf = (200+150+100+150+150+150)/6 = +150 pts; total net = +250 pts; fee 100 -> bank +150 (50 -> 200)
 		ChangedBranches: 20, HitBranches: 20, BranchCovBps: 10000,
 	}
 	writeKR := func(kr kernelReceipt) {
@@ -287,6 +288,16 @@ func TestJudgeAndSettleKernelBank(t *testing.T) {
 	writeKR(partialKR)
 	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
 		t.Fatal("partial-category kernel receipt must fail closed")
+	}
+
+	missingGameLoad := validKR
+	missingGameLoad.Categories = validKR.Categories[:5]
+	if kernelReceiptOK(&missingGameLoad, mb, head) {
+		t.Fatal("kernelReceiptOK must reject receipt missing game_load")
+	}
+	writeKR(missingGameLoad)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("kernel receipt missing game_load must fail closed")
 	}
 
 	dupKR := validKR
@@ -336,9 +347,9 @@ func TestJudgeAndSettleKernelBank(t *testing.T) {
 	if vals[ratchet.Best+"kernel/kept_bytes"] != 147456 {
 		t.Fatalf("expected best/kernel/kept_bytes=147456, got %d", vals[ratchet.Best+"kernel/kept_bytes"])
 	}
-	if vals[ratchet.Best+"kernel/cat/bulk_mem"] != 980 || vals[ratchet.Best+"kernel/cat/sched_sync"] != 495 {
-		t.Fatalf("expected best/kernel/cat/* settled, got bulk_mem=%d sched_sync=%d",
-			vals[ratchet.Best+"kernel/cat/bulk_mem"], vals[ratchet.Best+"kernel/cat/sched_sync"])
+	if vals[ratchet.Best+"kernel/cat/bulk_mem"] != 980 || vals[ratchet.Best+"kernel/cat/sched_sync"] != 495 || vals[ratchet.Best+"kernel/cat/game_load"] != 4925000 {
+		t.Fatalf("expected best/kernel/cat/* settled, got bulk_mem=%d sched_sync=%d game_load=%d",
+			vals[ratchet.Best+"kernel/cat/bulk_mem"], vals[ratchet.Best+"kernel/cat/sched_sync"], vals[ratchet.Best+"kernel/cat/game_load"])
 	}
 	// hw/bank and tools/bank/h7 must remain completely untouched.
 	if vals[ratchet.HWBankKey] != 200 || vals[ratchet.ToolBankPrefix+"h7"] != 150 {
