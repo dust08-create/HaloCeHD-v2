@@ -5,6 +5,7 @@
 #include <core/scheduler.h>
 #include <arch/arch.h>
 #include <memory/memory.h>
+#include <diagnostics/kprof.h>
 
 #define Prcb (KiPcr.PrcbData)
 
@@ -52,10 +53,13 @@ void NpxRelease(PKTHREAD t) {
 
 // #NM handler (interrupt gate: interrupts disabled).
 XBAPI void KiNpxNotAvailable(void) {
+    KPROF_ENTER(KPROF_SLOT_NPX_TRAP);
     WriteCr0(ReadCr0() & ~(CR0_TS | CR0_EM));
     PKTHREAD current = Prcb.CurrentThread;
-    if (current->NpxState == NPX_STATE_LOADED)
+    if (current->NpxState == NPX_STATE_LOADED) {
+        KPROF_EXIT(KPROF_SLOT_NPX_TRAP);
         return;
+    }
     PKTHREAD owner = Prcb.NpxThread;
     if (owner) {
         __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])NpxArea(owner)));
@@ -64,6 +68,7 @@ XBAPI void KiNpxNotAvailable(void) {
     __asm__ volatile("fxrstor %0" ::"m"(*(UCHAR(*)[512])NpxArea(current)));
     current->NpxState = NPX_STATE_LOADED;
     Prcb.NpxThread = current;
+    KPROF_EXIT(KPROF_SLOT_NPX_TRAP);
 }
 
 void InitializeNpx(void) {

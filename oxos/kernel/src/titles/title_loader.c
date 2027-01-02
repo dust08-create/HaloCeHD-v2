@@ -3,6 +3,7 @@
 #include <titles/titles.h>
 #include <titles/xbe_compact_patch.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <io/io.h>
 #include <core/core.h>
 #include <core/scheduler.h> // TitleMainThread (serial builds)
@@ -132,6 +133,7 @@ static inline void KernelProtectRoRange(uint32_t startVa, uint32_t size, void *c
 static void ApplyPatches(const XBE_SECTION_HEADER *s, const UCHAR *h7map, ULONG h7mapPages) {
     if (!HotpatchArmedForTitle)
         return;
+    KPROF_ENTER(KPROF_SLOT_APPLY_PATCHES);
     _Static_assert(sizeof(XK_HOTPATCH_RECORD) == sizeof(XK_COMPACT_PATCH_REC), "hotpatch record size mismatch");
     _Static_assert(__builtin_offsetof(XK_HOTPATCH_RECORD, Offset) == __builtin_offsetof(XK_COMPACT_PATCH_REC, Offset), "Offset mismatch");
     _Static_assert(__builtin_offsetof(XK_HOTPATCH_RECORD, Length) == __builtin_offsetof(XK_COMPACT_PATCH_REC, Length), "Length mismatch");
@@ -151,6 +153,7 @@ static void ApplyPatches(const XBE_SECTION_HEADER *s, const UCHAR *h7map, ULONG 
         KernelPatchWrite,
         NULL
     );
+    KPROF_EXIT(KPROF_SLOT_APPLY_PATCHES);
 }
 
 // --- H7MAP compacted XBE page loader metadata (optional non-preloaded XBE section "H7MAP")
@@ -211,12 +214,16 @@ static PUCHAR ReadH7MapBitmap(HANDLE file, const XBE_SECTION_HEADER *secs, ULONG
 // --- Sections (refcounted; neighbouring sections share their head/tail pages)
 
 static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, const UCHAR *h7map, ULONG h7mapPages) {
+    KPROF_ENTER(KPROF_SLOT_LOAD_XBE_SEC);
     if (!s->VirtualSize) {
         s->SectionReferenceCount = 1;
+        KPROF_EXIT(KPROF_SLOT_LOAD_XBE_SEC);
         return STATUS_SUCCESS;
     }
-    if (s->VirtualAddress < XBE_BASE || s->VirtualSize > 0xFFFFF000u - s->VirtualAddress)
+    if (s->VirtualAddress < XBE_BASE || s->VirtualSize > 0xFFFFF000u - s->VirtualAddress) {
+        KPROF_EXIT(KPROF_SLOT_LOAD_XBE_SEC);
         return STATUS_INVALID_IMAGE_FORMAT;
+    }
     bool compacted = H7MapRangeHasDead(h7map, h7mapPages, s->VirtualAddress, s->VirtualSize);
     NTSTATUS status;
     if (!compacted) {
@@ -229,8 +236,10 @@ static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, cons
         ULONG secPages = (pageEnd - pageStart) >> 12;
         ULONG bmBytes = (secPages + 7u) >> 3;
         PUCHAR secBm = (PUCHAR)ExAllocatePoolWithTag(bmBytes ? bmBytes : 1u, 'sP7H');
-        if (!secBm)
+        if (!secBm) {
+            KPROF_EXIT(KPROF_SLOT_LOAD_XBE_SEC);
             return STATUS_INSUFFICIENT_RESOURCES;
+        }
         memset(secBm, 0, bmBytes ? bmBytes : 1u);
         ULONG firstImgPage = (pageStart - XBE_BASE) >> 12;
         for (ULONG p = 0; p < secPages; p++) {
@@ -241,8 +250,10 @@ static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, cons
         ExFreePool(secBm);
     }
     XK_MARK("mark: load: section committed");
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        KPROF_EXIT(KPROF_SLOT_LOAD_XBE_SEC);
         return status;
+    }
     (*s->HeadSharedPageReferenceCount)++;
     (*s->TailSharedPageReferenceCount)++;
     ULONG rawLen = XkClampSectionRawLen(s->SizeOfRawData, s->VirtualSize);
@@ -283,9 +294,11 @@ static NTSTATUS LoadXbeSectionCompacted(HANDLE file, XBE_SECTION_HEADER *s, cons
     if (!NT_SUCCESS(status)) {
         (*s->HeadSharedPageReferenceCount)--;
         (*s->TailSharedPageReferenceCount)--;
+        KPROF_EXIT(KPROF_SLOT_LOAD_XBE_SEC);
         return status;
     }
     s->SectionReferenceCount = 1;
+    KPROF_EXIT(KPROF_SLOT_LOAD_XBE_SEC);
     return STATUS_SUCCESS;
 }
 

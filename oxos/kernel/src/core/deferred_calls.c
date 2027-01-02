@@ -4,6 +4,7 @@
 #include <core/scheduler.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
+#include <diagnostics/kprof.h>
 
 #define Prcb (KiPcr.PrcbData)
 
@@ -15,6 +16,7 @@ XBAPI void NTAPI KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine, 
 }
 
 XBAPI BOOLEAN NTAPI KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2) {
+    KPROF_ENTER(KPROF_SLOT_KE_QUEUE_DPC);
     ULONG flags = save_flags_cli(); // HIGH_LEVEL for the list update
     BOOLEAN queued = !Dpc->Inserted;
     if (queued) {
@@ -28,6 +30,7 @@ XBAPI BOOLEAN NTAPI KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID Sys
         }
     }
     restore_flags(flags);
+    KPROF_EXIT(KPROF_SLOT_KE_QUEUE_DPC);
     return queued;
 }
 

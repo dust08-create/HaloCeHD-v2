@@ -2,6 +2,7 @@
 // Exported memory-manager routines (spec/stock/09 §2-5).
 #include <memory/memory.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <arch/arch.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
@@ -17,9 +18,12 @@ static ULONG BytesToPages(ULONG bytes) {
 
 XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG LowestAcceptableAddress, ULONG HighestAcceptableAddress, ULONG Alignment,
                                                ULONG Protect) {
+    KPROF_ENTER(KPROF_SLOT_MM_ALLOC_CONTIG);
     ULONG pteBits;
-    if (!NumberOfBytes || !ProtectToPte(Protect, &pteBits))
+    if (!NumberOfBytes || !ProtectToPte(Protect, &pteBits)) {
+        KPROF_EXIT(KPROF_SLOT_MM_ALLOC_CONTIG);
         return NULL;
+    }
     // The stock kernel's cap (page 0x3FDF) holds unless the XBE loader opted the running title in to the upper half of a 128 MB console.
     ULONG highPfn = HighestAcceptableAddress >> PAGE_SHIFT, topPfn = HighestContiguousPfn();
     if (highPfn > topPfn)
@@ -35,10 +39,12 @@ XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG Lowest
 #if H720_PROBE1 && H720_WATCHDOG
         WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
 #endif
+        KPROF_EXIT(KPROF_SLOT_MM_ALLOC_CONTIG);
         return NULL;
     }
     if (Protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
         FlushCaches();
+    KPROF_EXIT(KPROF_SLOT_MM_ALLOC_CONTIG);
     return (PVOID)(MM_SYSTEM_PHYSICAL_MAP | (first << PAGE_SHIFT));
 }
 
@@ -63,6 +69,7 @@ XBAPI PVOID NTAPI MmAllocateContiguousMemory(ULONG NumberOfBytes) {
 // write-combined window (0xF0000000 + physical, which some titles free through, spec/oxos_internal/47 §3) name the same page. Unlike the reference, a page
 // past the last physical page, or one that is not in use, ends the loop instead of faulting or freeing another allocation's pages.
 XBAPI void NTAPI MmFreeContiguousMemory(PVOID BaseAddress) {
+    KPROF_ENTER(KPROF_SLOT_MM_FREE_CONTIG);
     ULONG first = ((ULONG)BaseAddress >> PAGE_SHIFT) & 0xFFFF;
     for (ULONG pfn = first; pfn <= HighestPhysicalPage; pfn++) {
         ULONG pte = PteArray[pfn];
@@ -82,6 +89,7 @@ XBAPI void NTAPI MmFreeContiguousMemory(PVOID BaseAddress) {
         if (pte & PTE_END_OF_ALLOCATION)
             break;
     }
+    KPROF_EXIT(KPROF_SLOT_MM_FREE_CONTIG);
 }
 
 #if XK_DEBUG_SERIAL
@@ -360,9 +368,12 @@ XBAPI void NTAPI MmLockUnlockPhysicalPage(PHYSICAL_ADDRESS PhysicalAddress, BOOL
 
 // Every page of the buffer, outside the 0x80000000 mapping and large pages.
 XBAPI void NTAPI MmLockUnlockBufferPages(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN UnlockPages) {
+    KPROF_ENTER(KPROF_SLOT_MM_LOCK_BUF);
     ULONG va = (ULONG)BaseAddress;
-    if (!NumberOfBytes || (va >= MM_SYSTEM_PHYSICAL_MAP && va < MM_SYSTEM_PHYSICAL_MAP + 0x10000000) || (*PdeAddress(va) & PTE_LARGE))
+    if (!NumberOfBytes || (va >= MM_SYSTEM_PHYSICAL_MAP && va < MM_SYSTEM_PHYSICAL_MAP + 0x10000000) || (*PdeAddress(va) & PTE_LARGE)) {
+        KPROF_EXIT(KPROF_SLOT_MM_LOCK_BUF);
         return;
+    }
     KIRQL old = KeRaiseIrqlToDpcLevel();
     for (ULONG a = va & ~(PAGE_SIZE - 1); a < va + NumberOfBytes; a += PAGE_SIZE) {
         if (!(*PdeAddress(a) & PTE_PRESENT) || (*PdeAddress(a) & PTE_LARGE))
@@ -373,6 +384,7 @@ XBAPI void NTAPI MmLockUnlockBufferPages(PVOID BaseAddress, ULONG NumberOfBytes,
             ((USHORT *)&PteArray[pfn])[0] += (USHORT)(UnlockPages ? -2 : 2);
     }
     KfLowerIrql(old);
+    KPROF_EXIT(KPROF_SLOT_MM_LOCK_BUF);
 }
 
 // --- GPU instance memory: the region below the top 64 KB of the low 64 MB, and with 128 MB its copy below the top of

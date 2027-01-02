@@ -4,6 +4,7 @@
 // whole disk). Read once, at the first open of a partition or the power-cycle count.
 #include <storage/storage.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <runtime/runtime.h>
 #include <hardware/ide/ide.h>
 #include <hardware/ide/host_proof.h>
@@ -37,6 +38,7 @@ void InitDiskLayout(void) {
 
 // Layout reads: a failed read is tried twice more (10 ms apart), so one bad read at power-on cannot change the layout.
 NTSTATUS ReadDiskSectors(ULONGLONG Lba, PVOID Buffer, ULONG Length) {
+    KPROF_ENTER(KPROF_SLOT_IDE_READ_SEC);
     LARGE_INTEGER o;
     NTSTATUS status = STATUS_SUCCESS;
     for (ULONG attempt = 0; attempt < 3; attempt++) {
@@ -49,6 +51,7 @@ NTSTATUS ReadDiskSectors(ULONGLONG Lba, PVOID Buffer, ULONG Length) {
         if (NT_SUCCESS(status))
             break;
     }
+    KPROF_EXIT(KPROF_SLOT_IDE_READ_SEC);
     return status;
 }
 

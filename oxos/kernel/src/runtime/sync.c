@@ -3,6 +3,7 @@
 #include <arch/arch.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
+#include <diagnostics/kprof.h>
 
 // --- Critical sections: a synchronization event, an owner and a recursion count.
 
@@ -14,16 +15,19 @@ XBAPI void NTAPI RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSect
 }
 
 XBAPI void NTAPI RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection) {
+    KPROF_ENTER(KPROF_SLOT_RTL_ENTER_CS);
     PKTHREAD self = KeGetCurrentThread();
     if (__atomic_add_fetch(&CriticalSection->LockCount, 1, __ATOMIC_SEQ_CST) != 0) {
         if (CriticalSection->OwningThread == self) {
             CriticalSection->RecursionCount++;
+            KPROF_EXIT(KPROF_SLOT_RTL_ENTER_CS);
             return;
         }
         WaitForObject(&CriticalSection->Synchronization);
     }
     CriticalSection->OwningThread = self;
     CriticalSection->RecursionCount = 1;
+    KPROF_EXIT(KPROF_SLOT_RTL_ENTER_CS);
 }
 
 XBAPI void NTAPI RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection) {

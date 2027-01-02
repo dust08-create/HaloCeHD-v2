@@ -4,6 +4,7 @@
 #include <memory/memory.h>
 #include <arch/arch.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
 
@@ -196,7 +197,8 @@ static void DecommitRange(ULONG start, ULONG end) { // [start, end] page-aligned
 static NTSTATUS AllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect, ULONG Usage);
 
 XBAPI NTSTATUS NTAPI NtAllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect) {
-    return AllocateVirtualMemory(BaseAddress, ZeroBits, RegionSize, AllocationType, Protect, MmVirtualMemoryUsage);
+    KPROF_ENTER(KPROF_SLOT_NT_ALLOC_VM);
+    KPROF_RETURN(KPROF_SLOT_NT_ALLOC_VM, AllocateVirtualMemory(BaseAddress, ZeroBits, RegionSize, AllocationType, Protect, MmVirtualMemoryUsage));
 }
 
 // The XBE loader commits the title image with this (counted as image pages, as the reference).
@@ -212,15 +214,18 @@ NTSTATUS CommitImageMemory(PVOID *BaseAddress, PSIZE_T RegionSize) {
 //     * Dead pages (bitmap bit == 1): PTE left unmapped (0, P=0), trapping any accidental call/read into deleted stock code with hardware #PF.
 // - Partial allocation failure rolls back every page/page-table newly allocated by this call with zero leaks; NtFreeVirtualMemory(MEM_RELEASE) frees cleanly.
 XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, const UCHAR *DeadPageBitmap, ULONG BitmapPages) {
+    KPROF_ENTER(KPROF_SLOT_MM_COMPACT);
     if (!DeadPageBitmap) {
         PVOID base = BaseAddress;
         SIZE_T size = Size;
-        return CommitImageMemory(&base, &size);
+        KPROF_RETURN(KPROF_SLOT_MM_COMPACT, CommitImageMemory(&base, &size));
     }
 
     ULONG base = (ULONG)BaseAddress, size = Size;
-    if (base > MM_HIGHEST_USER_ADDRESS || size == 0 || size > MM_HIGHEST_USER_ADDRESS + 1 - base)
+    if (base > MM_HIGHEST_USER_ADDRESS || size == 0 || size > MM_HIGHEST_USER_ADDRESS + 1 - base) {
+        KPROF_EXIT(KPROF_SLOT_MM_COMPACT);
         return STATUS_INVALID_PARAMETER;
+    }
 
     ULONG start = base & ~(PAGE_SIZE - 1);
     ULONG end = (base + size - 1) | (PAGE_SIZE - 1);
@@ -232,6 +237,7 @@ XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, cons
     MMVAD *vad = FindVad(start >> PAGE_SHIFT);
     if (!vad || (end >> PAGE_SHIFT) > vad->EndVpn) {
         Unlock();
+        KPROF_EXIT(KPROF_SLOT_MM_COMPACT);
         return STATUS_CONFLICTING_ADDRESSES;
     }
 
@@ -260,6 +266,7 @@ XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, cons
     if (needed > AvailablePages) {
         CommitFailures = CommitFailures + 1;
         Unlock();
+        KPROF_EXIT(KPROF_SLOT_MM_COMPACT);
         return STATUS_NO_MEMORY;
     }
 
@@ -336,6 +343,7 @@ XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, cons
     }
 
     Unlock();
+    KPROF_EXIT(KPROF_SLOT_MM_COMPACT);
     return status;
 }
 

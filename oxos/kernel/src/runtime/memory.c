@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The C library's memory functions (c_library.h; the compiler also calls memset and memcpy itself), and the Xbox kernel's Rtl* memory exports for titles.
 #include <runtime/runtime.h>
+#include <diagnostics/kprof.h>
 
 // --- Fills and copies: by dwords, then the last 0-3 bytes. The processor's fast string mode, up to ten times as fast, needs addresses that are multiples of 8,
 // so a long fill or copy first goes byte by byte to one.
@@ -39,6 +40,7 @@ static inline void CopyDwords(PUCHAR *To, const UCHAR **From, size_t Count) {
 }
 
 void *XK_C(memset)(void *dst, int c, size_t n) {
+    KPROF_ENTER(KPROF_SLOT_MEMSET);
     PUCHAR to = (PUCHAR)dst;
     ULONG pattern = (UCHAR)c * 0x01010101u;
     if (n >= ALIGN_FILL_FROM && (ULONG)to % FAST_ALIGNMENT) {
@@ -49,10 +51,12 @@ void *XK_C(memset)(void *dst, int c, size_t n) {
     FillDwords(&to, pattern, n / 4);
     if (n % 4)
         FillBytes(&to, pattern, n % 4);
+    KPROF_EXIT(KPROF_SLOT_MEMSET);
     return dst;
 }
 
 __attribute__((noinline)) void *XK_C(memcpy)(void *dst, const void *src, size_t n) { // not a second time inside memmove
+    KPROF_ENTER(KPROF_SLOT_MEMCPY);
     PUCHAR to = (PUCHAR)dst;
     const UCHAR *from = (const UCHAR *)src;
     if (n >= ALIGN_COPY_FROM && ((ULONG)to - (ULONG)from) % FAST_ALIGNMENT == 0 && (ULONG)to % FAST_ALIGNMENT) { // one step aligns both
@@ -63,12 +67,14 @@ __attribute__((noinline)) void *XK_C(memcpy)(void *dst, const void *src, size_t 
     CopyDwords(&to, &from, n / 4);
     if (n % 4)
         CopyBytes(&to, &from, n % 4);
+    KPROF_EXIT(KPROF_SLOT_MEMCPY);
     return dst;
 }
 
 void *XK_C(memmove)(void *dst, const void *src, size_t n) {
+    KPROF_ENTER(KPROF_SLOT_MEMMOVE);
     if (dst <= src || (const UCHAR *)dst >= (const UCHAR *)src + n)
-        return XK_C(memcpy)(dst, src, n);
+        KPROF_RETURN(KPROF_SLOT_MEMMOVE, XK_C(memcpy)(dst, src, n));
     // Overlapping with dst above src: backwards, the last dword first. Each dword is read before it is written and those still to come lie below it, so any
     // distance will do.
     PUCHAR to = (PUCHAR)dst + n - 4;
@@ -81,12 +87,14 @@ void *XK_C(memmove)(void *dst, const void *src, size_t n) {
         from += 3;
         __asm__ volatile("std\n\trep movsb\n\tcld" : "+D"(to), "+S"(from), "+c"(count) : : "memory");
     }
+    KPROF_EXIT(KPROF_SLOT_MEMMOVE);
     return dst;
 }
 
 // --- Compares and searches
 
 int XK_C(memcmp)(const void *a, const void *b, size_t n) {
+    KPROF_ENTER(KPROF_SLOT_MEMCMP);
     const UCHAR *x = (const UCHAR *)a;
     const UCHAR *y = (const UCHAR *)b;
     if ((((size_t)x | (size_t)y) & 3) == 0) {
@@ -97,9 +105,12 @@ int XK_C(memcmp)(const void *a, const void *b, size_t n) {
         }
     }
     for (size_t i = 0; i < n; i++) {
-        if (x[i] != y[i])
+        if (x[i] != y[i]) {
+            KPROF_EXIT(KPROF_SLOT_MEMCMP);
             return x[i] < y[i] ? -1 : 1;
+        }
     }
+    KPROF_EXIT(KPROF_SLOT_MEMCMP);
     return 0;
 }
 
