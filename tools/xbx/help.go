@@ -12,7 +12,7 @@ files|ls,get,put,install,rm,hash,launch,relaunch,reboot
 input and pictures|press,pad,shot,step
 scenes and maps|scene ls,scene load,scene save,map,menu
 scripts|run,replay
-crash and telemetry|crash status,crash dump,telem ls,telem pull,telem tail,bench
+crash and telemetry|crash status,crash dump,telem ls,telem pull,telem tail,bench,kprof,kbench
 outputs and cleanup|gc,keep`
 
 const outputsHelp = `outputs: xbx gc [--dry-run] cleans per data/gc.tsv; xbx keep PATH --note "why" pins evidence.`

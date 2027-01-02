@@ -7,6 +7,7 @@ skip	dv_mem.c
 skip	fsx.c
 skip	crumb.c
 skip	ep_wd.c
+skip	kprof_dev.c
 skip	rl.c
 skip	xl/xl.c
 skip	xl/xw.c
