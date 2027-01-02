@@ -253,9 +253,22 @@ func buildKernel(cfg kernelConfig) error {
 	if err := link(objs); err != nil {
 		return err
 	}
-	if padSrc, err := xkfPadAsm(filepath.Join(out, "oxoskrnl.exe")); err != nil {
-		return err
-	} else if padSrc != "" {
+	var xkbPad, dvdPad, exfPad, vdvPad, fatPad uint32
+	hasPadObj := false
+	for pass := 0; pass < 3; pass++ {
+		dx, dd, de, dv, df, ok, err := xkfPadDeltas(filepath.Join(out, "oxoskrnl.exe"))
+		if err != nil {
+			return err
+		}
+		if !ok || (dx == 0 && dd == 0 && de == 0 && dv == 0 && df == 0) {
+			break
+		}
+		xkbPad = (xkbPad + dx) & 0xFFF
+		dvdPad = (dvdPad + dd) & 0xFFF
+		exfPad = (exfPad + de) & 0xFFF
+		vdvPad = (vdvPad + dv) & 0xFFF
+		fatPad = (fatPad + df) & 0xFFF
+		padSrc := formatXkfPadAsm(xkbPad, dvdPad, exfPad, vdvPad, fatPad)
 		padS, padO := B+"/xkf_pad.S", B+"/xkf_pad.obj"
 		if err := os.WriteFile(filepath.Join(out, "xkf_pad.S"), []byte(padSrc), 0o644); err != nil {
 			return err
@@ -263,7 +276,10 @@ func buildKernel(cfg kernelConfig) error {
 		if _, err := runIn(b.kdir, CC, append(slices.Clone(asflags), "-c", padS, "-o", padO)...); err != nil {
 			return err
 		}
-		objs = append(objs, padO)
+		if !hasPadObj {
+			objs = append(objs, padO)
+			hasPadObj = true
+		}
 		if err := link(objs); err != nil {
 			return err
 		}
@@ -303,14 +319,14 @@ func buildKernel(cfg kernelConfig) error {
 	return nil
 }
 
-func xkfPadAsm(exePath string) (string, error) {
+func xkfPadDeltas(exePath string) (dx, dd, de, dv, df uint32, ok bool, err error) {
 	d, err := os.ReadFile(exePath)
 	if err != nil {
-		return "", err
+		return 0, 0, 0, 0, 0, false, err
 	}
 	p, err := parsePE(exePath, d)
 	if err != nil {
-		return "", err
+		return 0, 0, 0, 0, 0, false, err
 	}
 	var xkb, dvd, exf, vdv, fat *peSection
 	for i := range p.sections {
@@ -328,11 +344,33 @@ func xkfPadAsm(exePath string) (string, error) {
 		}
 	}
 	if xkb == nil || dvd == nil || exf == nil || vdv == nil || fat == nil {
-		return "", nil
+		return 0, 0, 0, 0, 0, false, nil
 	}
 	pad := func(v uint32) uint32 { return (0x1000 - (v & 0xFFF)) & 0xFFF }
-	return fmt.Sprintf(".section .xkb$z,\"xr\"\n.space %d\n.section .xkf_dr$y,\"r\"\n.space %d\n.section .xkf_er$y,\"r\"\n.space %d\n.section .xkf_vr$y,\"r\"\n.space %d\n.section .xkf_fr$y,\"r\"\n.space %d\n",
-		pad(xkb.va+xkb.vsize), pad(dvd.vsize), pad(exf.vsize), pad(vdv.vsize), pad(fat.vsize)), nil
+	// Use dvd.va directly (actual aligned start of .xkf_dvd after .xkb + /ALIGN:0x20)
+	// so any 0x20 rounding between .xkb end and .xkf_dvd start converges in <= 2 passes.
+	return pad(dvd.va), pad(dvd.vsize), pad(exf.vsize), pad(vdv.vsize), pad(fat.vsize), true, nil
+}
+
+func formatXkfPadAsm(xkbPad, dvdPad, exfPad, vdvPad, fatPad uint32) string {
+	var sb strings.Builder
+	if xkbPad > 0 {
+		fmt.Fprintf(&sb, ".section .xkb$z,\"xr\"\n.space %d\n", xkbPad)
+	}
+	for _, s := range []struct {
+		sec string
+		n   uint32
+	}{
+		{".xkf_dr$y", dvdPad},
+		{".xkf_er$y", exfPad},
+		{".xkf_vr$y", vdvPad},
+		{".xkf_fr$y", fatPad},
+	} {
+		if s.n > 0 {
+			fmt.Fprintf(&sb, ".section %s,\"r\"\n.space %d\n", s.sec, s.n)
+		}
+	}
+	return sb.String()
 }
 
 func absAll(dir string, rel []string) []string {
