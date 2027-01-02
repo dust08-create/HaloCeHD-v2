@@ -1,16 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Debug serial port (spec/oxos_internal/03_debug_serial.md): an SMSC LPC47M15x-compatible SuperIO on the LPC bus (XboxDev serial-usb-adapter, Modxo, xemu's
-// lpc47m157), serial port 1 at 0x3F8, polled 16550: the driver, bytes out. Only in SERIAL=1 builds; the log that writes to it is diagnostics/serial_log.cpp.
+// lpc47m157), serial port 1 at 0x3F8, polled 16550: the driver, bytes out. Only in SERIAL=1 builds; the log that writes to it is diagnostics/serial_log.c.
 #include <arch/arch.h>
 #include <hardware/chipset/serial.h>
 #include <runtime/runtime.h>
 
-namespace xk::hardware::chipset {
-
 #if XK_DEBUG_SERIAL
-constexpr USHORT SIO_INDEX = 0x2E, SIO_DATA = 0x2F, COM1 = 0x3F8;
-constexpr USHORT UART_THR = COM1, UART_DLL = COM1, UART_IER = COM1 + 1, UART_DLM = COM1 + 1, UART_FCR = COM1 + 2, UART_LCR = COM1 + 3, UART_MCR = COM1 + 4,
-                 UART_LSR = COM1 + 5;
-constexpr ULONG SERIAL_TIMEOUT = 200000; // LSR polls (about 1 us each on the LPC bus) before giving up on a byte
+#define SIO_INDEX ((USHORT)0x2E)
+#define SIO_DATA ((USHORT)0x2F)
+#define COM1 ((USHORT)0x3F8)
+#define UART_THR COM1
+#define UART_DLL COM1
+#define UART_IER ((USHORT)(COM1 + 1))
+#define UART_DLM ((USHORT)(COM1 + 1))
+#define UART_FCR ((USHORT)(COM1 + 2))
+#define UART_LCR ((USHORT)(COM1 + 3))
+#define UART_MCR ((USHORT)(COM1 + 4))
+#define UART_LSR ((USHORT)(COM1 + 5))
+#define SERIAL_TIMEOUT 200000U // LSR polls (about 1 us each on the LPC bus) before giving up on a byte
 
 volatile BOOLEAN SerialPresent; // a UART answered at set-up and has not timed out since
 
@@ -24,7 +31,7 @@ static UCHAR ReadSio(UCHAR Register) {
     return inb(SIO_DATA);
 }
 
-void InitSerial() {
+void InitSerial(void) {
     SerialPresent = FALSE;
     outb(SIO_INDEX, 0x55); // enter configuration mode
     if (ReadSio(0x26) != SIO_INDEX) {
@@ -32,8 +39,8 @@ void InitSerial() {
         return;
     }
     WriteSio(0x07, 4); // logical device: serial port 1
-    WriteSio(0x60, COM1 >> 8);
-    WriteSio(0x61, COM1 & 0xFF);
+    WriteSio(0x60, (UCHAR)(COM1 >> 8));
+    WriteSio(0x61, (UCHAR)(COM1 & 0xFF));
     WriteSio(0x70, 0); // no interrupt line: the port is polled, and IRQ 4 is the network card's (spec/oxos_internal/03 §2)
     WriteSio(0x30, 1);     // activate
     outb(SIO_INDEX, 0xAA); // leave configuration mode
@@ -50,7 +57,7 @@ void InitSerial() {
 
 static bool PutSerialByte(UCHAR c) {
     for (ULONG i = 0; i < SERIAL_TIMEOUT; i++) {
-        if (inb(UART_LSR) & 0x20) {
+        if (inb(UART_LSR) & 0x20u) {
             outb(UART_THR, c);
             return true;
         }
@@ -60,9 +67,9 @@ static bool PutSerialByte(UCHAR c) {
 }
 
 // Waits, interrupts enabled, until the UART takes a byte; false when it stopped (SerialPresent then false).
-static bool WaitForSerial() {
+static bool WaitForSerial(void) {
     for (ULONG i = 0; i < SERIAL_TIMEOUT; i++) {
-        if (inb(UART_LSR) & 0x20)
+        if (inb(UART_LSR) & 0x20u)
             return true;
     }
     SerialPresent = FALSE;
@@ -104,5 +111,3 @@ void WriteSerial(const char *Text, ULONG Length) {
 }
 
 #endif
-
-} // namespace xk::hardware::chipset

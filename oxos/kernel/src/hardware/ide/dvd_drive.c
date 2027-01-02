@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // IDE DVD drive (ATAPI, device 1): \Device\CdRom0, READ via bus-master DMA, packet IOCTLs (spec/stock/04 §3).
 #include <storage/storage.h>
 #include <diagnostics/diagnostics.h>
@@ -10,15 +11,15 @@
 #include <titles/titles.h>
 #include <core/core.h>
 
-namespace xk::hardware::ide {
-
 PDEVICE_OBJECT DvdDeviceObject;
 static LONGLONG DvdLength;      // media size in bytes (READ CAPACITY), 0 = unknown
 volatile UCHAR DvdLastSense[3]; // key, ASC, ASCQ of the last failed command
 
-constexpr ULONG IOCTL_CDROM_READ_TOC = 0x24000, IOCTL_CDROM_GET_DRIVE_GEOMETRY = 0x2404C, IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x4D014,
-                IOCTL_DVD_READ_STRUCTURE = 0x335140;
-constexpr NTSTATUS STATUS_NO_MEDIA_IN_DEVICE = (NTSTATUS)0xC0000013;
+#define IOCTL_CDROM_READ_TOC 0x24000U
+#define IOCTL_CDROM_GET_DRIVE_GEOMETRY 0x2404CU
+#define IOCTL_SCSI_PASS_THROUGH_DIRECT 0x4D014U
+#define IOCTL_DVD_READ_STRUCTURE 0x335140U
+#define STATUS_NO_MEDIA_IN_DEVICE ((NTSTATUS)0xC0000013)
 
 // --- Polled ATAPI packet command (PIO data phase). Called with the channel owned (StartIo) or at init.
 #pragma code_seg(".xkf_dvd$m")
@@ -26,10 +27,10 @@ constexpr NTSTATUS STATUS_NO_MEDIA_IN_DEVICE = (NTSTATUS)0xC0000013;
 
 // Sense mapping and retries (spec/stock/04c §1, as the reference's): UNIT ATTENTION (the disc changed) and NOT READY with ASC 04 (becoming ready) are retried,
 // the latter after 100 ms; a status is reported only once the retries are used.
-enum IDEX_RETRY { NoRetry, RetryNow, RetryLater };
+typedef enum _IDEX_RETRY { NoRetry, RetryNow, RetryLater } IDEX_RETRY;
 
-static IDEX_RETRY DvdSenseRetry() {
-    UCHAR key = DvdLastSense[0] & 0x0F, asc = DvdLastSense[1];
+static IDEX_RETRY DvdSenseRetry(void) {
+    UCHAR key = DvdLastSense[0] & 0x0Fu, asc = DvdLastSense[1];
     if (key == 6)
         return RetryNow;
     if (key == 2 && asc == 0x04)
@@ -37,8 +38,8 @@ static IDEX_RETRY DvdSenseRetry() {
     return NoRetry;
 }
 
-static NTSTATUS DvdMapSense() {
-    UCHAR key = DvdLastSense[0] & 0x0F, asc = DvdLastSense[1];
+static NTSTATUS DvdMapSense(void) {
+    UCHAR key = DvdLastSense[0] & 0x0Fu, asc = DvdLastSense[1];
     if (key == 2)
         return asc == 0x3A ? STATUS_NO_MEDIA_IN_DEVICE : STATUS_DEVICE_NOT_READY;
     if (key == 5)
@@ -58,15 +59,15 @@ static bool AtapiIssue(const UCHAR *cdb, bool dma, ULONG byteLimit) {
     if (!WaitForIdeStatus(IDE_STATUS_BSY | IDE_STATUS_DRQ, IDE_STATUS_DRQ, 2000000))
         return false;
     for (int i = 0; i < 6; i++)
-        outw(IDE_DATA, (USHORT)(cdb[2 * i] | (cdb[2 * i + 1] << 8)));
+        outw(IDE_DATA, (USHORT)(cdb[2 * i] | ((USHORT)cdb[2 * i + 1] << 8)));
     return true;
 }
 
 static NTSTATUS AtapiPio(const UCHAR *cdb, PUCHAR data, ULONG length, bool toDevice, ULONG *transferred);
 
-static void AtapiRequestSense() {
+static void AtapiRequestSense(void) {
     UCHAR cdb[12] = {0x03, 0, 0, 0, 18, 0};
-    UCHAR sense[18] = {};
+    UCHAR sense[18] = {0};
     ULONG got;
     DvdLastSense[0] = 0;
     DvdLastSense[1] = 0;
@@ -82,12 +83,12 @@ static NTSTATUS AtapiPioOnce(const UCHAR *cdb, PUCHAR data, ULONG length, bool t
     *transferred = 0;
     KIRQL old = KfRaiseIrql(IdexChannelObject.InterruptIrql);
     NTSTATUS status = STATUS_SUCCESS;
-    if (!AtapiIssue(cdb, false, length > 0xFFFE ? 0xFFFE : (length ? length : 2))) {
+    if (!AtapiIssue(cdb, false, length > 0xFFFEu ? 0xFFFEu : (length ? length : 2u))) {
         status = STATUS_IO_TIMEOUT;
     } else {
         // Bounded: a drive that keeps DRQ up (or reports a byte count of 0) must not hold the CPU here forever.
         for (ULONG phase = 0;; phase++) {
-            if (phase == 64 || *transferred > length + 0x10000) {
+            if (phase == 64 || *transferred > length + 0x10000u) {
                 XK_SERIAL("*** atapi: command %#x still requesting data after %lu phases, %lu bytes\n", cdb[0], phase,
                           *transferred);
                 status = STATUS_IO_DEVICE_ERROR;
@@ -103,14 +104,14 @@ static NTSTATUS AtapiPioOnce(const UCHAR *cdb, PUCHAR data, ULONG length, bool t
                     status = STATUS_IO_DEVICE_ERROR;
                 break;
             }
-            ULONG count = inb(IDE_LBA1) | (inb(IDE_LBA2) << 8);
+            ULONG count = (ULONG)inb(IDE_LBA1) | ((ULONG)inb(IDE_LBA2) << 8);
             if (!count) // DRQ without a byte count: not a data phase we can serve
                 count = 2;
             for (ULONG i = 0; i < count; i += 2) {
                 USHORT w = 0;
                 if (toDevice) {
                     if (*transferred + 1 < length)
-                        w = (USHORT)(data[*transferred] | (data[*transferred + 1] << 8));
+                        w = (USHORT)(data[*transferred] | ((USHORT)data[*transferred + 1] << 8));
                     outw(IDE_DATA, w);
                 } else {
                     w = inw(IDE_DATA);
@@ -144,13 +145,13 @@ static NTSTATUS AtapiPio(const UCHAR *cdb, PUCHAR data, ULONG length, bool toDev
     }
 }
 
-static NTSTATUS DvdReadCapacity() {
+static NTSTATUS DvdReadCapacity(void) {
     UCHAR cdb[12] = {0x25};
     UCHAR cap[8];
     ULONG got;
     NTSTATUS status = AtapiPio(cdb, cap, sizeof(cap), false, &got);
     if (NT_SUCCESS(status)) {
-        ULONG last = (cap[0] << 24) | (cap[1] << 16) | (cap[2] << 8) | cap[3];
+        ULONG last = ((ULONG)cap[0] << 24) | ((ULONG)cap[1] << 16) | ((ULONG)cap[2] << 8) | cap[3];
         DvdLength = ((LONGLONG)last + 1) << 11;
     } else {
         DvdLength = 0;
@@ -169,9 +170,9 @@ static NTSTATUS DvdComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
     return Status;
 }
 
-[[gnu::noinline]] static NTSTATUS DvdReadImpl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+__attribute__((noinline)) static NTSTATUS DvdReadImpl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     NTSTATUS served;
-    if (storage::ServeVirtualDvd(Irp, &served))
+    if (ServeVirtualDvd(Irp, &served))
         return served;
     if (DvdAbsentReason) // no drive: an empty tray
         return DvdComplete(Irp, STATUS_NO_MEDIA_IN_DEVICE, 0);
@@ -180,7 +181,7 @@ static NTSTATUS DvdComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
     LONGLONG offset = s->Parameters.Read.ByteOffset.QuadPart;
     PUCHAR buffer = (PUCHAR)Irp->UserBuffer + s->Parameters.Read.BufferOffset;
     // The media size is learnt by READ CAPACITY when the request is started.
-    if (((ULONG)buffer & 1) || (len & 0x7FF) || (offset & 0x7FF) || offset < 0 || Irp->SegmentArray)
+    if (((ULONG)buffer & 1u) || (len & 0x7FFu) || (offset & 0x7FF) || offset < 0 || Irp->SegmentArray)
         return DvdComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (!len)
         return DvdComplete(Irp, STATUS_SUCCESS, 0);
@@ -192,12 +193,12 @@ static NTSTATUS DvdComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
     return STATUS_PENDING;
 }
 
-static NTSTATUS DvdAuthenticate();
+static NTSTATUS DvdAuthenticate(void);
 static NTSTATUS DvdControlWithoutDrive(PIRP Irp);
 
-[[gnu::noinline]] static NTSTATUS DvdDeviceControlImpl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+__attribute__((noinline)) static NTSTATUS DvdDeviceControlImpl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     NTSTATUS served;
-    if (storage::ServeVirtualDvd(Irp, &served))
+    if (ServeVirtualDvd(Irp, &served))
         return served;
     if (DvdAbsentReason) // no drive: an empty tray (HDD title still passes security check, upstream f3bf0eea)
         return DvdComplete(Irp, DvdControlWithoutDrive(Irp), 0);
@@ -219,8 +220,10 @@ static NTSTATUS DvdControlWithoutDrive(PIRP Irp);
 
 // A request the drive stopped answering (STATUS_IO_TIMEOUT) is not ended: the drive gets a DEVICE RESET and the request runs again once it is back.
 static void DvdFinish(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
-    if (Status == STATUS_IO_TIMEOUT && Irp == IdexChannelObject.CurrentIrp)
-        return StartIdeReset(true);
+    if (Status == STATUS_IO_TIMEOUT && Irp == IdexChannelObject.CurrentIrp) {
+        StartIdeReset(true);
+        return;
+    }
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = NT_SUCCESS(Status) ? Information : 0;
     IofCompleteRequest(Irp, 1);
@@ -229,7 +232,7 @@ static void DvdFinish(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
 
 // SCSI_PASS_THROUGH_DIRECT (Xbox layout): {Length, ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn, DataTransferLength, TimeOutValue,
 // DataBuffer, SenseInfoOffset, Cdb[16]}.
-struct SCSI_PASS_THROUGH_DIRECT_ {
+typedef struct _SCSI_PASS_THROUGH_DIRECT_ {
     USHORT Length;
     UCHAR ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn;
     UCHAR Pad[3];
@@ -238,7 +241,7 @@ struct SCSI_PASS_THROUGH_DIRECT_ {
     PVOID DataBuffer;
     ULONG SenseInfoOffset;
     UCHAR Cdb[16];
-};
+} SCSI_PASS_THROUGH_DIRECT_;
 
 // --- Xbox drive security for titles (spec/stock/04 §3a). Titles built with later XDKs check the disc themselves:
 // MODE SENSE page 0x3E must report an authenticated Xbox disc, and the security sector's timestamp (+0x4AB, against the certificate's), SHA-1 (+0x4CF) and RSA
@@ -247,14 +250,14 @@ struct SCSI_PASS_THROUGH_DIRECT_ {
 //   digest in place of Microsoft's signature, which this kernel cannot check.
 // - A drive without the Xbox security commands (emulators: xemu rejects page 0x3E and answers the security read with the ordinary physical-format block) gets
 //   them emulated: an authenticated page, and a security sector built for the running title.
-constexpr ULONG SECURITY_SECTOR_SIZE = 0x664;
+#define SECURITY_SECTOR_SIZE 0x664U
 static UCHAR DvdSecurityMode; // 0 = not probed yet, 1 = the drive implements page 0x3E, 2 = emulated
 
 static bool DvdIsSecurityRead(const UCHAR *cdb) {
     return cdb[0] == 0xAD && cdb[2] == 0xFF && cdb[3] == 0x02 && cdb[4] == 0xFD && cdb[5] == 0xFF && cdb[6] == 0xFE;
 }
 
-static bool DvdEmulatingSecurity() {
+static bool DvdEmulatingSecurity(void) {
     if (!DvdSecurityMode) {
         static const UCHAR sense[12] = {0x5A, 0, 0x3E, 0, 0, 0, 0, 0, 0x1C};
         UCHAR page[28];
@@ -288,9 +291,9 @@ static void DvdSignSecuritySector(PUCHAR sector) {
 static void DvdBuildSecuritySector(PUCHAR sector) {
     memset(sector, 0, SECURITY_SECTOR_SIZE);
     sector[4] = 1; // the disc's id byte, as in the emulated mode page (byte 13)
-    auto header = (PUCHAR)0x10000; // the running XBE's header; not mapped while no title is loaded
-    if (MmIsAddressValid(header + 0x118) && *(ULONG *)header == 0x48454258 /*XBEH*/) {
-        auto cert = *(PUCHAR *)(header + 0x118);
+    PUCHAR header = (PUCHAR)0x10000u; // the running XBE's header; not mapped while no title is loaded
+    if (MmIsAddressValid(header + 0x118) && *(ULONG *)header == 0x48454258u /*XBEH*/) {
+        PUCHAR cert = *(PUCHAR *)(header + 0x118);
         if (MmIsAddressValid(cert) && MmIsAddressValid(cert + 7))
             memcpy(sector + 0x4AB, cert + 4, 4);
     }
@@ -304,8 +307,8 @@ static void DvdBuildSecuritySector(PUCHAR sector) {
 
 // The Xbox security commands (spec/stock/04 §3a); disc images (storage/virtual_disc.cpp) answer the same set.
 bool IsDvdSecurityCommand(const UCHAR *cdb, const UCHAR *data, ULONG length) {
-    return (cdb[0] == 0x5A && (cdb[2] & 0x3F) == 0x3E) ||                       // MODE SENSE, page 0x3E
-           (cdb[0] == 0x55 && data && length >= 9 && (data[8] & 0x3F) == 0x3E) || // MODE SELECT (a challenge)
+    return (cdb[0] == 0x5A && (cdb[2] & 0x3Fu) == 0x3Eu) ||                       // MODE SENSE, page 0x3E
+           (cdb[0] == 0x55 && data && length >= 9 && (data[8] & 0x3Fu) == 0x3Eu) || // MODE SELECT (a challenge)
            DvdIsSecurityRead(cdb);
 }
 
@@ -346,18 +349,19 @@ static bool DvdEmulateSecurity(const UCHAR *cdb, PUCHAR data, ULONG length, NTST
     return true;
 }
 
-constexpr NTSTATUS STATUS_TOO_MANY_SECRETS = (NTSTATUS)0xC0000156, STATUS_UNRECOGNIZED_MEDIA_ = (NTSTATUS)0xC0000014;
+#define STATUS_TOO_MANY_SECRETS ((NTSTATUS)0xC0000156)
+#define STATUS_UNRECOGNIZED_MEDIA_ ((NTSTATUS)0xC0000014)
 
 // A title started from the hard disk may still check for its disc (upstream f3bf0eea).
 static void DvdAnswerWithoutDisc(const UCHAR *cdb, PUCHAR data, ULONG length, NTSTATUS *status, ULONG *got) {
-    if ((*status == STATUS_NO_MEDIA_IN_DEVICE || *status == STATUS_UNRECOGNIZED_MEDIA_) && titles::TitleOnHardDisk &&
+    if ((*status == STATUS_NO_MEDIA_IN_DEVICE || *status == STATUS_UNRECOGNIZED_MEDIA_) && TitleOnHardDisk &&
         IsDvdSecurityCommand(cdb, data, length))
         EmulatedDvdSecurityReply(cdb, data, length, status, got);
 }
 
 static NTSTATUS DvdControlWithoutDrive(PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
-    auto p = (SCSI_PASS_THROUGH_DIRECT_ *)s->Parameters.DeviceIoControl.InputBuffer;
+    SCSI_PASS_THROUGH_DIRECT_ *p = (SCSI_PASS_THROUGH_DIRECT_ *)s->Parameters.DeviceIoControl.InputBuffer;
     NTSTATUS status = STATUS_NO_MEDIA_IN_DEVICE;
     ULONG got = 0;
     if (s->Parameters.DeviceIoControl.IoControlCode == IOCTL_SCSI_PASS_THROUGH_DIRECT && s->Parameters.DeviceIoControl.InputBufferLength >= sizeof(*p))
@@ -368,12 +372,12 @@ static NTSTATUS DvdControlWithoutDrive(PIRP Irp) {
 static void DvdControl(PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     ULONG outLen = s->Parameters.DeviceIoControl.OutputBufferLength;
-    UCHAR cdb[12] = {};
+    UCHAR cdb[12] = {0};
     ULONG got = 0;
     NTSTATUS status;
     switch (s->Parameters.DeviceIoControl.IoControlCode) {
     case IOCTL_CDROM_CHECK_VERIFY: // TEST UNIT READY
-        status = AtapiPio(cdb, nullptr, 0, false, &got);
+        status = AtapiPio(cdb, NULL, 0, false, &got);
         if (NT_SUCCESS(status))
             DvdReadCapacity();
         DvdFinish(Irp, status, 0);
@@ -386,7 +390,7 @@ static void DvdControl(PIRP Irp) {
         cdb[0] = 0x25; // as DvdReadCapacity sends it (for the log)
         status = DvdReadCapacity();
         if (NT_SUCCESS(status)) {
-            auto g = (PDISK_GEOMETRY)Irp->UserBuffer;
+            PDISK_GEOMETRY g = (PDISK_GEOMETRY)Irp->UserBuffer;
             g->Cylinders.QuadPart = DvdLength >> 11;
             g->MediaType = 11; // RemovableMedia
             g->TracksPerCylinder = 1;
@@ -414,7 +418,7 @@ static void DvdControl(PIRP Irp) {
         return;
     }
     case IOCTL_SCSI_PASS_THROUGH_DIRECT: {
-        auto p = (SCSI_PASS_THROUGH_DIRECT_ *)s->Parameters.DeviceIoControl.InputBuffer;
+        SCSI_PASS_THROUGH_DIRECT_ *p = (SCSI_PASS_THROUGH_DIRECT_ *)s->Parameters.DeviceIoControl.InputBuffer;
         if (s->Parameters.DeviceIoControl.InputBufferLength < sizeof(*p)) {
             DvdFinish(Irp, STATUS_INVALID_PARAMETER, 0);
             return;
@@ -426,7 +430,7 @@ static void DvdControl(PIRP Irp) {
                               p->DataIn == 0 /*SCSI_IOCTL_DATA_OUT*/, &got);
             DvdAnswerWithoutDisc(cdb, (PUCHAR)p->DataBuffer, p->DataTransferLength, &status, &got);
         }
-        if (NT_SUCCESS(status) && got >= 0x4E3 + 256 && DvdIsSecurityRead(cdb))
+        if (NT_SUCCESS(status) && got >= 0x4E3u + 256u && DvdIsSecurityRead(cdb))
             DvdSignSecuritySector((PUCHAR)p->DataBuffer);
         p->ScsiStatus = NT_SUCCESS(status) ? 0 : 2; // CHECK CONDITION
         p->DataTransferLength = got;
@@ -445,14 +449,14 @@ volatile ULONG DvdAuthStage, DvdAuthStatus; // diagnostics: how far the last aut
 volatile UCHAR DvdAuthPage[28];             // diagnostics: the drive's security page it read
 
 static NTSTATUS DvdPassThrough(const UCHAR *cdb, PVOID data, ULONG length, bool dataIn) {
-    SCSI_PASS_THROUGH_DIRECT_ p = {};
+    SCSI_PASS_THROUGH_DIRECT_ p = {0};
     p.Length = sizeof(p);
     p.CdbLength = 12;
-    p.DataIn = dataIn;
+    p.DataIn = dataIn ? 1 : 0;
     p.DataTransferLength = length;
     p.DataBuffer = data;
     memcpy(p.Cdb, cdb, 12);
-    return IoSynchronousDeviceIoControlRequest(IOCTL_SCSI_PASS_THROUGH_DIRECT, DvdDeviceObject, &p, sizeof(p), nullptr, 0, nullptr, FALSE);
+    return IoSynchronousDeviceIoControlRequest(IOCTL_SCSI_PASS_THROUGH_DIRECT, DvdDeviceObject, &p, sizeof(p), NULL, 0, NULL, FALSE);
 }
 
 // MODE SENSE(10), the 28-byte security page; byte 11 must be 1.
@@ -467,13 +471,13 @@ static NTSTATUS DvdSecurityPage(PUCHAR page) {
 
 // One challenge: MODE SELECT the page with the challenge, MODE SENSE it back, compare the response.
 static NTSTATUS DvdChallenge(const UCHAR *sector, const UCHAR *entry, bool first, bool last) {
-    UCHAR page[28] = {};
+    UCHAR page[28] = {0};
     page[1] = 0x1A;
     page[8] = 0x3E;
     page[9] = 0x12;
-    page[10] = last;
+    page[10] = last ? 1 : 0;
     page[11] = 1;
-    page[12] = !first;
+    page[12] = first ? 0 : 1;
     page[13] = sector[4];
     page[14] = 1;
     page[15] = entry[1];
@@ -489,9 +493,9 @@ static NTSTATUS DvdChallenge(const UCHAR *sector, const UCHAR *entry, bool first
     return status;
 }
 
-static NTSTATUS DvdAuthenticate() {
+static NTSTATUS DvdAuthenticate(void) {
     DvdAuthStage = 1;
-    if (titles::TitleDiscAuthenticated)
+    if (TitleDiscAuthenticated)
         return STATUS_SUCCESS;
     UCHAR page[28];
     NTSTATUS status = DvdSecurityPage(page);
@@ -499,17 +503,17 @@ static NTSTATUS DvdAuthenticate() {
         status = STATUS_UNRECOGNIZED_MEDIA_;
     for (int i = 0; i < 28; i++)
         DvdAuthPage[i] = page[i];
-    DvdAuthStatus = status;
+    DvdAuthStatus = (ULONG)status;
     if (!NT_SUCCESS(status))
         return status;
     DvdAuthStage = 2;
-    auto sector = (PUCHAR)ExAllocatePoolWithTag(SECURITY_SECTOR_SIZE + 0x28, 'ScdI');
+    PUCHAR sector = (PUCHAR)ExAllocatePoolWithTag(SECURITY_SECTOR_SIZE + 0x28u, 'ScdI');
     if (!sector)
         return STATUS_INSUFFICIENT_RESOURCES;
     static const UCHAR read[12] = {0xAD, 0, 0xFF, 0x02, 0xFD, 0xFF, 0xFE, 0, 0x06, 0x64, 0, 0xC0};
     memset(sector, 0, SECURITY_SECTOR_SIZE);
     status = DvdPassThrough(read, sector, SECURITY_SECTOR_SIZE, true);
-    DvdAuthStatus = status;
+    DvdAuthStatus = (ULONG)status;
     if (NT_SUCCESS(status)) {
         DvdAuthStage = 3;
         status = STATUS_TOO_MANY_SECRETS;
@@ -526,9 +530,9 @@ static NTSTATUS DvdAuthenticate() {
             XcRC4Key(rc4, 7, digest);
             XcRC4Crypt(rc4, 0xFD, sector + 0x306);
             ULONG count = sector[0x305];
-            DvdAuthStage = 4 | sector[0x304] << 8 | count << 16;
+            DvdAuthStage = 4u | ((ULONG)sector[0x304] << 8) | (count << 16);
             if (sector[0x304] == 1 && count && count < 0x18) {
-                ULONG start = KeQueryPerformanceCounter().LowPart % count, i = start, lastValid = 0xFFFFFFFF;
+                ULONG start = KeQueryPerformanceCounter().LowPart % count, i = start, lastValid = 0xFFFFFFFFu;
                 bool first = true;
                 status = STATUS_SUCCESS;
                 do {
@@ -542,15 +546,15 @@ static NTSTATUS DvdAuthenticate() {
                     }
                     i = i + 1 == count ? 0 : i + 1;
                 } while (i != start);
-                if (NT_SUCCESS(status) && lastValid != 0xFFFFFFFF)
+                if (NT_SUCCESS(status) && lastValid != 0xFFFFFFFFu)
                     status = DvdChallenge(sector, sector + 0x306 + lastValid * 11, false, true);
                 else if (NT_SUCCESS(status))
                     status = STATUS_TOO_MANY_SECRETS;
-                DvdAuthStatus = status;
+                DvdAuthStatus = (ULONG)status;
                 if (NT_SUCCESS(status)) {
                     DvdAuthStage = 5;
-                    titles::TitleDiscAuthenticated = 1;
-                    titles::DiscTitleId = *(ULONG *)(sector + 0x4AB);
+                    TitleDiscAuthenticated = 1;
+                    DiscTitleId = *(ULONG *)(sector + 0x4AB);
                 }
             }
         }
@@ -562,7 +566,7 @@ static NTSTATUS DvdAuthenticate() {
 // READ(10) of up to 128 KB through the bus master.
 static void DvdStartTransfer(PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
-    ULONG chunk = s->Parameters.Read.Length < 0x20000 ? s->Parameters.Read.Length : 0x20000;
+    ULONG chunk = s->Parameters.Read.Length < 0x20000u ? s->Parameters.Read.Length : 0x20000u;
     ULONG lba = s->Parameters.Read.ByteOffset.LowPart, blocks = chunk >> 11;
     UCHAR cdb[12] = {0x28, 0, (UCHAR)(lba >> 24), (UCHAR)(lba >> 16), (UCHAR)(lba >> 8), (UCHAR)lba, 0, (UCHAR)(blocks >> 8), (UCHAR)blocks};
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
@@ -581,19 +585,23 @@ static void DvdStartTransfer(PIRP Irp) {
 // A read retried 100 ms later (the drive was becoming ready).
 static KTIMER DvdRetryTimer;
 static KDPC DvdRetryDpc;
-static void NTAPI DvdRetryRoutine(PKDPC, PVOID, PVOID, PVOID) {
+static void NTAPI DvdRetryRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
+    (void)Dpc;
+    (void)DeferredContext;
+    (void)SystemArgument1;
+    (void)SystemArgument2;
     if (IdexChannelObject.CurrentIrp)
         DvdStartTransfer(IdexChannelObject.CurrentIrp);
 }
 
-static void NTAPI DvdFinishIo() {
+static void NTAPI DvdFinishIo(void) {
     PIDE_CHANNEL_OBJECT ch = &IdexChannelObject;
     PIRP irp = ch->CurrentIrp;
     if (!irp)
         return;
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(irp);
     UCHAR bm, ata = IdeCompletionStatus(&bm);
-    if ((ata & IDE_STATUS_ERR) || (bm & 2)) {
+    if ((ata & IDE_STATUS_ERR) || (bm & 2u)) {
         AtapiRequestSense();
         NTSTATUS status = DvdMapSense();
         IDEX_RETRY retry = DvdSenseRetry();
@@ -610,7 +618,7 @@ static void NTAPI DvdFinishIo() {
         DvdFinish(irp, status, 0);
         return;
     }
-    ULONG chunk = s->Parameters.Read.Length < 0x20000 ? s->Parameters.Read.Length : 0x20000;
+    ULONG chunk = s->Parameters.Read.Length < 0x20000u ? s->Parameters.Read.Length : 0x20000u;
     s->Parameters.Read.Length -= chunk;
     if (s->Parameters.Read.Length) {
         s->Parameters.Read.CacheBuffer = (PUCHAR)s->Parameters.Read.CacheBuffer + chunk;
@@ -622,11 +630,12 @@ static void NTAPI DvdFinishIo() {
     DvdFinish(irp, STATUS_SUCCESS, irp->IoStatus.Information);
 }
 
-static void NTAPI DvdTimeout() {
+static void NTAPI DvdTimeout(void) {
     StartIdeReset(true);
 }
 
-[[gnu::noinline]] static void DvdStartIoImpl(PDEVICE_OBJECT, PIRP Irp) {
+__attribute__((noinline)) static void DvdStartIoImpl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    (void)DeviceObject;
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     if (s->MajorFunction != IRP_MJ_READ) {
         DvdControl(Irp);
@@ -668,11 +677,11 @@ static int DvdWaitForStatus(UCHAR mask, UCHAR value, ULONG timeoutUs) {
     return (inb(IDE_ALT_STATUS) & mask) == value ? 1 : 0;
 }
 
-static ULONG DvdIdentify() {
-    static const UCHAR modes[] = {0x0C, 0x42};
-    for (UCHAR mode : modes) {
+static ULONG DvdIdentify(void) {
+    static const UCHAR modes[2] = {0x0C, 0x42};
+    for (ULONG i = 0; i < 2; i++) {
         outb(IDE_FEATURES, 0x03);
-        outb(IDE_COUNT, mode);
+        outb(IDE_COUNT, modes[i]);
         outb(IDE_COMMAND, 0xEF);
         KeStallExecutionProcessor(1);
         if (!WaitForIdeStatus(IDE_STATUS_BSY, 0, 5000000) || (inb(IDE_ALT_STATUS) & IDE_STATUS_ERR))
@@ -692,10 +701,14 @@ static ULONG DvdIdentify() {
 }
 
 // ATAPI DEVICE RESET (0x08) of device 1, then wait (bounded) until it is no longer busy.
-static void DvdReset() {
+static void DvdReset(void) {
     outb(IDE_COMMAND, 0x08);
     KeStallExecutionProcessor(10);
     WaitForIdeStatus(IDE_STATUS_BSY, 0, 5000000);
+}
+
+static ULONG DvdElapsedMs(ULONGLONG start) {
+    return (ULONG)((KeQueryInterruptTime() - start) / 10000);
 }
 
 // Bring the drive up (device 1): 0 = ready, else the step that found no drive (1 select, 2 busy, 3 transfer mode, 4 IDENTIFY PACKET). Called at the channel's
@@ -703,26 +716,25 @@ static void DvdReset() {
 // reference's busy wait). Waits for device 1 to be ready for its first command: 0, or why there is no drive (1 nothing on the bus, 2 still busy after 30 s).
 // Runs at the caller's IRQL (OXOS: the reference waits raised), so the boot splash keeps running while a drive starts up; it only reads the alternate
 // status. Its limits follow the clock, as other threads take the processor meanwhile.
-static ULONG DvdWaitReady() {
+static ULONG DvdWaitReady(void) {
     outb(IDE_DRIVE, 0xB0);
     KeStallExecutionProcessor(1);
     UCHAR st = inb(IDE_ALT_STATUS);
     if (st == 0xFF || st == 0x7F) // nothing drives the bus for device 1 (floating, or only the host's pull-down on DD7)
         return 1;
     const ULONGLONG start = KeQueryInterruptTime();
-    auto elapsedMs = [&] { return (ULONG)((KeQueryInterruptTime() - start) / 10000); };
     while (inb(IDE_ALT_STATUS) & IDE_STATUS_BSY) {
-        if (elapsedMs() >= 30000)
+        if (DvdElapsedMs(start) >= 30000)
             return 2;
         KeStallExecutionProcessor(10);
     }
     // A drive still starting up (a fast boot: the DVD drive spins up for seconds after power-on) reads back a status without DRDY, or a floating pattern (0x3F
     // / 0x7F / 0xFF): wait up to 10 s for it to be ready before the first command, instead of failing the transfer-mode command and taking the no-drive path.
-    for (const ULONG ready = elapsedMs(); elapsedMs() - ready < 10000;) {
+    for (const ULONG ready = DvdElapsedMs(start); DvdElapsedMs(start) - ready < 10000;) {
         UCHAR s = inb(IDE_ALT_STATUS);
         if (s == 0) // nothing answers (device 0 reads back 0 for an absent device 1)
             break;
-        if (s != 0x3F && s != 0x7F && s != 0xFF && !(s & IDE_STATUS_BSY) && (s & 0x40))
+        if (s != 0x3F && s != 0x7F && s != 0xFF && !(s & IDE_STATUS_BSY) && (s & 0x40u))
             break;
         KeStallExecutionProcessor(10000);
     }
@@ -730,7 +742,7 @@ static ULONG DvdWaitReady() {
 }
 
 // The drive's IDENTIFY, tried three times (at the IDE interrupt's IRQL): 0, or the step that failed.
-static ULONG DvdStart() {
+static ULONG DvdStart(void) {
     outb(IDE_DRIVE, 0xB0);
     KeStallExecutionProcessor(1);
     ULONG step = 0;
@@ -750,7 +762,7 @@ static ULONG DvdStart() {
 // A console without a DVD drive (OXOS deviation: the reference stops with fatal error 10, 11 or 12) still gets \Device\CdRom0, because every title's start-up
 // links D: to it, but the device acts as an empty drive: reads and drive commands fail with STATUS_NO_MEDIA_IN_DEVICE without touching the bus, so the
 // dashboard starts.
-[[gnu::noinline]] static void InitDvdDriveImpl() {
+__attribute__((noinline)) static void InitDvdDriveImpl(void) {
     ULONG reason = DvdWaitReady();
     KIRQL old = KfRaiseIrql(IdexChannelObject.InterruptIrql);
     DvdAbsentReason = reason ? reason : DvdStart();
@@ -765,7 +777,7 @@ static ULONG DvdStart() {
     KfLowerIrql(old);
     XK_SERIAL("dvd: %s (step %lu)\n", DvdAbsentReason ? "no drive" : "drive found", DvdAbsentReason);
     KeInitializeTimerEx(&DvdRetryTimer, NotificationTimer);
-    KeInitializeDpc(&DvdRetryDpc, DvdRetryRoutine, nullptr);
+    KeInitializeDpc(&DvdRetryDpc, DvdRetryRoutine, NULL);
     // Leave device 0 (the disk) selected and both devices out of a data phase.
     outb(IDE_DRIVE, 0xA0);
     KeStallExecutionProcessor(1);
@@ -783,24 +795,25 @@ static NTSTATUS DvdCompleteResident(PIRP Irp, NTSTATUS Status) {
     return Status;
 }
 
-static NTSTATUS NTAPI DvdCreateCloseResident(PDEVICE_OBJECT, PIRP Irp) {
+static NTSTATUS NTAPI DvdCreateCloseResident(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    (void)DeviceObject;
     return DvdCompleteResident(Irp, STATUS_SUCCESS);
 }
 
 static NTSTATUS NTAPI DvdRead(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
-    if (!memory::XkfHasDvd)
+    if (!XkfHasDvd)
         return DvdCompleteResident(Irp, STATUS_NO_MEDIA_IN_DEVICE);
     return DvdReadImpl(DeviceObject, Irp);
 }
 
 static NTSTATUS NTAPI DvdDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
-    if (!memory::XkfHasDvd)
+    if (!XkfHasDvd)
         return DvdCompleteResident(Irp, STATUS_NO_MEDIA_IN_DEVICE);
     return DvdDeviceControlImpl(DeviceObject, Irp);
 }
 
 static void NTAPI DvdStartIo(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
-    if (!memory::XkfHasDvd) {
+    if (!XkfHasDvd) {
         DvdCompleteResident(Irp, STATUS_NO_MEDIA_IN_DEVICE);
         StartNextIdePacket();
         return;
@@ -810,28 +823,26 @@ static void NTAPI DvdStartIo(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
 DRIVER_OBJECT DvdDriverObject = {
     DvdStartIo,
-    nullptr,
-    nullptr,
+    NULL,
+    NULL,
     {DvdCreateCloseResident, DvdCreateCloseResident, DvdRead, IoInvalidDeviceRequest, IoInvalidDeviceRequest, IoInvalidDeviceRequest, IoInvalidDeviceRequest,
      IoInvalidDeviceRequest, IoInvalidDeviceRequest, IoInvalidDeviceRequest, DvdDeviceControl, IoInvalidDeviceRequest, IoInvalidDeviceRequest,
      IoInvalidDeviceRequest}};
 
-void InitDvdDrive() {
-    if (memory::XkfHasDvd)
+void InitDvdDrive(void) {
+    if (XkfHasDvd)
         InitDvdDriveImpl();
     else
         DvdAbsentReason = 1; // .xkf_dvd reclaimed on earlier boot: act as empty tray without touching bus
 
     PDEVICE_OBJECT dev;
-    NTSTATUS created = io::CreateDevice(&DvdDriverObject, 0, "\\Device\\CdRom0", FILE_DEVICE_CD_ROM, &dev);
-    NTSTATUS linked = NT_SUCCESS(created) ? io::CreateLink("\\??\\CdRom0:", "\\Device\\CdRom0") : created;
+    NTSTATUS created = CreateDevice(&DvdDriverObject, 0, "\\Device\\CdRom0", FILE_DEVICE_CD_ROM, &dev);
+    NTSTATUS linked = NT_SUCCESS(created) ? CreateLink("\\??\\CdRom0:", "\\Device\\CdRom0") : created;
     if (!NT_SUCCESS(created) || !NT_SUCCESS(linked))
-        core::FatalErrorHalt(0x10E5F);
+        FatalErrorHalt(0x10E5F);
     dev->Flags |= 0x44;
     dev->AlignmentRequirement = 1;
     dev->SectorSize = 0x800;
     dev->Flags &= ~DO_DEVICE_INITIALIZING;
     DvdDeviceObject = dev;
 }
-
-} // namespace xk::hardware::ide

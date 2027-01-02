@@ -1,4 +1,4 @@
-// The pads' state while titles run (pad_reports.cpp, spec/oxos_internal/22 §9, spec/oxos_internal/34 §7.3): read from the USB host controllers' done lists
+// The pads' state while titles run (pad_reports.c, spec/oxos_internal/22 §9, spec/oxos_internal/34 §7.3): read from the USB host controllers' done lists
 // at their interrupts, before the title's own USB interrupt routine, for every title however it was built. Resident (unlike the rest of src/hardware/usb/,
 // which is boot-only).
 #pragma once
@@ -29,16 +29,15 @@ constexpr ULONG PAD_SLOTS = 4; // pads tracked at once (OXOS_PAD_STATE::Port)
 static inline bool DecodePadReport(const UCHAR *Report, OXOS_PAD_STATE &State) {
     return DecodePadReportPtr(Report, &State);
 }
-BOOLEAN GetPadState(ULONG Port, OXOS_PAD_STATE &State); // exported as oxos_pad_state
 extern "C" {
 #else
 #define PAD_SLOTS ((ULONG)4)
 static inline bool DecodePadReport(const UCHAR *Report, OXOS_PAD_STATE *State) {
     return DecodePadReportPtr(Report, State);
 }
-BOOLEAN GetPadState(ULONG Port, OXOS_PAD_STATE *State);
 #endif
 
+BOOLEAN GetPadState(ULONG Port, OXOS_PAD_STATE *State); // exported as oxos_pad_state
 void StartPadReports(void);
 void ReadPadReports(ULONG Irq);
 void AddPadReport(ULONG Buffer, const UCHAR *Report);
@@ -47,5 +46,8 @@ void CheckPadLastResort(void);
 
 #ifdef __cplusplus
 } // extern "C"
+static inline BOOLEAN GetPadState(ULONG Port, OXOS_PAD_STATE &State) {
+    return GetPadState(Port, &State);
+}
 } // namespace xk::hardware::usb
 #endif
