@@ -6,6 +6,12 @@
 //   - Zero credit inside each component's noise band (bandClamp).
 //   - Enforces >= 95.00% changed-branch coverage (MinBranchCovBps = 9500) fail-closed unless waived.
 //
+// Kernel (KernelBankKey = "kernel/bank"):
+//   - Covers oxos/ (and release src/recipe/kernel.tsv) changes only; zero cross-borrowing with hw/bank or tools/bank/*.
+//   - Performance term: mean of noise-clamped per-category speedup in bps (+1.00% = +100 pts, 50 bps floor or 2*MAD).
+//   - Size term: 4096 B = 100 pts (PtsPerKernelPage = 100), continuous on BaseKeptBytes - HeadKeptBytes with 0 B noise band.
+//   - Enforces >= 95.00% changed-branch coverage (MinBranchCovBps = 9500) fail-closed unless waived.
+//
 // PC tools (ToolBankPrefix + tool = "tools/bank/<tool>"):
 //   - Zero LOC metric: measures CPU time (ms) + peak memory inclusive of executable (PeakRSSKB + ExeKB)
 //     at equal 1 ms = 1 MB weighting, scored in basis points (100 bps = 1% = FeePts, MaxBankPts = 600).
@@ -21,13 +27,15 @@ import (
 
 const (
 	HWBankKey      = "hw/bank"
+	KernelBankKey  = "kernel/bank"
 	ToolBankPrefix = "tools/bank/"
 	Best           = "best/"
 
-	PtsPerMs   = 300
-	PtsPerMB   = 300
-	FeePts     = 100 // 1% issue-close fee
-	MaxBankPts = 600 // two full 1 ms / 1 MB steps = six fees
+	PtsPerMs         = 300
+	PtsPerMB         = 300
+	PtsPerKernelPage = 100 // 4096 B = 100 pts
+	FeePts           = 100 // 1% issue-close fee
+	MaxBankPts       = 600 // two full 1 ms / 1 MB steps = six fees
 
 	MaxReleaseRAMKB = 118 * 1024 // 120832 KB hard non-waivable cap
 
@@ -36,6 +44,8 @@ const (
 	DefaultHWStallBandUs = 100 // 0.10 ms
 	DefaultHWRAMBandKB   = 64
 	DefaultHWFrameBandUs = 500 // 0.50 ms stall guardrail
+
+	DefaultKernelPerfBandBps = 50 // 0.50% minimum noise floor
 
 	DefaultToolCPUBandMs = 5   // 5 ms minimum noise floor
 	DefaultToolMemBandKB = 512 // 512 KB minimum noise floor
@@ -312,4 +322,136 @@ func (r ToolBankResult) Line() string {
 		s += " (" + r.Reason + ")"
 	}
 	return s
+}
+
+// ----------------------------------------------------------------- kernel
+
+// KernelCategorySample is one measured kernel benchmark category, base vs head.
+// Positive DeltaBps means head is faster than base (e.g. +100 = 1.00% speedup).
+type KernelCategorySample struct {
+	Category string
+	DeltaBps int64
+	NoiseBps int64
+}
+
+// KernelBankInput is the isolated OXOS kernel judgement input.
+type KernelBankInput struct {
+	Categories      []KernelCategorySample
+	BaseKeptBytes   int64
+	HeadKeptBytes   int64
+	BankPts         int64 // current kernel/bank balance
+	BugIssue        bool  // fee = 0
+	Waived          bool  // owner kernel-waive (bootstrap only)
+	PerfBandBps     int64 // 0 = default DefaultKernelPerfBandBps
+	ChangedBranches int   // changed branches in diff
+	BranchCovBps    int   // 0..10000 (9500 = 95.00%)
+}
+
+// KernelBankResult is the isolated kernel/bank judgement.
+type KernelBankResult struct {
+	Key             string // "kernel/bank"
+	Verdict         string // PASS or FAIL
+	CategoryPts     []int64
+	PerfPts         int64
+	SizeDeltaBytes  int64 // BaseKeptBytes - HeadKeptBytes (positive = smaller)
+	SizePts         int64 // (SizeDeltaBytes * PtsPerKernelPage) / 4096
+	NetPts          int64 // PerfPts + SizePts
+	Fee             int64
+	BankDelta       int64
+	NewBank         int64
+	ShortfallPts    int64
+	BranchCovFailed bool
+	Reason          string
+}
+
+// CanonicalKernelCategories lists the exact 5 required unique kernel benchmark categories.
+var CanonicalKernelCategories = []string{
+	"alloc_mm",
+	"bulk_mem",
+	"hw_loader",
+	"sched_sync",
+	"storage_fs_cci",
+}
+
+// ValidateKernelCategories enforces that all 5 canonical kernel benchmark categories are present exactly once.
+func ValidateKernelCategories(cats []KernelCategorySample) error {
+	if len(cats) == 0 {
+		return fmt.Errorf("no kernel categories measured")
+	}
+	allowed := make(map[string]bool, len(CanonicalKernelCategories))
+	for _, c := range CanonicalKernelCategories {
+		allowed[c] = true
+	}
+	seen := make(map[string]bool, len(cats))
+	for _, cat := range cats {
+		if !allowed[cat.Category] {
+			return fmt.Errorf("unknown kernel category %q", cat.Category)
+		}
+		if seen[cat.Category] {
+			return fmt.Errorf("duplicate kernel category %q", cat.Category)
+		}
+		seen[cat.Category] = true
+	}
+	var missing []string
+	for _, req := range CanonicalKernelCategories {
+		if !seen[req] {
+			missing = append(missing, req)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("incomplete kernel categories: missing %s", strings.Join(missing, ","))
+	}
+	return nil
+}
+
+// JudgeKernelBank settles the isolated OXOS kernel exchange-rate bank.
+func JudgeKernelBank(in KernelBankInput) KernelBankResult {
+	r := KernelBankResult{Key: KernelBankKey, NewBank: in.BankPts}
+	if err := ValidateKernelCategories(in.Categories); err != nil && !in.Waived {
+		r.Verdict = "FAIL"
+		r.Fee = settleFee(in.BugIssue, in.Waived)
+		r.Reason = err.Error()
+		return r
+	}
+
+	perfBand := bankOr(in.PerfBandBps, DefaultKernelPerfBandBps)
+	if len(in.Categories) > 0 {
+		var sum int64
+		for _, cat := range in.Categories {
+			band := max(perfBand, 2*max(cat.NoiseBps, 0))
+			p := bandClamp(cat.DeltaBps, band)
+			r.CategoryPts = append(r.CategoryPts, p)
+			sum += p
+		}
+		r.PerfPts = sum / int64(len(in.Categories))
+	}
+
+	r.SizeDeltaBytes = in.BaseKeptBytes - in.HeadKeptBytes
+	r.SizePts = (r.SizeDeltaBytes * PtsPerKernelPage) / 4096
+	r.NetPts = r.PerfPts + r.SizePts
+
+	if in.ChangedBranches > 0 && in.BranchCovBps < MinBranchCovBps && !in.Waived {
+		r.BranchCovFailed = true
+		r.Reason = fmt.Sprintf("changed-branch coverage %.2f%% < 95.00%% (%d changed branches)",
+			float64(in.BranchCovBps)/100, in.ChangedBranches)
+	}
+
+	r.Verdict, r.Fee, r.BankDelta, r.ShortfallPts = settle(r.NetPts, in.BankPts, in.BugIssue, in.Waived, r.BranchCovFailed)
+	r.NewBank = in.BankPts + r.BankDelta
+	return r
+}
+
+// Line is a one-line human summary.
+func (r KernelBankResult) Line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s perf=%+dpts size=%+dB(%+dpts) net=%dpts fee=%d bank%+d->%d",
+		r.Verdict, KernelBankKey, r.PerfPts, r.SizeDeltaBytes, r.SizePts, r.NetPts, r.Fee, r.BankDelta, r.NewBank)
+	if r.ShortfallPts > 0 {
+		fmt.Fprintf(&b, " shortfall=%dpts (~%.2f%% or ~%dB)", r.ShortfallPts,
+			float64(r.ShortfallPts)/100, (r.ShortfallPts*4096+PtsPerKernelPage-1)/PtsPerKernelPage)
+	}
+	if r.Reason != "" {
+		fmt.Fprintf(&b, " (%s)", r.Reason)
+	}
+	return b.String()
 }

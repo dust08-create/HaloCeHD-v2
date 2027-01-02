@@ -289,12 +289,16 @@ static void __attribute__((unused)) rl_quiesce_hw(void)
 /* xl UDP 7721 link (hello/status/peek/poke/cpoke/reboot/bulk/queue/grab/streams). */
 #include "xl/xl.c"
 
+/* Dev-only kernel profiler / microbenchmark bridge (OXOS ordinals 453/454). */
+#include "kprof_dev.c"
+
 /* Core lifecycle overrides (replace weak stubs in src/core/entry.c). */
 void h7_dev_set_img_bytes(u32 n) { dv_img = n; }
 
 void h7_dev_boot(void)
 {
     rl_boot();
+    kprof_dev_boot();
 }
 
 void h7_dev_on_present(void)
@@ -304,6 +308,7 @@ void h7_dev_on_present(void)
     xl_tick();
     rl_ep_wd_tick(telem_presents);
     rl_service();
+    kprof_dev_tick();
     if (telem_presents == 180u) rl_wd_rb_mark_healthy();
     if (telem_reboot_req) {
         telem_reboot_req = 0u;

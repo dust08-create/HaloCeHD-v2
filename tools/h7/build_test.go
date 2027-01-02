@@ -98,20 +98,52 @@ func TestNormalizeCovFiles(t *testing.T) {
 
 func TestKernelPinSplit(t *testing.T) {
 	relSHA := strings.Repeat("a", 64)
+	ptSHA := strings.Repeat("c", 64)
 	devSHA := strings.Repeat("b", 64)
+
+	// Legacy 2-way pin: playtest falls back to dev pin.
 	tsv := "# key\tvalue\nsize\t222048\nsha256\t" + relSHA + "\ndev_size\t250720\ndev_sha256\t" + devSHA + "\n"
 	p, err := parseKernelPin(tsv)
 	if err != nil {
 		t.Fatalf("parseKernelPin: %v", err)
 	}
-	if !p.hasDevPin() || p.forFlavour("release").SHA != relSHA || p.forFlavour("playtest").SHA != devSHA || p.forFlavour("dev").SHA != devSHA {
-		t.Fatalf("split pin routing wrong: %+v", p)
+	if !p.hasDevPin() || p.hasPlaytestPin() || p.forFlavour("release").SHA != relSHA || p.forFlavour("playtest").SHA != devSHA || p.forFlavour("dev").SHA != devSHA {
+		t.Fatalf("2-way split pin routing wrong: %+v", p)
 	}
 	if defs := p.defines(); len(defs) != 9 || defs[0] != "KS_SIZE=222048" {
 		t.Fatalf("unexpected defines: %v", defs)
 	}
+
+	// 3-way split pin: release (-watchdog 0 -kprof 0), playtest (-watchdog 1 -kprof 0), dev (-watchdog 1 -kprof 1).
+	tsv3 := tsv + "playtest_size\t237568\nplaytest_sha256\t" + ptSHA + "\n"
+	p3, err := parseKernelPin(tsv3)
+	if err != nil {
+		t.Fatalf("parseKernelPin 3-way: %v", err)
+	}
+	if !p3.hasPlaytestPin() || !p3.hasDevPin() ||
+		p3.forFlavour("release").SHA != relSHA ||
+		p3.forFlavour("playtest").SHA != ptSHA || p3.forFlavour("playtest").Size != 237568 ||
+		p3.forFlavour("dev").SHA != devSHA || p3.forFlavour("dev").Size != 250720 {
+		t.Fatalf("3-way split pin routing wrong: %+v", p3)
+	}
+
 	if _, err := parseKernelPin("# key\tvalue\nsize\t222048\nsha256\t" + relSHA + "\ndev_size\t250720\n"); err == nil {
 		t.Fatal("mismatched dev_size without dev_sha256 must fail")
+	}
+	if _, err := parseKernelPin("# key\tvalue\nsize\t222048\nsha256\t" + relSHA + "\nplaytest_size\t237568\n"); err == nil {
+		t.Fatal("mismatched playtest_size without playtest_sha256 must fail")
+	}
+
+	// Map kprof/kbench zero-byte check for release and playtest.
+	cleanMap := " 0001:00000010       _KeTickCount 0000000080010010     core.obj\n"
+	if err := checkKernelMapKProf(cleanMap); err != nil {
+		t.Fatalf("clean map rejected: %v", err)
+	}
+	for _, sym := range []string{"_H720KProf", "_H720KBench", "_oxos_kprof", "_oxos_kbench", "_XkKBenchRun@8"} {
+		badMap := cleanMap + " 0001:00000020       " + sym + " 0000000080010020     kprof.obj\n"
+		if err := checkKernelMapKProf(badMap); err == nil || !strings.Contains(err.Error(), sym) {
+			t.Fatalf("leaked kprof symbol %s was not rejected: %v", sym, err)
+		}
 	}
 }
 

@@ -279,6 +279,45 @@ func hwScenesFromReceipt(r *hwReceipt) []ratchet.HWSceneSample {
 	return out
 }
 
+type kernelReceipt struct {
+	OK              bool                  `json:"ok"`
+	Mode            string                `json:"mode"`
+	BaseSHA         string                `json:"base_sha"`
+	HeadSHA         string                `json:"head_sha"`
+	BaseKeptBytes   int64                 `json:"base_kept_bytes"`
+	HeadKeptBytes   int64                 `json:"head_kept_bytes"`
+	Categories      []KernelCategoryStamp `json:"categories"`
+	ChangedBranches int                   `json:"changed_branches"`
+	HitBranches     int                   `json:"hit_branches"`
+	BranchCovBps    int                   `json:"branch_cov_bps"`
+}
+
+func kernelReceiptOK(r *kernelReceipt, base, head string) bool {
+	return r != nil && r.OK && S.EqualFold(r.Mode, "ab") &&
+		shaMatch(r.BaseSHA, base) && shaMatch(r.HeadSHA, head) &&
+		r.BaseKeptBytes > 0 && r.HeadKeptBytes > 0 &&
+		ratchet.ValidateKernelCategories(kernelCategoriesFromReceipt(r)) == nil
+}
+
+func kernelCategoriesFromReceipt(r *kernelReceipt) []ratchet.KernelCategorySample {
+	if r == nil {
+		return nil
+	}
+	var out []ratchet.KernelCategorySample
+	for _, c := range r.Categories {
+		if c.Category == "" {
+			continue
+		}
+		out = append(out, ratchet.KernelCategorySample{
+			Category: c.Category,
+			DeltaBps: c.DeltaBps,
+			NoiseBps: c.NoiseBps,
+		})
+	}
+	slices.SortFunc(out, func(a, b ratchet.KernelCategorySample) int { return S.Compare(a.Category, b.Category) })
+	return out
+}
+
 func hasWaiver(approvals []byte, prefix string) bool {
 	p := S.ToLower(prefix)
 	return slices.ContainsFunc(S.Split(normNL(string(approvals)), "\n"), func(l string) bool {
@@ -289,7 +328,38 @@ func hasWaiver(approvals []byte, prefix string) bool {
 
 func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string, error), repo, ticket, baseRef, headSHA string, rep *Report, bug bool) string {
 	vals, appr := readValues(), ownerApprovals(ctx, repo, ticket)
-	if rep.ReleaseChanged {
+	changedOut, err := runGit(repo, "diff", "--name-only", rep.MergeBase+".."+headSHA)
+	if err != nil {
+		return xsp("merge bank check failed closed: git diff: %v", err)
+	}
+	var srcOtherChanged, oxosChanged, kernelPinChanged bool
+	var tools []string
+	for _, l := range S.Split(normNL(changedOut), "\n") {
+		p := S.TrimSpace(S.ReplaceAll(l, "\\", "/"))
+		if p == "" {
+			continue
+		}
+		switch {
+		case p == kernelPinFile:
+			kernelPinChanged = true
+		case S.HasPrefix(p, "src/dev/") || S.HasPrefix(p, "src/playtest/"):
+			// Dev/playtest-only modules compile to 0 B in release and never trigger hw/bank.
+		case S.HasPrefix(p, "src/"):
+			srcOtherChanged = true
+		case S.HasPrefix(p, "oxos/"):
+			oxosChanged = true
+		case S.HasPrefix(p, "tools/") && S.HasSuffix(p, ".go") && !S.HasSuffix(p, "_test.go"):
+			if d := S.Split(p, "/"); len(d) >= 3 {
+				if wt := workloadTool(d[1]); wt != "" {
+					tools = append(tools, wt)
+				}
+			}
+		}
+	}
+	kernelChanged := oxosChanged || (kernelPinChanged && rep.ReleaseChanged)
+	hwChanged := rep.ReleaseChanged && (!kernelChanged || srcOtherChanged)
+
+	if hwChanged {
 		waived := hasWaiver(appr, "hw-waive")
 		r, path, err := readReceiptJSON[hwReceipt]("", headSHA)
 		if err != nil || !r.OK || !S.EqualFold(r.Mode, "ab") || !shaMatch(r.HeadSHA, headSHA) || !shaMatch(r.BaseSHA, rep.MergeBase) {
@@ -311,17 +381,36 @@ func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string
 			}
 		}
 	}
-	out, err := runGit(repo, "diff", "--name-only", rep.MergeBase+".."+headSHA, "--", "tools/")
-	if err != nil {
-		return xsp("tool bank check failed closed: git diff tools/: %v", err)
-	}
-	var tools []string
-	for _, l := range S.Split(normNL(out), "\n") {
-		if p := S.TrimSpace(l); S.HasSuffix(p, ".go") && !S.HasSuffix(p, "_test.go") {
-			if d := S.Split(p, "/"); len(d) >= 3 {
-				if wt := workloadTool(d[1]); wt != "" {
-					tools = append(tools, wt)
-				}
+	if kernelChanged {
+		waived := hasWaiver(appr, "kernel-waive")
+		r, path, err := readReceiptJSON[kernelReceipt]("kernel_ab_", headSHA)
+		if err != nil || !kernelReceiptOK(&r, rep.MergeBase, headSHA) {
+			if !waived {
+				return xsp("kernel changed: missing/stale xbx kbench AB receipt %s (%v)", path, err)
+			}
+		} else {
+			cats := kernelCategoriesFromReceipt(&r)
+			covBps := r.BranchCovBps
+			if r.ChangedBranches > 0 && covBps == 0 && r.HitBranches > 0 {
+				covBps = (r.HitBranches * 10000) / r.ChangedBranches
+			}
+			res := ratchet.JudgeKernelBank(ratchet.KernelBankInput{
+				Categories:      cats,
+				BaseKeptBytes:   r.BaseKeptBytes,
+				HeadKeptBytes:   r.HeadKeptBytes,
+				BankPts:         vals[ratchet.KernelBankKey],
+				BugIssue:        bug,
+				Waived:          waived,
+				ChangedBranches: r.ChangedBranches,
+				BranchCovBps:    covBps,
+			})
+			rep.KernelBank = &KernelBankStamp{
+				Result:        res,
+				HeadKeptBytes: r.HeadKeptBytes,
+				Categories:    r.Categories,
+			}
+			if res.Verdict != "PASS" {
+				return "kernel/bank FAIL: " + res.Line()
 			}
 		}
 	}
@@ -361,6 +450,17 @@ func settleBanks(rep *Report) error {
 				if m.n > 0 {
 					setMin(ratchet.Best+"hw/"+m.k+"/"+s.Scene, m.n)
 				}
+			}
+		}
+	}
+	if kb := rep.KernelBank; kb != nil && kb.Result.Verdict == "PASS" {
+		v[ratchet.KernelBankKey] = kb.Result.NewBank
+		if kb.HeadKeptBytes > 0 {
+			setMin(ratchet.Best+"kernel/kept_bytes", kb.HeadKeptBytes)
+		}
+		for _, c := range kb.Categories {
+			if c.Category != "" && c.HeadCyc > 0 {
+				setMin(ratchet.Best+"kernel/cat/"+c.Category, c.HeadCyc)
 			}
 		}
 	}

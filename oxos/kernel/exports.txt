@@ -409,3 +409,5 @@ ordinal  name                                 convention  arg_bytes  kind   kern
 450      oxos_h7rb                            -           -          data   H720H7Rb
 451      oxos_h7pk                            -           -          data   H720H7Pk
 452      oxos_thermal                         -           -          data   H720Thermal
+453      oxos_kprof                           -           -          data   H720KProf
+454      oxos_kbench                          cdecl       -          func   XkKBenchRun

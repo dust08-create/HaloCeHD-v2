@@ -63,6 +63,20 @@ type HWBankStamp struct {
 	Scenes []ratchet.HWSceneSample `json:"scenes,omitempty"`
 }
 
+type KernelCategoryStamp struct {
+	Category string `json:"category"`
+	BaseCyc  int64  `json:"base_cyc,omitempty"`
+	HeadCyc  int64  `json:"head_cyc,omitempty"`
+	DeltaBps int64  `json:"delta_bps"`
+	NoiseBps int64  `json:"noise_bps"`
+}
+
+type KernelBankStamp struct {
+	Result        ratchet.KernelBankResult `json:"result"`
+	HeadKeptBytes int64                    `json:"head_kept_bytes,omitempty"`
+	Categories    []KernelCategoryStamp    `json:"categories,omitempty"`
+}
+
 type Report struct {
 	Command        string                   `json:"command"`
 	Verdict        string                   `json:"verdict"`
@@ -76,6 +90,7 @@ type Report struct {
 	Head           string                   `json:"head,omitempty"`
 	ReleaseChanged bool                     `json:"release_changed,omitempty"`
 	HWBank         *HWBankStamp             `json:"hw_bank,omitempty"`
+	KernelBank     *KernelBankStamp         `json:"kernel_bank,omitempty"`
 	ToolBanks      []ratchet.ToolBankResult `json:"tool_banks,omitempty"`
 	Checks         []CheckResult            `json:"checks,omitempty"`
 }

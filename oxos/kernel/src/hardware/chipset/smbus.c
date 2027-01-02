@@ -5,6 +5,7 @@
 #include <hardware/ide/ide.h>
 #include <arch/arch.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 #include <core/core.h>
 #include <titles/titles.h>
 #include <filesystems/filesystems.h>
@@ -178,11 +179,13 @@ static NTSTATUS SMBusTransaction(UCHAR Address, UCHAR Command, ULONG Size, bool 
 }
 
 XBAPI NTSTATUS NTAPI HalReadSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN ReadWordValue, PULONG DataValue) {
+    KPROF_ENTER(KPROF_SLOT_SMBUS_READ);
     bool acquired = AcquireSMBus();
     ULONG v = 0;
     NTSTATUS status = SMBusTransaction(SlaveAddress, CommandCode, SMBusSize(SlaveAddress, ReadWordValue), true, &v);
     ReleaseSMBus(acquired);
     *DataValue = v;
+    KPROF_EXIT(KPROF_SLOT_SMBUS_READ);
     return status;
 }
 
@@ -765,16 +768,20 @@ static void NTAPI SmcDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemAr
 
 #if H720_PROBE1
 static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
+    KPROF_ENTER(KPROF_SLOT_THERMAL_DPC);
     (void)Dpc;
     (void)DeferredContext;
     (void)SystemArgument1;
     (void)SystemArgument2;
-    if (ShutdownPending || ConsoleStopping)
+    if (ShutdownPending || ConsoleStopping) {
+        KPROF_EXIT(KPROF_SLOT_THERMAL_DPC);
         return;
+    }
     if (!SMBusLockReady)
         AcquireSMBus();
     if (!SMBusLock.Header.SignalState) {
         H720Thermal.BusySkips++;
+        KPROF_EXIT(KPROF_SLOT_THERMAL_DPC);
         return;
     }
     KeResetEvent(&SMBusLock);
@@ -843,6 +850,7 @@ static void NTAPI ThermalDpcRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID Syst
     }
     b->Samples++;
     SignalEvent(&SMBusLock);
+    KPROF_EXIT(KPROF_SLOT_THERMAL_DPC);
 }
 
 #pragma code_seg(".xkb")

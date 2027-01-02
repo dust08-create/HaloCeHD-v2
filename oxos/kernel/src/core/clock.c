@@ -7,6 +7,7 @@
 #include <hardware/ide/disk_stats.h>
 #include <core/system_time.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 
 // Exported variables: outside any namespace, with the names titles import.
 volatile ULONG KeTickCount;
@@ -160,6 +161,7 @@ XBAPI void NTAPI KeQuerySystemTime(PLARGE_INTEGER CurrentTime) {
 static volatile ULONG KiPerfBaseLow, KiPerfHigh, PerfHigh2; // base (bit 31 + high part), written high2/low/high
 
 XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(void) {
+    KPROF_ENTER(KPROF_SLOT_QPC);
     ULONG high, low;
     do {
         high = KiPerfHigh;
@@ -170,6 +172,7 @@ XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(void) {
     value += (now ^ low) & 0x80000000; // bit 31 toggled since the last overflow event
     LARGE_INTEGER r;
     r.QuadPart = (LONGLONG)value;
+    KPROF_EXIT(KPROF_SLOT_QPC);
     return r;
 }
 

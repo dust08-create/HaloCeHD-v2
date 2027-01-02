@@ -239,6 +239,54 @@ func TestGenDef(t *testing.T) {
 	}
 }
 
+func TestGenDefKProfAndWatchdogGating(t *testing.T) {
+	dir := t.TempDir()
+	table := filepath.Join(dir, "exports.txt")
+	body := strings.Join([]string{
+		"ordinal name conv args kind symbol",
+		"1 _KeFoo@8 stdcall 8 func",
+		"448 oxos_wd - - data H720Watchdog",
+		"452 oxos_thermal - - data H720Thermal",
+		"453 oxos_kprof - - data H720KProf",
+		"454 oxos_kbench stdcall 8 func _XkKBench@8",
+	}, "\n") + "\n"
+	os.WriteFile(table, []byte(body), 0o644)
+	out := filepath.Join(dir, "k.def")
+
+	// Release (-watchdog 0 -kprof 0): strips 448 and 453..454, keeps 1 and 452.
+	if err := genDefWithFlags(table, out, "", nil, false, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(out)
+	s := string(got)
+	if strings.Contains(s, "@448") || strings.Contains(s, "@453") || strings.Contains(s, "@454") {
+		t.Fatalf("release def leaked watchdog/kprof ordinals:\n%s", s)
+	}
+	if !strings.Contains(s, "@1 NONAME") || !strings.Contains(s, "@452 NONAME DATA") {
+		t.Fatalf("release def missing core/thermal exports:\n%s", s)
+	}
+
+	// Playtest (-watchdog 1 -kprof 0): includes 448, strips 453..454.
+	if err := genDefWithFlags(table, out, "", nil, true, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = os.ReadFile(out)
+	s = string(got)
+	if !strings.Contains(s, "@448 NONAME DATA") || strings.Contains(s, "@453") || strings.Contains(s, "@454") {
+		t.Fatalf("playtest def wrong gating:\n%s", s)
+	}
+
+	// Dev (-watchdog 1 -kprof 1): includes 448, 453, 454.
+	if err := genDefWithFlags(table, out, "", nil, true, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = os.ReadFile(out)
+	s = string(got)
+	if !strings.Contains(s, "@448 NONAME DATA") || !strings.Contains(s, "H720KProf") || !strings.Contains(s, "@453 NONAME DATA") || !strings.Contains(s, "_XkKBench@8") || !strings.Contains(s, "@454 NONAME") {
+		t.Fatalf("dev def missing watchdog/kprof exports:\n%s", s)
+	}
+}
+
 func TestCheckCLibraryUse(t *testing.T) {
 	root := t.TempDir()
 	write := func(rel, text string) {

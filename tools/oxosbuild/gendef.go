@@ -23,12 +23,26 @@ func isWatchdogOrdinal(ord int) bool {
 	return false
 }
 
-func genDef(table, out, nm string, objects []string) error {
-	return genDefWithWatchdog(table, out, nm, objects, true)
+// isKProfOrdinal reports whether an export ordinal belongs exclusively to the dev kprof/kbench kernel (H720_KPROF=1).
+func isKProfOrdinal(ord int) bool {
+	switch ord {
+	case 453, 454:
+		return true
+	}
+	return false
 }
 
-// genDefWithWatchdog writes the NONAME ordinal .def file, omitting watchdog-only ordinals 448..451 when watchdog is false.
+func genDef(table, out, nm string, objects []string) error {
+	return genDefWithFlags(table, out, nm, objects, true, true)
+}
+
+// genDefWithWatchdog writes the NONAME ordinal .def file, omitting watchdog-only ordinals 448..451 when watchdog is false (and kprof 453..454).
 func genDefWithWatchdog(table, out, nm string, objects []string, watchdog bool) error {
+	return genDefWithFlags(table, out, nm, objects, watchdog, false)
+}
+
+// genDefWithFlags writes the NONAME ordinal .def file, gating ordinals 448..451 on watchdog and 453..454 on kprof.
+func genDefWithFlags(table, out, nm string, objects []string, watchdog, kprof bool) error {
 	text, err := os.ReadFile(table)
 	if err != nil {
 		return err
@@ -65,6 +79,9 @@ func genDefWithWatchdog(table, out, nm string, objects []string, watchdog bool) 
 			return fmt.Errorf("%s: ordinal %q", at, ordinal)
 		}
 		if !watchdog && isWatchdogOrdinal(ord) {
+			continue
+		}
+		if !kprof && isKProfOrdinal(ord) {
 			continue
 		}
 		if strings.Contains(symbol, "::") {

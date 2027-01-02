@@ -6,6 +6,7 @@
 #include <objects/objects.h>
 #include <hardware/chipset/chipset.h>
 #include <core/core.h>
+#include <diagnostics/kprof.h>
 
 // --- Interlocked (fastcall, uniprocessor but locked anyway)
 
@@ -171,15 +172,19 @@ XBAPI USHORT FASTCALL RtlUshortByteSwap(USHORT Source) {
 }
 
 XBAPI SIZE_T NTAPI RtlCompareMemory(const VOID *Source1, const VOID *Source2, SIZE_T Length) {
+    KPROF_ENTER(KPROF_SLOT_RTL_COMPARE_MEM);
     const UCHAR *a = (const UCHAR *)Source1, *b = (const UCHAR *)Source2;
     SIZE_T i = 0;
     for (; Length - i >= 4; i += 4) {
         ULONG difference = *(const ULONG *)(a + i) ^ *(const ULONG *)(b + i);
-        if (difference)
+        if (difference) {
+            KPROF_EXIT(KPROF_SLOT_RTL_COMPARE_MEM);
             return i + (SIZE_T)(__builtin_ctz(difference) / 8); // the lowest byte that differs is the first in memory
+        }
     }
     while (i < Length && a[i] == b[i])
         i++;
+    KPROF_EXIT(KPROF_SLOT_RTL_COMPARE_MEM);
     return i;
 }
 

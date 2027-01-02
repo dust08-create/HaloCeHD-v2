@@ -15,6 +15,7 @@
 #include <diagnostics/diagnostics.h>
 #endif
 #include <runtime/runtime.h>
+#include <diagnostics/kprof.h>
 
 typedef struct _POOL_HEADER {
     UCHAR PreviousSize; // units of the block in front in the same page; 0 at a page start
@@ -96,6 +97,7 @@ static ULONG FreePoolPages(PVOID va) {
 }
 
 XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
+    KPROF_ENTER(KPROF_SLOT_EX_ALLOC_POOL);
     if (NumberOfBytes > POOL_SMALL_LIMIT) {
         KIRQL old = KeRaiseIrqlToDpcLevel();
         PoolAllocateCalls++;
@@ -107,6 +109,7 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
             WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
 #endif
         KfLowerIrql(old);
+        KPROF_EXIT(KPROF_SLOT_EX_ALLOC_POOL);
         return p;
     }
 
@@ -123,6 +126,7 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
             h->PoolTag = Tag;
             body[0] = 0; // the S-list link
             __atomic_add_fetch(&PoolBlocks, 1, __ATOMIC_RELAXED);
+            KPROF_EXIT(KPROF_SLOT_EX_ALLOC_POOL);
             return body;
         }
     }
@@ -138,6 +142,7 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
                 WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
 #endif
                 KfLowerIrql(old);
+                KPROF_EXIT(KPROF_SLOT_EX_ALLOC_POOL);
                 return NULL;
             }
             PoolPages = PoolPages + 1;
@@ -185,6 +190,7 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
     body[0] = body[1] = 0; // the free-list links
     __atomic_add_fetch(&PoolBlocks, 1, __ATOMIC_RELAXED);
     KfLowerIrql(old);
+    KPROF_EXIT(KPROF_SLOT_EX_ALLOC_POOL);
     return body;
 }
 
@@ -193,11 +199,13 @@ XBAPI PVOID NTAPI ExAllocatePool(SIZE_T NumberOfBytes) {
 }
 
 XBAPI void NTAPI ExFreePool(PVOID P) {
+    KPROF_ENTER(KPROF_SLOT_EX_FREE_POOL);
     if (IsPageAligned(P)) {
         KIRQL old = KeRaiseIrqlToDpcLevel();
         PoolFreeCalls++;
         PoolLargePages = PoolLargePages - FreePoolPages(P);
         KfLowerIrql(old);
+        KPROF_EXIT(KPROF_SLOT_EX_FREE_POOL);
         return;
     }
     POOL_HEADER *h = (POOL_HEADER *)P - 1;
@@ -209,6 +217,7 @@ XBAPI void NTAPI ExFreePool(PVOID P) {
         POOL_LOOKASIDE *l = &PoolLookaside[h->BlockSize];
         if (l->List.Depth < l->MaximumDepth) {
             InterlockedPushEntrySList(&l->List, (PSINGLE_LIST_ENTRY)P); // stays PoolType 1: never merged while there
+            KPROF_EXIT(KPROF_SLOT_EX_FREE_POOL);
             return;
         }
     }
@@ -247,6 +256,7 @@ XBAPI void NTAPI ExFreePool(PVOID P) {
         }
     }
     KfLowerIrql(old);
+    KPROF_EXIT(KPROF_SLOT_EX_FREE_POOL);
 }
 
 XBAPI ULONG NTAPI ExQueryPoolBlockSize(PVOID PoolBlock) {

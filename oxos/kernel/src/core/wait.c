@@ -4,6 +4,7 @@
 #include <core/scheduler.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
+#include <diagnostics/kprof.h>
 
 #define Prcb (KiPcr.PrcbData)
 
@@ -227,20 +228,22 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
     KiTimeout timeout;
     KiTimeoutInit(&timeout, Timeout);
     for (;;) {
+        KPROF_ENTER(KPROF_SLOT_KE_WAIT_SINGLE);
         BeginWait(t);
         if (IsSignaledFor(o, t)) {
             WaitSatisfy(o, t);
-            return FinishWait(t, t->WaitStatus, false);
+            KPROF_RETURN(KPROF_SLOT_KE_WAIT_SINGLE, FinishWait(t, t->WaitStatus, false));
         }
         NTSTATUS s = CheckAlertable(t, WaitMode, Alertable);
         if (s)
-            return FinishWait(t, s, false);
+            KPROF_RETURN(KPROF_SLOT_KE_WAIT_SINGLE, FinishWait(t, s, false));
         PLARGE_INTEGER remaining = timeout.present ? KiTimeoutRemaining(&timeout) : NULL;
         if (remaining && remaining->QuadPart == 0)
-            return FinishWait(t, STATUS_TIMEOUT, false);
+            KPROF_RETURN(KPROF_SLOT_KE_WAIT_SINGLE, FinishWait(t, STATUS_TIMEOUT, false));
         // The boot thread is the idle thread until start-up ends and may not block (SwapThread): it polls instead. Every other thread has a higher priority, so
         // the one holding the object (the splash thread's SMBus or EEPROM lock during the drive set-up) runs meanwhile, once the IRQL is down.
         if (t == Prcb.IdleThread && t->WaitIrql < DISPATCH_LEVEL) {
+            KPROF_EXIT(KPROF_SLOT_KE_WAIT_SINGLE);
             KiUnlockDispatcherDatabase(t->WaitIrql);
             KeStallExecutionProcessor(10);
             continue;
@@ -254,8 +257,10 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
         wb.NextWaitBlock = &wb;
         t->WaitBlockList = &wb;
         if (remaining && !ArmWaitTimer(t, remaining, &wb))
-            return FinishWait(t, STATUS_TIMEOUT, false);
+            KPROF_RETURN(KPROF_SLOT_KE_WAIT_SINGLE, FinishWait(t, STATUS_TIMEOUT, false));
         InsertTailList(&o->WaitListHead, &wb.WaitListEntry);
+        // Exit kprof BEFORE BlockThread so wall-clock sleep and other threads' PMU events never corrupt KeWaitForSingleObj.
+        KPROF_EXIT(KPROF_SLOT_KE_WAIT_SINGLE);
         NTSTATUS status = BlockThread(t, WaitReason, WaitMode, Alertable);
         KfLowerIrql(t->WaitIrql);
         if (status != STATUS_KERNEL_APC)

@@ -271,3 +271,210 @@ func TestToolBankBranchCoverageGateAndValidation(t *testing.T) {
 		t.Fatalf("expected waived tool pass: %+v", w)
 	}
 }
+
+func allKernelCats(deltaBps, noiseBps int64) []KernelCategorySample {
+	out := make([]KernelCategorySample, len(CanonicalKernelCategories))
+	for i, c := range CanonicalKernelCategories {
+		out[i] = KernelCategorySample{Category: c, DeltaBps: deltaBps, NoiseBps: noiseBps}
+	}
+	return out
+}
+
+func TestKernelBankContinuousSizeMath(t *testing.T) {
+	// 4096 B saved = +100 pts (covers 100 pt fee exactly, 0 B noise band -> no 4 KB cliff).
+	cats := allKernelCats(0, 10)
+	r := JudgeKernelBank(KernelBankInput{
+		Categories:    cats,
+		BaseKeptBytes: 151552,
+		HeadKeptBytes: 147456, // -4096 B
+		BankPts:       0,
+	})
+	if r.Key != KernelBankKey || r.Verdict != "PASS" || r.SizeDeltaBytes != 4096 || r.SizePts != 100 || r.PerfPts != 0 || r.NetPts != 100 || r.Fee != 100 || r.BankDelta != 0 || r.NewBank != 0 {
+		t.Fatalf("expected exact 4 KB = 100 pts pass: %+v", r)
+	}
+
+	// Half-page (2048 B saved) = +50 pts continuously (no boundary cliff).
+	half := JudgeKernelBank(KernelBankInput{
+		Categories:    cats,
+		BaseKeptBytes: 151552,
+		HeadKeptBytes: 149504, // -2048 B
+		BankPts:       50,
+	})
+	if half.Verdict != "PASS" || half.SizeDeltaBytes != 2048 || half.SizePts != 50 || half.BankDelta != -50 || half.NewBank != 0 {
+		t.Fatalf("expected continuous half-page = +50 pts: %+v", half)
+	}
+
+	// Small 41 B savings still earns +1 pt (41 * 100 / 4096 = 1), proving 0 B noise band.
+	tiny := JudgeKernelBank(KernelBankInput{
+		Categories:    cats,
+		BaseKeptBytes: 150000,
+		HeadKeptBytes: 149959, // -41 B
+		BankPts:       0,
+		BugIssue:      true,
+	})
+	if tiny.Verdict != "PASS" || tiny.SizePts != 1 || tiny.NewBank != 1 {
+		t.Fatalf("expected 0 B noise band continuous +1 pt: %+v", tiny)
+	}
+
+	// Bloat of +2048 B costs -50 pts continuously.
+	bloat := JudgeKernelBank(KernelBankInput{
+		Categories:    cats,
+		BaseKeptBytes: 150000,
+		HeadKeptBytes: 152048, // +2048 B
+		BankPts:       0,
+	})
+	if bloat.Verdict != "FAIL" || bloat.SizeDeltaBytes != -2048 || bloat.SizePts != -50 || bloat.ShortfallPts != 150 {
+		t.Fatalf("expected -50 pts size penalty and 150 shortfall: %+v", bloat)
+	}
+}
+
+func TestKernelBankPerfNoiseClamped(t *testing.T) {
+	// Category 1 (bulk_mem): +250 bps > max(50, 2*20=40) -> +250.
+	// Category 2 (alloc_mm): +45 bps <= 50 floor -> clamped to 0.
+	// Category 3 (sched_sync): +100 bps <= 2*60=120 noise -> clamped to 0.
+	// Category 4 (storage_fs_cci): +250 bps > max(50, 2*50=100) -> +250.
+	// Category 5 (hw_loader): +0 bps -> 0.
+	// Mean = (250 + 0 + 0 + 250 + 0) / 5 = +100 pts (1.00% suite speedup = +100 pts).
+	r := JudgeKernelBank(KernelBankInput{
+		Categories: []KernelCategorySample{
+			{Category: "bulk_mem", DeltaBps: 250, NoiseBps: 20},
+			{Category: "alloc_mm", DeltaBps: 45, NoiseBps: 10},
+			{Category: "sched_sync", DeltaBps: 100, NoiseBps: 60},
+			{Category: "storage_fs_cci", DeltaBps: 250, NoiseBps: 50},
+			{Category: "hw_loader", DeltaBps: 0, NoiseBps: 10},
+		},
+		BaseKeptBytes: 150000,
+		HeadKeptBytes: 150000,
+		BankPts:       0,
+	})
+	if r.Verdict != "PASS" || r.PerfPts != 100 || r.NetPts != 100 || r.Fee != 100 || r.BankDelta != 0 {
+		t.Fatalf("unexpected noise-clamped perf result: %+v", r)
+	}
+	if len(r.CategoryPts) != 5 || r.CategoryPts[0] != 250 || r.CategoryPts[1] != 0 || r.CategoryPts[2] != 0 || r.CategoryPts[3] != 250 || r.CategoryPts[4] != 0 {
+		t.Fatalf("unexpected per-category clamped pts: %v", r.CategoryPts)
+	}
+}
+
+func TestKernelBankSizeVsSpeedTradeoff(t *testing.T) {
+	// Saving 1 page (+4096 B = +100 pts) while regressing >1% perf (-110 bps = -110 pts)
+	// nets -10 pts -> FAILS with 0 bank (even on bug issue, and definitely with 100 pt fee).
+	badTrade := JudgeKernelBank(KernelBankInput{
+		Categories:    allKernelCats(-110, 10),
+		BaseKeptBytes: 151552,
+		HeadKeptBytes: 147456, // +100 size pts
+		BankPts:       0,
+	})
+	if badTrade.Verdict != "FAIL" || badTrade.PerfPts != -110 || badTrade.SizePts != 100 || badTrade.NetPts != -10 || badTrade.ShortfallPts != 110 {
+		t.Fatalf("saving 1 page while regressing >1%% perf must fail: %+v", badTrade)
+	}
+	if !strings.Contains(badTrade.Line(), "shortfall=110pts") {
+		t.Fatalf("expected shortfall in Line(): %s", badTrade.Line())
+	}
+
+	// Same bad trade even with BugIssue=true (0 fee) still fails with 0 bank (-10 < 0).
+	badBug := JudgeKernelBank(KernelBankInput{
+		Categories:    allKernelCats(-110, 10),
+		BaseKeptBytes: 151552,
+		HeadKeptBytes: 147456,
+		BankPts:       0,
+		BugIssue:      true,
+	})
+	if badBug.Verdict != "FAIL" || badBug.Fee != 0 || badBug.ShortfallPts != 10 {
+		t.Fatalf("net-negative bug trade with 0 bank must fail: %+v", badBug)
+	}
+
+	// Spending 1 page (-4096 B = -100 pts) for +3% speedup (+300 pts) -> net +200, fee 100 -> +100 banked.
+	goodTrade := JudgeKernelBank(KernelBankInput{
+		Categories:    allKernelCats(300, 15),
+		BaseKeptBytes: 147456,
+		HeadKeptBytes: 151552, // -100 size pts
+		BankPts:       550,
+	})
+	if goodTrade.Verdict != "PASS" || goodTrade.NetPts != 200 || goodTrade.BankDelta != 50 || goodTrade.NewBank != MaxBankPts {
+		t.Fatalf("expected cap at 600 on good speed-for-size trade: %+v", goodTrade)
+	}
+}
+
+func TestKernelBankBranchCovWaiveBugAndIsolation(t *testing.T) {
+	// Empty, partial, unknown, and duplicate categories must all fail closed unless waived.
+	empty := JudgeKernelBank(KernelBankInput{BankPts: 600})
+	if empty.Verdict != "FAIL" || !strings.Contains(empty.Reason, "no kernel categories") {
+		t.Fatalf("empty categories must fail closed: %+v", empty)
+	}
+	partial := JudgeKernelBank(KernelBankInput{
+		Categories:    []KernelCategorySample{{Category: "bulk_mem", DeltaBps: 500, NoiseBps: 10}},
+		BaseKeptBytes: 150000, HeadKeptBytes: 150000, BankPts: 600,
+	})
+	if partial.Verdict != "FAIL" || !strings.Contains(partial.Reason, "incomplete kernel categories") {
+		t.Fatalf("partial categories must fail closed: %+v", partial)
+	}
+	dup := JudgeKernelBank(KernelBankInput{
+		Categories: append(allKernelCats(200, 10), KernelCategorySample{Category: "bulk_mem", DeltaBps: 900, NoiseBps: 10}),
+		BaseKeptBytes: 150000, HeadKeptBytes: 150000, BankPts: 600,
+	})
+	if dup.Verdict != "FAIL" || !strings.Contains(dup.Reason, "duplicate kernel category") {
+		t.Fatalf("duplicate category must fail closed: %+v", dup)
+	}
+	unk := JudgeKernelBank(KernelBankInput{
+		Categories: append(allKernelCats(200, 10), KernelCategorySample{Category: "bogus", DeltaBps: 900, NoiseBps: 10}),
+		BaseKeptBytes: 150000, HeadKeptBytes: 150000, BankPts: 600,
+	})
+	if unk.Verdict != "FAIL" || !strings.Contains(unk.Reason, "unknown kernel category") {
+		t.Fatalf("unknown category must fail closed: %+v", unk)
+	}
+	emptyWaived := JudgeKernelBank(KernelBankInput{BankPts: 250, Waived: true})
+	if emptyWaived.Verdict != "PASS" || emptyWaived.Fee != 0 || emptyWaived.NewBank != 250 {
+		t.Fatalf("waived empty categories should pass with 0 fee: %+v", emptyWaived)
+	}
+
+	// <95% changed-branch coverage fails closed even with max bank & huge speedup.
+	in := KernelBankInput{
+		Categories:      allKernelCats(500, 10),
+		BaseKeptBytes:   151552,
+		HeadKeptBytes:   147456,
+		BankPts:         600,
+		ChangedBranches: 20,
+		BranchCovBps:    9499,
+	}
+	covFail := JudgeKernelBank(in)
+	if covFail.Verdict != "FAIL" || !covFail.BranchCovFailed || !strings.Contains(covFail.Line(), "changed-branch coverage") {
+		t.Fatalf("expected <95%% branch coverage fail closed: %+v", covFail)
+	}
+	in.BranchCovBps = 9500
+	if covPass := JudgeKernelBank(in); covPass.Verdict != "PASS" || covPass.BranchCovFailed {
+		t.Fatalf("expected 95.00%% branch coverage pass: %+v", covPass)
+	}
+	in.BranchCovBps = 1000
+	in.Waived = true
+	if covWaive := JudgeKernelBank(in); covWaive.Verdict != "PASS" || covWaive.BranchCovFailed || covWaive.Fee != 0 {
+		t.Fatalf("expected kernel-waive to bypass branch cov & fee: %+v", covWaive)
+	}
+
+	// Bug issue pays 0 fee and draws down kernel/bank only.
+	bug := JudgeKernelBank(KernelBankInput{
+		Categories:    allKernelCats(-80, 10),
+		BaseKeptBytes: 150000,
+		HeadKeptBytes: 150000,
+		BankPts:       200,
+		BugIssue:      true,
+	})
+	if bug.Verdict != "PASS" || bug.Fee != 0 || bug.BankDelta != -80 || bug.NewBank != 120 {
+		t.Fatalf("unexpected bug drawdown: %+v", bug)
+	}
+
+	// Domain key isolation: kernel/bank is distinct from hw/bank and tools/bank/<tool>.
+	if KernelBankKey == HWBankKey || strings.HasPrefix(KernelBankKey, ToolBankPrefix) {
+		t.Fatalf("kernel bank key %q collides with other domains", KernelBankKey)
+	}
+	// Rich hw/bank and tools/bank/h7 cannot rescue an empty kernel/bank.
+	vals := map[string]int64{HWBankKey: 600, ToolBankPrefix + "h7": 600, KernelBankKey: 0}
+	kr := JudgeKernelBank(KernelBankInput{
+		Categories:    allKernelCats(0, 5),
+		BaseKeptBytes: 150000,
+		HeadKeptBytes: 150000,
+		BankPts:       vals[KernelBankKey],
+	})
+	if kr.Verdict != "FAIL" || kr.ShortfallPts != FeePts || vals[HWBankKey] != 600 || vals[ToolBankPrefix+"h7"] != 600 {
+		t.Fatalf("kernel/bank must not cross-borrow from hw/bank or tools/bank: %+v", kr)
+	}
+}

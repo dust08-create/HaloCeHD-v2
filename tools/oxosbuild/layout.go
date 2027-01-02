@@ -46,9 +46,12 @@ var (
 	}
 	reMapSymbol   = regexp.MustCompile(`^\s*([0-9a-f]{4}):[0-9a-f]{8}\s+(\S+)\s+[0-9a-f]{16}\s+(?:\S+\s+)*?(\S+\.obj)\s*$`)
 	reMapAddr     = regexp.MustCompile(`^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s`)
+	reMapSymAny   = regexp.MustCompile(`^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}\s+(\S+)\s+[0-9A-Fa-f]{8,16}(?:\s|$)`)
 	reQualified   = regexp.MustCompile(`^\?([A-Za-z0-9_]+)@((?:[A-Za-z0-9_]+@)+)@`)
 	rePlainName   = regexp.MustCompile(`^[?_]*([A-Za-z0-9_]*)`)
 	reNmLine      = regexp.MustCompile(`^(.+?\.obj):(?:[0-9a-f]+)?\s+([A-Z])\s+(\S+)$`)
+
+	kprofForbidden = []string{"H720KProf", "H720KBench", "oxos_kprof", "oxos_kbench", "XkKBench"}
 )
 
 // layoutConfig is what `oxosbuild layout` needs.
@@ -60,6 +63,34 @@ type layoutConfig struct {
 	BootEntries []string // boot-only functions kept code may call, as namespace::name below xk
 	DataCopy    uint32   // KI_DATA_COPY_SIZE
 	Objects     []string // the kernel's objects
+	KProf       bool     // true when built with -kprof 1 (false forbids kprof/kbench symbols in map)
+}
+
+func isKProfSymbol(sym string) bool {
+	low := strings.ToLower(sym)
+	for _, tok := range kprofForbidden {
+		if strings.Contains(low, strings.ToLower(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+// kprofErrors verifies zero kprof/kbench symbols leaked into a -kprof 0 linked map.
+func kprofErrors(lines []string) []string {
+	var leaks []string
+	seen := map[string]bool{}
+	for _, line := range lines {
+		if m := reMapSymAny.FindStringSubmatch(line); m != nil && isKProfSymbol(m[1]) && !seen[m[1]] {
+			seen[m[1]] = true
+			leaks = append(leaks, fmt.Sprintf("  %s (kprof/kbench symbol forbidden when -kprof 0)", m[1]))
+		}
+	}
+	if len(leaks) == 0 {
+		return nil
+	}
+	slices.Sort(leaks)
+	return []string{"kprof/kbench symbols leaked into -kprof 0 kernel map:\n" + strings.Join(leaks, "\n")}
 }
 
 // layoutQualifiedName is the name of a namespaced C++ symbol below namespace xk ("?Name@storage@xk@@..." -> "storage::Name"), else "".
@@ -373,6 +404,9 @@ func checkLayout(c *layoutConfig) (string, error) {
 		return "", err
 	}
 	errs = append(errs, xkfErrs...)
+	if !c.KProf {
+		errs = append(errs, kprofErrors(lines)...)
+	}
 	if len(errs) > 0 {
 		return "", errors.New("kernel layout check failed:\n" + strings.Join(errs, "\n"))
 	}

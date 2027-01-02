@@ -17,6 +17,8 @@
 #include <objects/objects.h>
 #include <runtime/runtime.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
+#include <diagnostics/kbench.h>
 #include <titles/titles.h>
 
 extern DRIVER_OBJECT VirtualDiscDriverObject;
@@ -110,7 +112,10 @@ static NTSTATUS VdReadFile(HANDLE File, ULONGLONG Offset, PVOID Buffer, ULONG Le
 
 // --- LZ4 blocks (CCI)
 
-static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
+// Shared single-source LZ4 block decoder used by both production .xkf_vdv Lz4Decode()
+// and dev-only resident XkLz4DecodeBench() (zero duplicated decoder logic; always_inline
+// guarantees XkLz4DecodeBench in resident .text never calls into reclaimed .xkf_vdv pages).
+static __attribute__((always_inline)) inline bool Lz4DecodeCore(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
     ULONG ip = 0, op = 0;
     while (ip < srcLen) {
         UCHAR token = src[ip++];
@@ -133,7 +138,7 @@ static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) 
             break;
         if (srcLen - ip < 2)
             return false;
-        ULONG distance = src[ip] | (ULONG)src[ip + 1] << 8;
+        ULONG distance = src[ip] | ((ULONG)src[ip + 1] << 8);
         ip += 2;
         n = (token & 15) + 4;
         if ((token & 15) == 15) {
@@ -159,6 +164,13 @@ static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) 
         }
     }
     return op == dstLen;
+}
+
+static bool Lz4Decode(const UCHAR *src, ULONG srcLen, PUCHAR dst, ULONG dstLen) {
+    KPROF_ENTER(KPROF_SLOT_CCI_LZ4);
+    bool ok = Lz4DecodeCore(src, srcLen, dst, dstLen);
+    KPROF_EXIT(KPROF_SLOT_CCI_LZ4);
+    return ok;
 }
 
 // The stored offset of CCI block `Block` (and the next) of a part: index entries x 4, through the cached window.
@@ -730,3 +742,10 @@ void RestoreVirtualDiscMounts(void) {
         return;
     RestoreVirtualDiscMountsImpl();
 }
+
+#if H720_KPROF
+// Resident wrapper around the single shared Lz4DecodeCore() for kbench (safe even after .xkf_vdv pages are reclaimed on HDD boots).
+int XkLz4DecodeBench(const uint8_t *src, uint32_t srcLen, uint8_t *dst, uint32_t dstLen) {
+    return Lz4DecodeCore(src, srcLen, dst, dstLen) ? 1 : 0;
+}
+#endif

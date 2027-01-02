@@ -222,3 +222,154 @@ func TestJudgeAndSettleMergeBanks(t *testing.T) {
 		t.Fatalf("h7 help failed: %d %s", rc, out.String())
 	}
 }
+
+func TestJudgeAndSettleKernelBank(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("H7_STATE", state)
+	_ = os.MkdirAll(filepath.Join(state, "receipts"), 0o755)
+	_ = writeValuesMap(map[string]int64{
+		ratchet.HWBankKey:           200,
+		ratchet.KernelBankKey:       50,
+		ratchet.ToolBankPrefix + "h7": 150,
+	})
+
+	origGH := ghOwnerComments
+	t.Cleanup(func() { ghOwnerComments = origGH })
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) { return nil, nil }
+
+	mb := "1111111122222222"
+	head := "9988776655443322"
+	kernelOnlyGit := func(_ string, _ ...string) (string, error) {
+		return "oxos/kernel/src/core/sched.c\nsrc/recipe/kernel.tsv\n", nil
+	}
+
+	// 1. Kernel-only PR (oxos/ + src/recipe/kernel.tsv, ReleaseChanged=true) with NO HW receipt and NO kernel receipt
+	//    must complain ONLY about missing kernel receipt (NOT hw/bank).
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); !strings.Contains(why, "kernel_ab_") || strings.Contains(why, "release XBE") {
+		t.Fatalf("kernel-only PR should require kernel_ab_ receipt only, got: %q", why)
+	}
+
+	// 2. Non-owner kernel-waive must fail closed; owner kernel-waive bypasses missing kernel receipt (and does NOT require hw-waive!).
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) {
+		return []ghComment{{Login: "other-user", Body: "kernel-waive"}}, nil
+	}
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("non-owner kernel-waive must fail closed")
+	}
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) {
+		return []ghComment{{Login: repoOwner, Body: "kernel-waive"}}, nil
+	}
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why != "" {
+		t.Fatalf("owner kernel-waive on kernel-only PR should pass without hw receipt: %s", why)
+	}
+	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) { return nil, nil }
+
+	// 3. Stale/mismatched BaseSHA, non-ab Mode, partial categories, or duplicate categories must be rejected fail-closed.
+	validKR := kernelReceipt{
+		OK: true, Mode: "ab", BaseSHA: mb, HeadSHA: head,
+		BaseKeptBytes: 151552, HeadKeptBytes: 147456, // -4096 B = +100 size pts
+		Categories: []KernelCategoryStamp{
+			{Category: "bulk_mem", BaseCyc: 1000, HeadCyc: 980, DeltaBps: 200, NoiseBps: 15},
+			{Category: "alloc_mm", BaseCyc: 800, HeadCyc: 790, DeltaBps: 150, NoiseBps: 10},
+			{Category: "sched_sync", BaseCyc: 500, HeadCyc: 495, DeltaBps: 100, NoiseBps: 10},
+			{Category: "storage_fs_cci", BaseCyc: 2000, HeadCyc: 1970, DeltaBps: 150, NoiseBps: 15},
+			{Category: "hw_loader", BaseCyc: 600, HeadCyc: 591, DeltaBps: 150, NoiseBps: 10},
+		}, // mean perf = (200+150+100+150+150)/5 = +150 pts; total net = +250 pts; fee 100 -> bank +150 (50 -> 200)
+		ChangedBranches: 20, HitBranches: 20, BranchCovBps: 10000,
+	}
+	writeKR := func(kr kernelReceipt) {
+		b, _ := json.Marshal(kr)
+		_ = os.WriteFile(filepath.Join(state, "receipts", "kernel_ab_"+short(head)+".json"), b, 0o644)
+	}
+
+	partialKR := validKR
+	partialKR.Categories = validKR.Categories[:2]
+	writeKR(partialKR)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("partial-category kernel receipt must fail closed")
+	}
+
+	dupKR := validKR
+	dupKR.Categories = append(append([]KernelCategoryStamp{}, validKR.Categories...), KernelCategoryStamp{Category: "bulk_mem", DeltaBps: 900, NoiseBps: 10})
+	writeKR(dupKR)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("duplicate-category kernel receipt must fail closed")
+	}
+
+	badBase := validKR
+	badBase.BaseSHA = "deadbeef"
+	writeKR(badBase)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("mismatched BaseSHA kernel receipt must fail closed")
+	}
+
+	badMode := validKR
+	badMode.Mode = "single"
+	writeKR(badMode)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("non-ab Mode kernel receipt must fail closed")
+	}
+
+	badCov := validKR
+	badCov.HitBranches, badCov.BranchCovBps = 18, 9000
+	writeKR(badCov)
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); !strings.Contains(why, "kernel/bank FAIL") {
+		t.Fatalf("expected <95%% branch cov kernel/bank FAIL, got: %q", why)
+	}
+
+	// 4. Valid kernel_ab_ receipt passes kernel-only PR WITHOUT any HW receipt and settles values.tsv cleanly.
+	writeKR(validKR)
+	rep := &Report{ReleaseChanged: true, MergeBase: mb, Head: head}
+	if why := judgeMergeBanks(context.Background(), kernelOnlyGit, ".", "9", "origin/main", head, rep, false); why != "" {
+		t.Fatalf("valid kernel_ab_ receipt on kernel-only PR failed: %s", why)
+	}
+	if rep.HWBank != nil || rep.KernelBank == nil {
+		t.Fatalf("expected KernelBank only (HWBank nil), got HWBank=%v KernelBank=%v", rep.HWBank, rep.KernelBank)
+	}
+	if err := settleBanks(rep); err != nil {
+		t.Fatalf("settleBanks: %v", err)
+	}
+	vals := readValues()
+	if vals[ratchet.KernelBankKey] != 200 {
+		t.Fatalf("expected kernel/bank=200 (50 + 250 - 100), got %d", vals[ratchet.KernelBankKey])
+	}
+	if vals[ratchet.Best+"kernel/kept_bytes"] != 147456 {
+		t.Fatalf("expected best/kernel/kept_bytes=147456, got %d", vals[ratchet.Best+"kernel/kept_bytes"])
+	}
+	if vals[ratchet.Best+"kernel/cat/bulk_mem"] != 980 || vals[ratchet.Best+"kernel/cat/sched_sync"] != 495 {
+		t.Fatalf("expected best/kernel/cat/* settled, got bulk_mem=%d sched_sync=%d",
+			vals[ratchet.Best+"kernel/cat/bulk_mem"], vals[ratchet.Best+"kernel/cat/sched_sync"])
+	}
+	// hw/bank and tools/bank/h7 must remain completely untouched.
+	if vals[ratchet.HWBankKey] != 200 || vals[ratchet.ToolBankPrefix+"h7"] != 150 {
+		t.Fatalf("non-kernel banks were modified: hw=%d tool=%d", vals[ratchet.HWBankKey], vals[ratchet.ToolBankPrefix+"h7"])
+	}
+
+	// 5. Release kernel.tsv-only pin change triggers kernel/bank only; dev-only kernel.tsv (ReleaseChanged=false) triggers neither.
+	pinOnlyGit := func(_ string, _ ...string) (string, error) { return "src/recipe/kernel.tsv\n", nil }
+	repPinRel := &Report{ReleaseChanged: true, MergeBase: mb, Head: head}
+	if why := judgeMergeBanks(context.Background(), pinOnlyGit, ".", "9", "origin/main", head, repPinRel, false); why != "" || repPinRel.KernelBank == nil || repPinRel.HWBank != nil {
+		t.Fatalf("release kernel.tsv-only change should trigger kernel/bank only: why=%q hw=%v kb=%v", why, repPinRel.HWBank, repPinRel.KernelBank)
+	}
+	repPinDev := &Report{ReleaseChanged: false, MergeBase: mb, Head: head}
+	if why := judgeMergeBanks(context.Background(), pinOnlyGit, ".", "9", "origin/main", head, repPinDev, false); why != "" || repPinDev.KernelBank != nil || repPinDev.HWBank != nil {
+		t.Fatalf("dev-only kernel.tsv change should trigger neither bank: why=%q hw=%v kb=%v", why, repPinDev.HWBank, repPinDev.KernelBank)
+	}
+
+	// 6. Kernel PR also touching dev-only src/dev/* (0 B in release) must STILL require kernel/bank ONLY (NOT hw/bank).
+	kernelPlusDevGit := func(_ string, _ ...string) (string, error) {
+		return "oxos/kernel/src/diagnostics/kprof.c\nsrc/recipe/kernel.tsv\nsrc/dev/kprof_dev.c\n", nil
+	}
+	repKDev := &Report{ReleaseChanged: true, MergeBase: mb, Head: head}
+	if why := judgeMergeBanks(context.Background(), kernelPlusDevGit, ".", "9", "origin/main", head, repKDev, false); why != "" || repKDev.KernelBank == nil || repKDev.HWBank != nil {
+		t.Fatalf("oxos/+kernel.tsv+src/dev/ PR should trigger kernel/bank only (not hw/bank): why=%q hw=%v kb=%v", why, repKDev.HWBank, repKDev.KernelBank)
+	}
+
+	// 7. Mixed PR touching release src/ game code AND oxos/ MUST require BOTH hw/bank and kernel/bank.
+	mixedGit := func(_ string, _ ...string) (string, error) {
+		return "src/core/entry.c\noxos/kernel/src/core/sched.c\n", nil
+	}
+	if why := judgeMergeBanks(context.Background(), mixedGit, ".", "9", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); !strings.Contains(why, "release XBE changed") {
+		t.Fatalf("mixed src/+oxos/ PR without hw receipt must fail on hw/bank, got: %q", why)
+	}
+}

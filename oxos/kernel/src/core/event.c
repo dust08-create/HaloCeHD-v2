@@ -2,6 +2,7 @@
 // Event objects (spec/stock/06 §6, waits in spec/stock/07).
 #include <core/core.h>
 #include <core/scheduler.h>
+#include <diagnostics/kprof.h>
 
 XBAPI void NTAPI KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State) {
     // Bytes 1 (Absolute) and 3 (Inserted) are deliberately left as they are, like the reference.
@@ -23,12 +24,14 @@ static void FinishSignal(KIRQL old, BOOLEAN Wait) {
 }
 
 XBAPI LONG NTAPI KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait) {
+    KPROF_ENTER(KPROF_SLOT_KE_SET_EVENT);
     KIRQL old = KeRaiseIrqlToDpcLevel();
     LONG previous = Event->Header.SignalState;
     Event->Header.SignalState = 1;
     if (!IsListEmpty(&Event->Header.WaitListHead))
         WaitTest(&Event->Header, Increment);
     FinishSignal(old, Wait);
+    KPROF_EXIT(KPROF_SLOT_KE_SET_EVENT);
     return previous;
 }
 

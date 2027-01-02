@@ -5,6 +5,7 @@
 #include <core/scheduler.h>
 #include <arch/arch.h>
 #include <diagnostics/diagnostics.h>
+#include <diagnostics/kprof.h>
 
 static LIST_ENTRY TimerListHead; // inserted timers, earliest due first
 static KDPC TimerExpireDpc;      // queued by the clock interrupt when the first timer is due
@@ -89,6 +90,7 @@ XBAPI void NTAPI KeInitializeTimerEx(PKTIMER Timer, TIMER_TYPE Type) {
 }
 
 XBAPI BOOLEAN NTAPI KeSetTimerEx(PKTIMER Timer, LARGE_INTEGER DueTime, LONG Period, PKDPC Dpc) {
+    KPROF_ENTER(KPROF_SLOT_KE_SET_TIMER);
     KIRQL old = KeRaiseIrqlToDpcLevel();
     BOOLEAN wasInserted = Timer->Header.Inserted;
     if (wasInserted)
@@ -111,6 +113,7 @@ XBAPI BOOLEAN NTAPI KeSetTimerEx(PKTIMER Timer, LARGE_INTEGER DueTime, LONG Peri
         }
     }
     KiUnlockDispatcherDatabase(old);
+    KPROF_EXIT(KPROF_SLOT_KE_SET_TIMER);
     return wasInserted;
 }
 
