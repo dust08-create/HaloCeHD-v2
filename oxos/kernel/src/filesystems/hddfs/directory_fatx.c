@@ -1,7 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // FATX directories: 64-byte entries, ended by an end marker (spec/stock/04b). A FATX volume reaches its directory operations through FATXFormat (at the end).
 #include <filesystems/hddfs/hddfs.h>
-
-namespace xk::filesystems {
 
 // A cluster of end markers: what a new directory cluster holds.
 static NTSTATUS FATXFillDirectoryCluster(HDDFS_VOLUME *v, ULONG Cluster) {
@@ -36,12 +35,12 @@ static NTSTATUS FATXMapDirent(HDDFS_VOLUME *v, HDDFS_FCB *dir, ULONG Index, FATX
             return (NTSTATUS)0xC000007F; // directories hold at most 4096 entries
         // The new cluster is allocated and filled with end markers before the chain reaches it: a power cut in between leaves a cluster nobody owns, never a
         // directory that continues into the old contents of a cluster.
-        status = HDDFSAllocateClusters(v, 0, 1, &cluster);
+        status = HDDFSAllocateClusters(v, 0, 1, &cluster, false);
         if (!NT_SUCCESS(status))
             return status;
         status = FATXFillDirectoryCluster(v, cluster);
         if (NT_SUCCESS(status))
-            status = HDDFSBarrier(v); // filled on the disk before the chain reaches it
+            status = HDDFSBarrier(v, false); // filled on the disk before the chain reaches it
         if (!NT_SUCCESS(status)) {
             HDDFSFreeChain(v, cluster, 1);
             return status;
@@ -108,6 +107,7 @@ NTSTATUS FATXLookup(HDDFS_VOLUME *v, HDDFS_FCB *dir, const OBJECT_STRING *Name, 
         }
     }
 }
+
 NTSTATUS FATXReadEntry(HDDFS_VOLUME *v, HDDFS_FCB *dir, ULONG Index, HDDFS_ENTRY *Entry) {
     FATX_DIRENT *e;
     LONGLONG block;
@@ -116,6 +116,7 @@ NTSTATUS FATXReadEntry(HDDFS_VOLUME *v, HDDFS_FCB *dir, ULONG Index, HDDFS_ENTRY
         FATXEntryFromDirent(Entry, e);
     return status;
 }
+
 NTSTATUS FATXNextEntry(HDDFS_VOLUME *v, HDDFS_FCB *dir, ULONG *Index, HDDFS_ENTRY *Entry) {
     for (;; (*Index)++) {
         FATX_DIRENT *e;
@@ -131,18 +132,20 @@ NTSTATUS FATXNextEntry(HDDFS_VOLUME *v, HDDFS_FCB *dir, ULONG *Index, HDDFS_ENTR
         }
     }
 }
+
 NTSTATUS FATXInitDirectory(HDDFS_VOLUME *v, ULONG *First) {
-    NTSTATUS status = HDDFSAllocateClusters(v, 0, 1, First);
+    NTSTATUS status = HDDFSAllocateClusters(v, 0, 1, First, false);
     if (NT_SUCCESS(status))
         status = FATXFillDirectoryCluster(v, *First);
     if (NT_SUCCESS(status))
-        status = HDDFSBarrier(v); // the end markers are on the disk before an entry names the cluster
+        status = HDDFSBarrier(v, false); // the end markers are on the disk before an entry names the cluster
     if (!NT_SUCCESS(status) && *First) {
-        HDDFSFreeChain(v, *First);
+        HDDFSFreeChain(v, *First, ~0u);
         *First = 0;
     }
     return status;
 }
+
 NTSTATUS FATXRemoveDirent(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     FATX_DIRENT *e;
     LONGLONG block;
@@ -153,6 +156,7 @@ NTSTATUS FATXRemoveDirent(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     }
     return status;
 }
+
 NTSTATUS FATXCreateDirent(HDDFS_VOLUME *v, HDDFS_FCB *dir, const OBJECT_STRING *Name, UCHAR Attributes, ULONG FirstCluster, ULONG *Index) {
     for (ULONG i = 0;; i++) {
         FATX_DIRENT *e;
@@ -190,6 +194,7 @@ NTSTATUS FATXCreateDirent(HDDFS_VOLUME *v, HDDFS_FCB *dir, const OBJECT_STRING *
         return STATUS_SUCCESS;
     }
 }
+
 NTSTATUS FATXFlushFcb(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     if (f->Flags & (FCB_ROOT | FCB_VOLUME))
         return STATUS_SUCCESS;
@@ -209,6 +214,7 @@ NTSTATUS FATXFlushFcb(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     f->Flags &= ~FCB_DIRENT_DIRTY;
     return FATXWriteDirent(v, block, e);
 }
+
 NTSTATUS FATXDeleteDirent(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     FATX_DIRENT *e;
     LONGLONG block;
@@ -218,14 +224,15 @@ NTSTATUS FATXDeleteDirent(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     e->FileNameLength = FATX_DIRENT_DELETED;
     status = FATXWriteDirent(v, block, e);
     if (NT_SUCCESS(status))
-        status = HDDFSBarrier(v); // the entry is gone on the disk before its clusters are freed
+        status = HDDFSBarrier(v, false); // the entry is gone on the disk before its clusters are freed
     if (NT_SUCCESS(status) && f->FirstCluster)
-        status = HDDFSFreeChain(v, f->FirstCluster);
+        status = HDDFSFreeChain(v, f->FirstCluster, ~0u);
     f->FirstCluster = 0;
     f->FileSize = 0;
     f->HintCluster = 0;
     return status;
 }
+
 NTSTATUS FATXIsDirectoryEmpty(HDDFS_VOLUME *v, HDDFS_FCB *dir) {
     for (ULONG i = 0;; i++) {
         FATX_DIRENT *e;
@@ -242,6 +249,4 @@ NTSTATUS FATXIsDirectoryEmpty(HDDFS_VOLUME *v, HDDFS_FCB *dir) {
 
 // The directory operations of a FATX volume (HDDFS_VOLUME::Format).
 const HDDFS_FORMAT FATXFormat = {FATXLookup, FATXReadEntry, FATXNextEntry, FATXInitDirectory, FATXRemoveDirent, FATXCreateDirent, FATXFlushFcb,
-                                  FATXDeleteDirent, FATXIsDirectoryEmpty};
-
-} // namespace xk::filesystems
+                                 FATXDeleteDirent, FATXIsDirectoryEmpty};

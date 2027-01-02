@@ -1,13 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // I/O manager: opening files, file objects, Nt file services, completion ports (spec/stock/11 §4-6).
 #include <io/io.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
 #include <diagnostics/diagnostics.h>
 
-namespace xk::io {
-
 // Carried through the object manager from IoCreateFile to ParseDevice.
-struct OPEN_PACKET {
+typedef struct _OPEN_PACKET {
     CSHORT Type;
     CSHORT Size;
     PFILE_OBJECT FileObject;
@@ -22,19 +21,19 @@ struct OPEN_PACKET {
     ULONG Options;
     ULONG Disposition;
     ACCESS_MASK DesiredAccess;
-};
-constexpr ULONG OPEN_PACKET_PATTERN = 0xBEAA0251;
+} OPEN_PACKET;
+#define OPEN_PACKET_PATTERN ((ULONG)0xBEAA0251)
 
 // --- File object locking (synchronous file objects serialise their I/O)
 
 static void AcquireFileObjectLock(PFILE_OBJECT f) {
     if (__atomic_add_fetch(&f->LockCount, 1, __ATOMIC_SEQ_CST) != 0)
-        core::WaitForObject(&f->Lock);
+        WaitForObject(&f->Lock);
 }
 
 static void ReleaseFileObjectLock(PFILE_OBJECT f) {
     if (__atomic_sub_fetch(&f->LockCount, 1, __ATOMIC_SEQ_CST) >= 0)
-        core::SignalEvent(&f->Lock);
+        SignalEvent(&f->Lock);
 }
 
 static PIRP AllocateIrpMustSucceed(CCHAR StackSize) {
@@ -42,14 +41,14 @@ static PIRP AllocateIrpMustSucceed(CCHAR StackSize) {
         PIRP irp = IoAllocateIrp(StackSize);
         if (irp)
             return irp;
-        core::SleepMilliseconds(10);
+        SleepMilliseconds(10);
     }
 }
 
 // --- Mounting
 
 static NTSTATUS MountDevice(PDEVICE_OBJECT dev, bool allowRaw) {
-    core::WaitForObject(&dev->DeviceLock);
+    WaitForObject(&dev->DeviceLock);
     NTSTATUS status = STATUS_SUCCESS;
     if (!dev->MountedOrSelfDevice) {
         IO_MOUNT_ROUTINE fs = dev->DeviceType == FILE_DEVICE_CD_ROM ? RegisteredFileSystems.CdRom : RegisteredFileSystems.Disk;
@@ -57,7 +56,7 @@ static NTSTATUS MountDevice(PDEVICE_OBJECT dev, bool allowRaw) {
         if (!NT_SUCCESS(status) && allowRaw && RegisteredFileSystems.Raw)
             status = RegisteredFileSystems.Raw(dev);
     }
-    core::SignalEvent(&dev->DeviceLock);
+    SignalEvent(&dev->DeviceLock);
     return status;
 }
 
@@ -80,9 +79,9 @@ static ACCESS_MASK MapGenericAccess(ACCESS_MASK a) {
 
 NTSTATUS NTAPI ParseDevice(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Attributes, POBJECT_STRING CompleteName, POBJECT_STRING RemainingName,
                            PVOID Context, PVOID *Object) {
-    *Object = nullptr;
-    auto op = (OPEN_PACKET *)Context;
-    auto dev = (PDEVICE_OBJECT)ParseObject;
+    *Object = NULL;
+    OPEN_PACKET *op = (OPEN_PACKET *)Context;
+    PDEVICE_OBJECT dev = (PDEVICE_OBJECT)ParseObject;
     if (!op) {
         // Referencing a device by name.
         if (RemainingName->Length)
@@ -145,7 +144,7 @@ NTSTATUS NTAPI ParseDevice(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Att
     irp->UserIosb = &iosb;
 
     PFILE_OBJECT fo;
-    OBJECT_ATTRIBUTES fattrs = {nullptr, nullptr, Attributes};
+    OBJECT_ATTRIBUTES fattrs = {NULL, NULL, Attributes};
     status = ObCreateObject(&IoFileObjectType, &fattrs, sizeof(FILE_OBJECT), (PVOID *)&fo);
     if (!NT_SUCCESS(status)) {
         IoFreeIrp(irp);
@@ -176,7 +175,7 @@ NTSTATUS NTAPI ParseDevice(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Att
     QueueThreadIrp(irp);
     status = IofCallDriver(vol, irp);
     if (status == STATUS_PENDING) {
-        core::WaitForObject(&fo->Event);
+        WaitForObject(&fo->Event);
         status = iosb.Status;
     } else {
         // Deferred completion of a create: nothing is reported through APCs.
@@ -191,9 +190,9 @@ NTSTATUS NTAPI ParseDevice(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Att
     op->Information = iosb.Information;
     op->FinalStatus = status;
     if (!NT_SUCCESS(status)) {
-        fo->DeviceObject = nullptr; // the driver never saw a successful create: no CLOSE
+        fo->DeviceObject = NULL; // the driver never saw a successful create: no CLOSE
         ObfDereferenceObject(fo);
-        op->FileObject = nullptr;
+        op->FileObject = NULL;
         DereferenceDevice(vol);
         return status;
     }
@@ -205,11 +204,11 @@ NTSTATUS NTAPI ParseDevice(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Att
 
 NTSTATUS NTAPI ParseFile(PVOID ParseObject, POBJECT_TYPE ObjectType, ULONG Attributes, POBJECT_STRING CompleteName, POBJECT_STRING RemainingName, PVOID Context,
                          PVOID *Object) {
-    auto op = (OPEN_PACKET *)Context;
-    *Object = nullptr;
+    OPEN_PACKET *op = (OPEN_PACKET *)Context;
+    *Object = NULL;
     if (!op || op->Type != 8 || op->Size != sizeof(OPEN_PACKET))
         return STATUS_OBJECT_TYPE_MISMATCH;
-    auto fo = (PFILE_OBJECT)ParseObject;
+    PFILE_OBJECT fo = (PFILE_OBJECT)ParseObject;
     op->RelatedFileObject = fo;
     return ParseDevice(fo->DeviceObject, ObjectType, Attributes, CompleteName, RemainingName, Context, Object);
 }
@@ -232,7 +231,7 @@ static void SendCloseIrp(PFILE_OBJECT fo, UCHAR major) {
     stack->FileObject = fo;
     QueueThreadIrp(irp);
     if (IofCallDriver(vol, irp) == STATUS_PENDING)
-        core::WaitForObject(&event);
+        WaitForObject(&event);
     KIRQL old = KfRaiseIrql(APC_LEVEL);
     RemoveEntryList(&irp->ThreadListEntry);
     KfLowerIrql(old);
@@ -240,11 +239,11 @@ static void SendCloseIrp(PFILE_OBJECT fo, UCHAR major) {
 }
 
 void NTAPI CloseFileObject(PVOID Object, ULONG SystemHandleCount) {
-    auto fo = (PFILE_OBJECT)Object;
+    PFILE_OBJECT fo = (PFILE_OBJECT)Object;
     if (SystemHandleCount != 1 || !fo->DeviceObject)
         return;
     fo->Flags |= FO_HANDLE_CREATED;
-    bool sync = fo->Flags & FO_SYNCHRONOUS_IO;
+    bool sync = (fo->Flags & FO_SYNCHRONOUS_IO) != 0;
     if (sync)
         AcquireFileObjectLock(fo);
     SendCloseIrp(fo, IRP_MJ_CLEANUP);
@@ -253,7 +252,7 @@ void NTAPI CloseFileObject(PVOID Object, ULONG SystemHandleCount) {
 }
 
 void NTAPI DeleteFileObject(PVOID Object) {
-    auto fo = (PFILE_OBJECT)Object;
+    PFILE_OBJECT fo = (PFILE_OBJECT)Object;
     PDEVICE_OBJECT vol = fo->DeviceObject;
     if (!vol)
         return;
@@ -275,14 +274,15 @@ XBAPI NTSTATUS NTAPI IoCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     if (Options & IO_CHECK_CREATE_PARAMETERS) {
         bool bad = (FileAttributes & 0xFFFF8048) || (ShareAccess & ~7u) || Disposition > FILE_OVERWRITE_IF || (CreateOptions & 0xFF000000) ||
                    ((CreateOptions & 0x30) && !(DesiredAccess & SYNCHRONIZE)) || ((CreateOptions & FILE_DELETE_ON_CLOSE) && !(DesiredAccess & DELETE)) ||
-                   (CreateOptions & 0x30) == 0x30 || ((CreateOptions & FILE_DIRECTORY_FILE) && !(CreateOptions & FILE_NON_DIRECTORY_FILE) &&
-                   ((CreateOptions & 0xFF5F8ECC) || (Disposition != FILE_CREATE && Disposition != FILE_OPEN && Disposition != FILE_OPEN_IF))) ||
-                   ((CreateOptions & 0x100) && (CreateOptions & 0x100000)) || ((CreateOptions & FILE_NO_INTERMEDIATE_BUFFERING) &&
-                   (DesiredAccess & FILE_APPEND_DATA));
+                   (CreateOptions & 0x30) == 0x30 ||
+                   ((CreateOptions & FILE_DIRECTORY_FILE) && !(CreateOptions & FILE_NON_DIRECTORY_FILE) &&
+                    ((CreateOptions & 0xFF5F8ECC) || (Disposition != FILE_CREATE && Disposition != FILE_OPEN && Disposition != FILE_OPEN_IF))) ||
+                   ((CreateOptions & 0x100) && (CreateOptions & 0x100000)) ||
+                   ((CreateOptions & FILE_NO_INTERMEDIATE_BUFFERING) && (DesiredAccess & FILE_APPEND_DATA));
         if (bad)
             return STATUS_INVALID_PARAMETER;
     }
-    OPEN_PACKET op = {};
+    OPEN_PACKET op = {0};
     op.Type = 8;
     op.Size = sizeof(OPEN_PACKET);
     if (AllocationSize)
@@ -295,7 +295,7 @@ XBAPI NTSTATUS NTAPI IoCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     op.DesiredAccess = DesiredAccess;
 
     HANDLE handle;
-    NTSTATUS status = ObOpenObjectByName(ObjectAttributes, nullptr, &op, &handle);
+    NTSTATUS status = ObOpenObjectByName(ObjectAttributes, NULL, &op, &handle);
     bool parsed = op.ParseCheck == OPEN_PACKET_PATTERN;
     if (NT_SUCCESS(status) && !parsed) {
         NtClose(handle); // the name did not lead to a device
@@ -342,21 +342,21 @@ XBAPI NTSTATUS NTAPI NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 
 XBAPI NTSTATUS NTAPI NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock,
                                 ULONG ShareAccess, ULONG OpenOptions) {
-    NTSTATUS status = IoCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, nullptr, 0, ShareAccess, FILE_OPEN, OpenOptions, 0);
+    NTSTATUS status = IoCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, NULL, 0, ShareAccess, FILE_OPEN, OpenOptions, 0);
     return LogFailedOpen(status, ObjectAttributes, FILE_OPEN, OpenOptions);
 }
 
 // --- Common service plumbing (spec/stock/11 §5)
 
-struct IOP_REQUEST {
+typedef struct _IOP_REQUEST {
     PFILE_OBJECT File;
     PDEVICE_OBJECT Device;
     PKEVENT Event; // referenced user event
     bool Synchronous;
-};
+} IOP_REQUEST;
 
 static NTSTATUS BeginRequest(HANDLE FileHandle, HANDLE EventHandle, IOP_REQUEST *r) {
-    r->Event = nullptr;
+    r->Event = NULL;
     NTSTATUS status = ObReferenceObjectByHandle(FileHandle, &IoFileObjectType, (PVOID *)&r->File);
     if (!NT_SUCCESS(status))
         return status;
@@ -369,7 +369,7 @@ static NTSTATUS BeginRequest(HANDLE FileHandle, HANDLE EventHandle, IOP_REQUEST 
         }
         KeResetEvent(r->Event);
     }
-    r->Synchronous = r->File->Flags & FO_SYNCHRONOUS_IO;
+    r->Synchronous = (r->File->Flags & FO_SYNCHRONOUS_IO) != 0;
     if (r->Synchronous)
         AcquireFileObjectLock(r->File);
     return STATUS_SUCCESS;
@@ -388,7 +388,7 @@ static PIRP AllocateRequestIrp(IOP_REQUEST *r, PIO_STATUS_BLOCK iosb, PIO_APC_RO
     r->File->Event.Header.SignalState = 0;
     PIRP irp = IoAllocateIrp(r->Device->StackSize);
     if (!irp)
-        return nullptr;
+        return NULL;
     irp->Tail.Overlay.OriginalFileObject = r->File;
     irp->Tail.Overlay.Thread = KeGetCurrentThread();
     irp->UserEvent = r->Event;
@@ -407,13 +407,13 @@ static PIRP AllocateRequestIrp(IOP_REQUEST *r, PIO_STATUS_BLOCK iosb, PIO_APC_RO
 // (spec/stock/11 §5).
 static NTSTATUS SynchronousServiceTail(IOP_REQUEST *r, PIRP irp) {
     QueueThreadIrp(irp);
-    bool deferred = irp->Flags & IRP_DEFER_IO_COMPLETION;
+    bool deferred = (irp->Flags & IRP_DEFER_IO_COMPLETION) != 0;
     NTSTATUS status = IofCallDriver(r->Device, irp);
     if (deferred && status != STATUS_PENDING)
         CompleteRequestInline(irp, r->File);
     if (r->Synchronous) {
         if (status == STATUS_PENDING) {
-            core::WaitForObject(&r->File->Event);
+            WaitForObject(&r->File->Event);
             status = r->File->FinalStatus;
         }
         ReleaseFileObjectLock(r->File);
@@ -438,7 +438,7 @@ static NTSTATUS ReadWrite(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRo
     }
     LARGE_INTEGER offset;
     offset.QuadPart = 0;
-    bool haveOffset = ByteOffset != nullptr;
+    bool haveOffset = ByteOffset != NULL;
     if (haveOffset)
         offset = *ByteOffset;
     if (!(f->Flags & FO_SYNCHRONOUS_IO) && !haveOffset) {
@@ -450,8 +450,7 @@ static NTSTATUS ReadWrite(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRo
     status = BeginRequest(FileHandle, Event, &r);
     if (!NT_SUCCESS(status))
         return status;
-    if (r.Synchronous &&
-        (!haveOffset || (offset.HighPart == -1 && offset.LowPart == FILE_USE_FILE_POINTER_POSITION_LOW)))
+    if (r.Synchronous && (!haveOffset || (offset.HighPart == -1 && offset.LowPart == FILE_USE_FILE_POINTER_POSITION_LOW)))
         offset = r.File->CurrentByteOffset;
     bool writeToEnd = write && offset.HighPart == -1 && offset.LowPart == 0xFFFFFFFF;
     if (offset.HighPart < 0 && !writeToEnd)
@@ -484,22 +483,22 @@ static NTSTATUS ReadWrite(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRo
 
 XBAPI NTSTATUS NTAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                                 ULONG Length, PLARGE_INTEGER ByteOffset) {
-    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, nullptr, IRP_MJ_READ);
+    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, NULL, IRP_MJ_READ);
 }
 
 XBAPI NTSTATUS NTAPI NtWriteFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                                  ULONG Length, PLARGE_INTEGER ByteOffset) {
-    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, nullptr, IRP_MJ_WRITE);
+    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, NULL, IRP_MJ_WRITE);
 }
 
 XBAPI NTSTATUS NTAPI NtReadFileScatter(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock,
                                        PFILE_SEGMENT_ELEMENT SegmentArray, ULONG Length, PLARGE_INTEGER ByteOffset) {
-    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, nullptr, Length, ByteOffset, SegmentArray, IRP_MJ_READ);
+    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, NULL, Length, ByteOffset, SegmentArray, IRP_MJ_READ);
 }
 
 XBAPI NTSTATUS NTAPI NtWriteFileGather(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock,
                                        PFILE_SEGMENT_ELEMENT SegmentArray, ULONG Length, PLARGE_INTEGER ByteOffset) {
-    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, nullptr, Length, ByteOffset, SegmentArray, IRP_MJ_WRITE);
+    return ReadWrite(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, NULL, Length, ByteOffset, SegmentArray, IRP_MJ_WRITE);
 }
 
 static NTSTATUS ControlFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, ULONG Code,
@@ -572,6 +571,7 @@ static const UCHAR QueryOperationLength[FileMaximumInformation] = {
 static const UCHAR SetOperationLength[FileMaximumInformation] = {
     0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 16, 16, 0, 1, 8, 0, 4, 0, 0, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 16, 0, 0, 0, 0,
     0};
+
 static bool SetNeedsWriteAccess(ULONG c) {
     return c == FileAllocationInformation || c == FileEndOfFileInformation || c == FileMoveClusterInformation;
 }
@@ -588,11 +588,10 @@ static ULONG FileMode(PFILE_OBJECT f) {
 }
 
 // Query/set through an IRP. Asynchronous file objects still behave synchronously: wait on a local event.
-static NTSTATUS InformationIrp(IOP_REQUEST *r, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, ULONG Class, UCHAR major,
-                               PFILE_OBJECT Target = nullptr) {
+static NTSTATUS InformationIrp(IOP_REQUEST *r, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, ULONG Class, UCHAR major, PFILE_OBJECT Target) {
     KEVENT event;
     IO_STATUS_BLOCK localIosb;
-    PIRP irp = AllocateRequestIrp(r, IoStatusBlock, nullptr, nullptr, major);
+    PIRP irp = AllocateRequestIrp(r, IoStatusBlock, NULL, NULL, major);
     if (!irp)
         return AbortRequest(r, STATUS_INSUFFICIENT_RESOURCES);
     if (!r->Synchronous) {
@@ -611,15 +610,15 @@ static NTSTATUS InformationIrp(IOP_REQUEST *r, PIO_STATUS_BLOCK IoStatusBlock, P
     NTSTATUS status = IofCallDriver(r->Device, irp);
     if (status == STATUS_PENDING) {
         if (!r->Synchronous) {
-            core::WaitForObject(&event);
+            WaitForObject(&event);
             *IoStatusBlock = localIosb;
             return localIosb.Status;
         }
-        core::WaitForObject(&r->File->Event);
+        WaitForObject(&r->File->Event);
         status = r->File->FinalStatus;
     } else {
         if (!r->Synchronous)
-            irp->UserEvent = nullptr; // nothing to wake: completing inline
+            irp->UserEvent = NULL; // nothing to wake: completing inline
         irp->UserIosb = IoStatusBlock;
         CompleteRequestInline(irp, r->File);
     }
@@ -630,13 +629,13 @@ static NTSTATUS InformationIrp(IOP_REQUEST *r, PIO_STATUS_BLOCK IoStatusBlock, P
 
 XBAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
                                             FILE_INFORMATION_CLASS FileInformationClass) {
-    ULONG c = FileInformationClass;
+    ULONG c = (ULONG)FileInformationClass;
     if (c >= FileMaximumInformation || !QueryOperationLength[c])
         return STATUS_INVALID_INFO_CLASS;
     if (Length < QueryOperationLength[c])
         return STATUS_INFO_LENGTH_MISMATCH;
     IOP_REQUEST r;
-    NTSTATUS status = BeginRequest(FileHandle, nullptr, &r);
+    NTSTATUS status = BeginRequest(FileHandle, NULL, &r);
     if (!NT_SUCCESS(status))
         return status;
     if (c == FilePositionInformation && r.Synchronous) {
@@ -651,12 +650,20 @@ XBAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK 
         IoStatusBlock->Information = sizeof(ULONG);
         return AbortRequest(&r, STATUS_SUCCESS);
     }
-    return InformationIrp(&r, IoStatusBlock, FileInformation, Length, c, IRP_MJ_QUERY_INFORMATION);
+    return InformationIrp(&r, IoStatusBlock, FileInformation, Length, c, IRP_MJ_QUERY_INFORMATION, NULL);
+}
+
+static NTSTATUS SetInfoDone(IOP_REQUEST *r, PIO_STATUS_BLOCK IoStatusBlock, NTSTATUS s) {
+    if (NT_SUCCESS(s)) {
+        IoStatusBlock->Status = s;
+        IoStatusBlock->Information = 0;
+    }
+    return AbortRequest(r, s);
 }
 
 XBAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
                                           FILE_INFORMATION_CLASS FileInformationClass) {
-    ULONG c = FileInformationClass;
+    ULONG c = (ULONG)FileInformationClass;
     if (c >= FileMaximumInformation || !SetOperationLength[c])
         return STATUS_INVALID_INFO_CLASS;
     if (Length < SetOperationLength[c])
@@ -664,71 +671,63 @@ XBAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK Io
     if ((c == FilePositionInformation || c == FileAllocationInformation || c == FileEndOfFileInformation) && ((PLARGE_INTEGER)FileInformation)->HighPart < 0)
         return STATUS_INVALID_PARAMETER;
     IOP_REQUEST r;
-    NTSTATUS status = BeginRequest(FileHandle, nullptr, &r);
+    NTSTATUS status = BeginRequest(FileHandle, NULL, &r);
     if (!NT_SUCCESS(status))
         return status;
     if (SetNeedsWriteAccess(c) && !r.File->WriteAccess)
         return AbortRequest(&r, STATUS_ACCESS_DENIED);
     PFILE_OBJECT f = r.File;
-    auto done = [&](NTSTATUS s) {
-        if (NT_SUCCESS(s)) {
-            IoStatusBlock->Status = s;
-            IoStatusBlock->Information = 0;
-        }
-        return AbortRequest(&r, s);
-    };
     if (c == FilePositionInformation && r.Synchronous) {
         LARGE_INTEGER pos = ((FILE_POSITION_INFORMATION *)FileInformation)->CurrentByteOffset;
         // Unbuffered files may only seek to sector-aligned positions.
         if ((f->Flags & FO_NO_INTERMEDIATE_BUFFERING) && r.Device->SectorSize && (pos.LowPart & (r.Device->SectorSize - 1)))
-            return done(STATUS_INVALID_PARAMETER);
+            return SetInfoDone(&r, IoStatusBlock, STATUS_INVALID_PARAMETER);
         f->CurrentByteOffset = pos;
-        return done(STATUS_SUCCESS);
+        return SetInfoDone(&r, IoStatusBlock, STATUS_SUCCESS);
     }
     if (c == FileModeInformation) {
         ULONG mode = *(PULONG)FileInformation;
-        bool syncMode = mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT);
+        bool syncMode = (mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) != 0;
         if ((mode & ~(FILE_WRITE_THROUGH | FILE_SEQUENTIAL_ONLY | FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) || syncMode != r.Synchronous ||
-                      (mode & 0x30) == 0x30)
-            return done(STATUS_INVALID_PARAMETER);
+            (mode & 0x30) == 0x30)
+            return SetInfoDone(&r, IoStatusBlock, STATUS_INVALID_PARAMETER);
         f->Flags = (UCHAR)((f->Flags & ~FO_SEQUENTIAL_ONLY) | ((mode & FILE_SEQUENTIAL_ONLY) ? FO_SEQUENTIAL_ONLY : 0));
-        if (r.Synchronous) {
+        if (r.Synchronous)
             f->Flags = (UCHAR)((f->Flags & ~FO_ALERTABLE_IO) | ((mode & FILE_SYNCHRONOUS_IO_ALERT) ? FO_ALERTABLE_IO : 0));
-        }
-        return done(STATUS_SUCCESS);
+        return SetInfoDone(&r, IoStatusBlock, STATUS_SUCCESS);
     }
     if (c == FileCompletionInformation) {
         if (f->CompletionContext || r.Synchronous)
-            return done(STATUS_INVALID_PARAMETER);
-        auto info = (FILE_COMPLETION_INFORMATION *)FileInformation;
+            return SetInfoDone(&r, IoStatusBlock, STATUS_INVALID_PARAMETER);
+        FILE_COMPLETION_INFORMATION *info = (FILE_COMPLETION_INFORMATION *)FileInformation;
         PVOID port;
         status = ObReferenceObjectByHandle(info->Port, &IoCompletionObjectType, &port);
         if (!NT_SUCCESS(status))
-            return done(status);
-        auto ctx = (PIO_COMPLETION_CONTEXT)ExAllocatePoolWithTag(sizeof(IO_COMPLETION_CONTEXT), 'cCoI');
+            return SetInfoDone(&r, IoStatusBlock, status);
+        PIO_COMPLETION_CONTEXT ctx = (PIO_COMPLETION_CONTEXT)ExAllocatePoolWithTag(sizeof(IO_COMPLETION_CONTEXT), 'cCoI');
         if (!ctx) {
             ObfDereferenceObject(port);
-            return done(STATUS_INSUFFICIENT_RESOURCES);
+            return SetInfoDone(&r, IoStatusBlock, STATUS_INSUFFICIENT_RESOURCES);
         }
         ctx->Port = port;
         ctx->Key = info->Key;
-        PIO_COMPLETION_CONTEXT expected = nullptr;
+        PIO_COMPLETION_CONTEXT expected = NULL;
         if (__atomic_compare_exchange_n(&f->CompletionContext, &expected, ctx, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            return done(STATUS_SUCCESS);
+            return SetInfoDone(&r, IoStatusBlock, STATUS_SUCCESS);
         ExFreePool(ctx);
         ObfDereferenceObject(port);
-        return done(STATUS_INVALID_PARAMETER);
+        return SetInfoDone(&r, IoStatusBlock, STATUS_INVALID_PARAMETER);
     }
     // Rename to a full path ("\\...") or relative to RootDirectory: the target's directory is opened first (IO_OPEN_TARGET_DIRECTORY), must be on the same
     // volume, and goes to the file system with the request; the handle is closed afterwards. A plain name renames in place (resolved in the FSD).
-    HANDLE targetHandle = nullptr;
-    PFILE_OBJECT target = nullptr;
+    HANDLE targetHandle = NULL;
+    PFILE_OBJECT target = NULL;
     if (c == FileRenameInformation) {
-        auto info = (FILE_RENAME_INFORMATION *)FileInformation;
+        FILE_RENAME_INFORMATION *info = (FILE_RENAME_INFORMATION *)FileInformation;
         if ((info->FileName.Length && info->FileName.Buffer[0] == '\\') || info->RootDirectory) {
             OBJECT_ATTRIBUTES oa = {info->RootDirectory, &info->FileName, OBJ_CASE_INSENSITIVE};
             IO_STATUS_BLOCK iosb;
-            status = IoCreateFile(&targetHandle, SYNCHRONIZE | FILE_WRITE_DATA, &oa, &iosb, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+            status = IoCreateFile(&targetHandle, SYNCHRONIZE | FILE_WRITE_DATA, &oa, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
                                   FILE_OPEN_FOR_BACKUP_INTENT, IO_NO_PARAMETER_CHECKING | IO_OPEN_TARGET_DIRECTORY | IO_FORCE_ACCESS_CHECK);
             if (!NT_SUCCESS(status))
                 return AbortRequest(&r, status);
@@ -752,34 +751,34 @@ XBAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK Io
 
 XBAPI NTSTATUS NTAPI NtQueryVolumeInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FsInformation, ULONG Length,
                                                   FS_INFORMATION_CLASS FsInformationClass) {
-    if (FsInformationClass <= 0 || FsInformationClass >= FileFsMaximumInformation)
+    if ((int)FsInformationClass <= 0 || FsInformationClass >= FileFsMaximumInformation)
         return STATUS_INVALID_INFO_CLASS;
     IOP_REQUEST r;
-    NTSTATUS status = BeginRequest(FileHandle, nullptr, &r);
+    NTSTATUS status = BeginRequest(FileHandle, NULL, &r);
     if (!NT_SUCCESS(status))
         return status;
-    return InformationIrp(&r, IoStatusBlock, FsInformation, Length, FsInformationClass, IRP_MJ_QUERY_VOLUME_INFORMATION);
+    return InformationIrp(&r, IoStatusBlock, FsInformation, Length, (ULONG)FsInformationClass, IRP_MJ_QUERY_VOLUME_INFORMATION, NULL);
 }
 
 XBAPI NTSTATUS NTAPI NtFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock) {
     IOP_REQUEST r;
-    NTSTATUS status = BeginRequest(FileHandle, nullptr, &r);
+    NTSTATUS status = BeginRequest(FileHandle, NULL, &r);
     if (!NT_SUCCESS(status))
         return status;
     if (!r.File->WriteAccess)
         return AbortRequest(&r, STATUS_ACCESS_DENIED);
-    return InformationIrp(&r, IoStatusBlock, nullptr, 0, 0, IRP_MJ_FLUSH_BUFFERS);
+    return InformationIrp(&r, IoStatusBlock, NULL, 0, 0, IRP_MJ_FLUSH_BUFFERS, NULL);
 }
 
 // Kernel-mode queries on a referenced file object.
 static NTSTATUS QueryObject(PFILE_OBJECT FileObject, ULONG Class, ULONG Length, PVOID Buffer, PULONG Returned, UCHAR major) {
     ObfReferenceObject(FileObject);
-    IOP_REQUEST r = {FileObject, FileObject->DeviceObject, nullptr, (FileObject->Flags & FO_SYNCHRONOUS_IO) != 0};
+    IOP_REQUEST r = {FileObject, FileObject->DeviceObject, NULL, (FileObject->Flags & FO_SYNCHRONOUS_IO) != 0};
     if (r.Synchronous)
         AcquireFileObjectLock(FileObject);
     IO_STATUS_BLOCK iosb;
     iosb.Information = 0;
-    NTSTATUS status = InformationIrp(&r, &iosb, Buffer, Length, Class, major);
+    NTSTATUS status = InformationIrp(&r, &iosb, Buffer, Length, Class, major, NULL);
     if (Returned)
         *Returned = iosb.Information;
     return status;
@@ -787,18 +786,18 @@ static NTSTATUS QueryObject(PFILE_OBJECT FileObject, ULONG Class, ULONG Length, 
 
 XBAPI NTSTATUS NTAPI IoQueryFileInformation(PFILE_OBJECT FileObject, FILE_INFORMATION_CLASS FileInformationClass, ULONG Length, PVOID FileInformation,
                                             PULONG ReturnedLength) {
-    return QueryObject(FileObject, FileInformationClass, Length, FileInformation, ReturnedLength, IRP_MJ_QUERY_INFORMATION);
+    return QueryObject(FileObject, (ULONG)FileInformationClass, Length, FileInformation, ReturnedLength, IRP_MJ_QUERY_INFORMATION);
 }
 
 XBAPI NTSTATUS NTAPI IoQueryVolumeInformation(PFILE_OBJECT FileObject, FS_INFORMATION_CLASS FsInformationClass, ULONG Length, PVOID FsInformation,
                                               PULONG ReturnedLength) {
-    return QueryObject(FileObject, FsInformationClass, Length, FsInformation, ReturnedLength, IRP_MJ_QUERY_VOLUME_INFORMATION);
+    return QueryObject(FileObject, (ULONG)FsInformationClass, Length, FsInformation, ReturnedLength, IRP_MJ_QUERY_VOLUME_INFORMATION);
 }
 
 XBAPI NTSTATUS NTAPI NtDeleteFile(POBJECT_ATTRIBUTES ObjectAttributes) {
     HANDLE h;
     IO_STATUS_BLOCK iosb;
-    NTSTATUS status = IoCreateFile(&h, DELETE, ObjectAttributes, &iosb, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+    NTSTATUS status = IoCreateFile(&h, DELETE, ObjectAttributes, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
                                    FILE_SYNCHRONOUS_IO_NONALERT, 0);
     if (!NT_SUCCESS(status))
         return status;
@@ -811,7 +810,7 @@ XBAPI NTSTATUS NTAPI NtDeleteFile(POBJECT_ATTRIBUTES ObjectAttributes) {
 XBAPI NTSTATUS NTAPI NtQueryFullAttributesFile(POBJECT_ATTRIBUTES ObjectAttributes, PFILE_NETWORK_OPEN_INFORMATION FileInformation) {
     HANDLE h;
     IO_STATUS_BLOCK iosb;
-    NTSTATUS status = IoCreateFile(&h, FILE_READ_ATTRIBUTES, ObjectAttributes, &iosb, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    NTSTATUS status = IoCreateFile(&h, FILE_READ_ATTRIBUTES, ObjectAttributes, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, 0);
     if (!NT_SUCCESS(status))
         return status;
@@ -822,18 +821,18 @@ XBAPI NTSTATUS NTAPI NtQueryFullAttributesFile(POBJECT_ATTRIBUTES ObjectAttribut
 
 // --- Completion ports (spec/stock/11 §6)
 
-struct IO_MINI_COMPLETION_PACKET {
+typedef struct _IO_MINI_COMPLETION_PACKET {
     LIST_ENTRY ListEntry;
     ULONG PacketType; // 1 (an IRP has 0 at the same offset)
     PVOID KeyContext;
     PVOID ApcContext;
     NTSTATUS IoStatus;
     ULONG_PTR IoStatusInformation;
-};
-static_assert(sizeof(IO_MINI_COMPLETION_PACKET) == 0x1C);
+} IO_MINI_COMPLETION_PACKET;
+XK_SIZE(IO_MINI_COMPLETION_PACKET, 0x1C);
 
 static void FreeCompletionEntry(PLIST_ENTRY e) {
-    auto mini = CONTAINING_RECORD(e, IO_MINI_COMPLETION_PACKET, ListEntry);
+    IO_MINI_COMPLETION_PACKET *mini = CONTAINING_RECORD(e, IO_MINI_COMPLETION_PACKET, ListEntry);
     if (mini->PacketType)
         ExFreePool(mini);
     else
@@ -862,7 +861,7 @@ XBAPI NTSTATUS NTAPI NtCreateIoCompletion(PHANDLE IoCompletionHandle, ACCESS_MAS
 }
 
 XBAPI NTSTATUS NTAPI IoSetIoCompletion(PVOID IoCompletion, PVOID KeyContext, PVOID ApcContext, NTSTATUS IoStatus, ULONG_PTR IoStatusInformation) {
-    auto p = (IO_MINI_COMPLETION_PACKET *)ExAllocatePoolWithTag(sizeof(IO_MINI_COMPLETION_PACKET), ' pcI');
+    IO_MINI_COMPLETION_PACKET *p = (IO_MINI_COMPLETION_PACKET *)ExAllocatePoolWithTag(sizeof(IO_MINI_COMPLETION_PACKET), ' pcI');
     if (!p)
         return STATUS_INSUFFICIENT_RESOURCES;
     p->PacketType = 1;
@@ -894,7 +893,7 @@ XBAPI NTSTATUS NTAPI NtRemoveIoCompletion(HANDLE IoCompletionHandle, PVOID *KeyC
     if ((ULONG)e == (ULONG)STATUS_TIMEOUT || (ULONG)e == (ULONG)STATUS_USER_APC) {
         status = (NTSTATUS)(ULONG)e;
     } else {
-        auto mini = CONTAINING_RECORD(e, IO_MINI_COMPLETION_PACKET, ListEntry);
+        IO_MINI_COMPLETION_PACKET *mini = CONTAINING_RECORD(e, IO_MINI_COMPLETION_PACKET, ListEntry);
         if (mini->PacketType) {
             *KeyContext = mini->KeyContext;
             *ApcContext = mini->ApcContext;
@@ -914,9 +913,9 @@ XBAPI NTSTATUS NTAPI NtRemoveIoCompletion(HANDLE IoCompletionHandle, PVOID *KeyC
     return status;
 }
 
-struct IO_COMPLETION_BASIC_INFORMATION {
+typedef struct _IO_COMPLETION_BASIC_INFORMATION {
     LONG Depth;
-};
+} IO_COMPLETION_BASIC_INFORMATION;
 
 XBAPI NTSTATUS NTAPI NtQueryIoCompletion(HANDLE IoCompletionHandle, IO_COMPLETION_BASIC_INFORMATION *Information) {
     PKQUEUE q;
@@ -941,28 +940,28 @@ XBAPI void NTAPI NtUserIoApcDispatcher(PVOID ApcContext, PIO_STATUS_BLOCK IoStat
 // --- OXOS's own files, by path (io.h)
 
 NTSTATUS CreateFile(const char *Path, ACCESS_MASK Access, ULONG Share, ULONG Disposition, ULONG Options, HANDLE *File, ULONGLONG Size) {
-    OBJECT_STRING name = objects::ObjectName(Path);
-    OBJECT_ATTRIBUTES attributes = {nullptr, &name, OBJ_CASE_INSENSITIVE};
+    OBJECT_STRING name = ObjectName(Path);
+    OBJECT_ATTRIBUTES attributes = {NULL, &name, OBJ_CASE_INSENSITIVE};
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER allocation;
     allocation.QuadPart = (LONGLONG)Size;
     ULONG fileAttributes = Options & FILE_DIRECTORY_FILE ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-    return NtCreateFile(File, Access | SYNCHRONIZE, &attributes, &iosb, Size ? &allocation : nullptr, fileAttributes, Share, Disposition,
+    return NtCreateFile(File, Access | SYNCHRONIZE, &attributes, &iosb, Size ? &allocation : NULL, fileAttributes, Share, Disposition,
                         Options | FILE_SYNCHRONOUS_IO_NONALERT);
 }
 
 NTSTATUS OpenFile(const char *Path, ACCESS_MASK Access, ULONG Share, ULONG Options, HANDLE *File) {
-    return CreateFile(Path, Access, Share, FILE_OPEN, Options, File);
+    return CreateFile(Path, Access, Share, FILE_OPEN, Options, File, 0);
 }
 
 NTSTATUS DeleteFile(const char *Path) {
-    OBJECT_STRING name = objects::ObjectName(Path);
-    OBJECT_ATTRIBUTES attributes = {nullptr, &name, OBJ_CASE_INSENSITIVE};
+    OBJECT_STRING name = ObjectName(Path);
+    OBJECT_ATTRIBUTES attributes = {NULL, &name, OBJ_CASE_INSENSITIVE};
     return NtDeleteFile(&attributes);
 }
 
 NTSTATUS RenameFile(HANDLE File, const char *NewName, bool Replace) {
-    FILE_RENAME_INFORMATION rename = {Replace, nullptr, objects::ObjectName(NewName)};
+    FILE_RENAME_INFORMATION rename = {Replace, NULL, ObjectName(NewName)};
     IO_STATUS_BLOCK iosb;
     return NtSetInformationFile(File, &iosb, &rename, sizeof(rename), FileRenameInformation);
 }
@@ -974,5 +973,3 @@ bool PathExists(const char *Path) {
     NtClose(file);
     return true;
 }
-
-} // namespace xk::io

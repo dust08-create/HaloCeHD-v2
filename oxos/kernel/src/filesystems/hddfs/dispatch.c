@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // FATX: IRP dispatch — create, cleanup/close, read/write, information, directory and volume queries (spec/stock/04b).
 #include <filesystems/hddfs/hddfs.h>
 #include <diagnostics/diagnostics.h>
@@ -6,11 +7,9 @@
 #include <filesystems/hddfs/read_plan.h>
 #include <core/core.h>
 
-namespace xk::filesystems {
-
 XK_PERSIST bool ExfatShownAsFatx; // filesystems.h
 
-static NTSTATUS HDDFSComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information = 0) {
+static NTSTATUS HDDFSComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = Information;
     IofCompleteRequest(Irp, 0);
@@ -44,20 +43,28 @@ static void HDDFSSplitElement(OBJECT_STRING *rest, OBJECT_STRING *element) {
     USHORT n = 0;
     while (n < rest->Length && rest->Buffer[n] != '\\')
         n++;
-    *element = {n, n, rest->Buffer};
+    element->Length = n;
+    element->MaximumLength = n;
+    element->Buffer = rest->Buffer;
     rest->Buffer += n;
     rest->Length = (USHORT)(rest->Length - n);
 }
 
 // Opens hold one FCB reference (dropped at CLOSE) and one cleanup count (dropped at CLEANUP).
 static NTSTATUS HDDFSOpenFcb(HDDFS_VOLUME *v, PIO_STACK_LOCATION s, HDDFS_FCB *f, PFILE_OBJECT fo) {
+    (void)v;
     ACCESS_MASK access = s->Parameters.Create.DesiredAccess;
     ULONG share = s->Parameters.Create.ShareAccess;
-    NTSTATUS status = f->CleanupCount ? IoCheckShareAccess(access, share, fo, &f->ShareAccess, TRUE) : (IoSetShareAccess(access, share, fo, &f->ShareAccess),
-                                      STATUS_SUCCESS);
+    NTSTATUS status;
+    if (f->CleanupCount) {
+        status = IoCheckShareAccess(access, share, fo, &f->ShareAccess, TRUE);
+    } else {
+        IoSetShareAccess(access, share, fo, &f->ShareAccess);
+        status = STATUS_SUCCESS;
+    }
     if (!NT_SUCCESS(status))
         return status;
-    auto ccb = (HDDFS_CCB *)ExAllocatePoolWithTag(sizeof(HDDFS_CCB), 'cxtF');
+    HDDFS_CCB *ccb = (HDDFS_CCB *)ExAllocatePoolWithTag(sizeof(HDDFS_CCB), 'cxtF');
     if (!ccb) {
         IoRemoveShareAccess(fo, &f->ShareAccess);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -76,7 +83,7 @@ static NTSTATUS HDDFSCommonCreate(HDDFS_VOLUME *v, PIRP Irp, ULONG_PTR *Informat
     ULONG options = s->Parameters.Create.Options & 0xFFFFFF, disposition = s->Parameters.Create.Options >> 24;
     UCHAR attributes = (UCHAR)(s->Parameters.Create.FileAttributes & 0x37) & ~FILE_ATTRIBUTE_DIRECTORY;
     OBJECT_STRING rest = *s->Parameters.Create.RemainingName;
-    bool openTarget = s->Flags & 4; // SL_OPEN_TARGET_DIRECTORY (rename)
+    bool openTarget = (s->Flags & 4) != 0; // SL_OPEN_TARGET_DIRECTORY (rename)
 
     if (v->Dismounted)
         return (NTSTATUS)0xC000026E; // STATUS_VOLUME_DISMOUNTED
@@ -207,7 +214,7 @@ static NTSTATUS HDDFSCommonCreate(HDDFS_VOLUME *v, PIRP Irp, ULONG_PTR *Informat
             } else if (trailingSlash && (options & FILE_NON_DIRECTORY_FILE)) {
                 status = STATUS_OBJECT_NAME_INVALID;
             } else {
-                bool isDir = options & FILE_DIRECTORY_FILE;
+                bool isDir = (options & FILE_DIRECTORY_FILE) != 0;
                 UCHAR attrs = (UCHAR)(attributes | (isDir ? FILE_ATTRIBUTE_DIRECTORY : 0));
                 status = HDDFSCheckAttributes(access, options, attrs, true);
                 ULONG first = 0;
@@ -260,11 +267,10 @@ static NTSTATUS HDDFSCommonCreate(HDDFS_VOLUME *v, PIRP Irp, ULONG_PTR *Informat
     ULONG info = created ? FILE_CREATED : FILE_OPENED;
     if (NT_SUCCESS(status))
         status = HDDFSOpenFcb(v, s, f, fo);
-    if (NT_SUCCESS(status) && !created &&
-        (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF)) {
+    if (NT_SUCCESS(status) && !created && (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF)) {
         f->Attributes = (UCHAR)(attributes | FILE_ATTRIBUTE_ARCHIVE);
         f->LastWriteTime = HDDFSCurrentTimestamp();
-        status = HDDFSSetFileSize(v, f, 0);
+        status = HDDFSSetFileSize(v, f, 0, false);
         if (NT_SUCCESS(status)) {
             info = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
         } else {
@@ -272,7 +278,7 @@ static NTSTATUS HDDFSCommonCreate(HDDFS_VOLUME *v, PIRP Irp, ULONG_PTR *Informat
             f->CleanupCount--;
             f->ReferenceCount--;
             ExFreePool(fo->FsContext2);
-            fo->FsContext = fo->FsContext2 = nullptr;
+            fo->FsContext = fo->FsContext2 = NULL;
         }
     }
     if (NT_SUCCESS(status) && (options & FILE_DELETE_ON_CLOSE) && !(f->Flags & FCB_DIRECTORY))
@@ -297,13 +303,13 @@ static NTSTATUS NTAPI HDDFSFsdCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     // call flushes again (HDDFSWroteSinceFlush stays set).
     NTSTATUS flushed = HDDFSEndCall(v, status);
     if (NT_SUCCESS(status) && !NT_SUCCESS(flushed))
-        hardware::ide::H720Game.CreateFlushLost++;
+        H720Game.CreateFlushLost++;
     else
         status = flushed;
 #else
     status = HDDFSEndCall(v, status);
 #endif
-    HDDFSGrowSweep(); // a growing file that waited long enough is published here (its errors are counted, not this create's)
+    HDDFSGrowSweep(false); // a growing file that waited long enough is published here (its errors are counted, not this create's)
     HDDFSReleaseVolume(v);
     return HDDFSComplete(Irp, status, NT_SUCCESS(status) ? info : 0);
 }
@@ -325,7 +331,7 @@ static NTSTATUS NTAPI HDDFSFsdCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         status = HDDFSEndCall(v, status);
         HDDFSReleaseVolume(v);
     }
-    return HDDFSComplete(Irp, status);
+    return HDDFSComplete(Irp, status, 0);
 }
 
 static NTSTATUS NTAPI HDDFSFsdClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
@@ -336,83 +342,83 @@ static NTSTATUS NTAPI HDDFSFsdClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         HDDFSAcquireVolume(v);
         if (fo->FsContext2)
             ExFreePool(fo->FsContext2);
-        fo->FsContext = fo->FsContext2 = nullptr;
+        fo->FsContext = fo->FsContext2 = NULL;
         HDDFSDereferenceFcb(f);
         HDDFSReleaseVolume(v);
     }
-    return HDDFSComplete(Irp, STATUS_SUCCESS);
+    return HDDFSComplete(Irp, STATUS_SUCCESS, 0);
 }
 
 // --- Read / write
 
 // One disk read of whole sectors, timed for the counters.
 static NTSTATUS HDDFSTimedRead(HDDFS_VOLUME *v, LONGLONG disk, PVOID buffer, ULONG length) {
-    auto &st = hardware::ide::H720Stats;
-    ULONG t0 = hardware::ide::H720Now();
+    ULONG t0 = H720Now();
     NTSTATUS status = HDDFSDeviceIo(v, IRP_MJ_READ, disk, buffer, length);
-    ULONG dt = hardware::ide::H720Now() - t0;
-    hardware::ide::H720AddTicks(st.DirectTicksLow, st.DirectTicksHigh, dt);
-    hardware::ide::H720AddTicks(st.IrpTicksLow, st.IrpTicksHigh, dt);
-    st.IrpCalls++;
-    if (dt > st.IrpTicksMax)
-        st.IrpTicksMax = dt;
-    st.DirectCmds++;
-    st.DirectBytes += length;
+    ULONG dt = H720Now() - t0;
+    H720AddTicks(&H720Stats.DirectTicksLow, &H720Stats.DirectTicksHigh, dt);
+    H720AddTicks(&H720Stats.IrpTicksLow, &H720Stats.IrpTicksHigh, dt);
+    H720Stats.IrpCalls++;
+    if (dt > H720Stats.IrpTicksMax)
+        H720Stats.IrpTicksMax = dt;
+    H720Stats.DirectCmds++;
+    H720Stats.DirectBytes += length;
     return status;
 }
 
-static_assert(HDDFS_TOUCH_PAGE_SIZE == PAGE_SIZE);
+XK_STATIC_ASSERT(HDDFS_TOUCH_PAGE_SIZE == PAGE_SIZE, "HDDFS_TOUCH_PAGE_SIZE");
 
-// throughCache: the caller's buffer must be written by the processor (a random-access file's cached read), never by a disk transfer. Reads are cut by
-// HDDFSPlanRun and HDDFSTransferRun (read_plan.h, the pull request's code): whole sectors in one command straight to the buffer, the bytes before and after them
-// (and every read the disk may not fill) through the block cache. What HDDFSTransferRun needs from the volume: the disk, the block cache, one byte touched; ours
-// adds the counters (the split pieces are counted in HDDFSTransfer from the same plan) and the read of a write's pages.
-struct HDDFS_RUN_ENV {
-    static constexpr ULONG BLOCK = HDDFS_BLOCK_SIZE;
-    HDDFS_VOLUME *V;
-    // One byte of a page of a split read's destination, read and written back by the processor: a reserved page is committed through the title's exception
-    // handler, as the old copy out of the cache did, before the disk is programmed (its transfer refuses an uncommitted page).
-    void TouchByte(PUCHAR address) {
-        volatile UCHAR *q = address;
-        *q = *q;
+// One byte of a page of a split read's destination, read and written back by the processor: a reserved page is committed through the title's exception
+// handler, as the old copy out of the cache did, before the disk is programmed (its transfer refuses an uncommitted page).
+static void HDDFSTouchByte(PUCHAR address) {
+    volatile UCHAR *q = address;
+    *q = *q;
+}
+
+static NTSTATUS HDDFSDirectOp(void *ctx, bool write, LONGLONG disk, PUCHAR buffer, ULONG bytes) {
+    HDDFS_VOLUME *v = (HDDFS_VOLUME *)ctx;
+    if (write) {
+        // The disk takes the data from the caller's pages: one byte of every page is read first (never written: the buffer may be read-only), so a reserved
+        // page is committed through the title's exception handler, as the processor's copy would, before the transfer refuses it.
+        for (PUCHAR p = buffer; p < buffer + bytes; p = (PUCHAR)(((ULONG_PTR)p + PAGE_SIZE) & ~(ULONG_PTR)(PAGE_SIZE - 1)))
+            (void)*(volatile UCHAR *)p;
+        HDDFSInvalidateRange(v, disk, bytes);
+        return HDDFSDeviceIo(v, IRP_MJ_WRITE, disk, buffer, bytes);
     }
-    NTSTATUS Direct(bool write, LONGLONG disk, PUCHAR buffer, ULONG bytes) {
+    return HDDFSTimedRead(v, disk, buffer, bytes);
+}
+
+static NTSTATUS HDDFSCacheOp(void *ctx, bool write, LONGLONG disk, PUCHAR buffer, ULONG bytes) {
+    HDDFS_VOLUME *v = (HDDFS_VOLUME *)ctx;
+    LONGLONG block = disk & ~(LONGLONG)(HDDFS_BLOCK_SIZE - 1);
+    ULONG start = (ULONG)(disk - block);
+    PUCHAR data;
+    ULONG cmdsBefore = H720Stats.Cmds, t0 = H720Now();
+    NTSTATUS status = HDDFSMapBlock(v, block, &data);
+    H720AddTicks(&H720Stats.CacheTicksLow, &H720Stats.CacheTicksHigh, H720Now() - t0);
+    H720Stats.CacheBlocks++;
+    H720Stats.CacheBytes += bytes;
+    if (H720Stats.Cmds != cmdsBefore)
+        H720Stats.CacheMisses++;
+    if (NT_SUCCESS(status)) {
         if (write) {
-            // The disk takes the data from the caller's pages: one byte of every page is read first (never written: the buffer may be read-only), so a reserved
-            // page is committed through the title's exception handler, as the processor's copy would, before the transfer refuses it.
-            for (PUCHAR p = buffer; p < buffer + bytes; p = (PUCHAR)(((ULONG_PTR)p + PAGE_SIZE) & ~(ULONG_PTR)(PAGE_SIZE - 1)))
-                (void)*(volatile UCHAR *)p;
-            HDDFSInvalidateRange(V, disk, bytes);
-            return HDDFSDeviceIo(V, IRP_MJ_WRITE, disk, buffer, bytes);
+            memcpy(data + start, buffer, bytes);
+            status = HDDFSWriteBlockRange(v, block, start, bytes);
+        } else {
+            memcpy(buffer, data + start, bytes);
         }
-        return HDDFSTimedRead(V, disk, buffer, bytes);
     }
-    NTSTATUS Cache(bool write, LONGLONG disk, PUCHAR buffer, ULONG bytes) {
-        auto &st = hardware::ide::H720Stats;
-        LONGLONG block = disk & ~(LONGLONG)(HDDFS_BLOCK_SIZE - 1);
-        ULONG start = (ULONG)(disk - block);
-        PUCHAR data;
-        ULONG cmdsBefore = st.Cmds, t0 = hardware::ide::H720Now();
-        NTSTATUS status = HDDFSMapBlock(V, block, &data);
-        hardware::ide::H720AddTicks(st.CacheTicksLow, st.CacheTicksHigh, hardware::ide::H720Now() - t0);
-        st.CacheBlocks++;
-        st.CacheBytes += bytes;
-        if (st.Cmds != cmdsBefore)
-            st.CacheMisses++;
-        if (NT_SUCCESS(status)) {
-            if (write) {
-                memcpy(data + start, buffer, bytes);
-                status = HDDFSWriteBlockRange(V, block, start, bytes);
-            } else {
-                memcpy(buffer, data + start, bytes);
-            }
-        }
-        return status;
-    }
+    return status;
+}
+
+static const HDDFS_TRANSFER_OPS HDDFSTransferOps = {
+    HDDFS_BLOCK_SIZE,
+    HDDFSTouchByte,
+    HDDFSDirectOp,
+    HDDFSCacheOp,
 };
 
-static NTSTATUS HDDFSTransfer(HDDFS_VOLUME *v, HDDFS_FCB *f, bool write, ULONGLONG offset, PUCHAR buffer, ULONG length, bool throughCache = false) {
-    HDDFS_RUN_ENV env = {v};
+static NTSTATUS HDDFSTransfer(HDDFS_VOLUME *v, HDDFS_FCB *f, bool write, ULONGLONG offset, PUCHAR buffer, ULONG length, bool throughCache) {
     bool afterMiddle = false; // the previous piece was whole sectors of a split read: a piece of the cache that follows is its tail
     while (length) {
         ULONG within = (ULONG)offset & (v->BytesPerCluster - 1), cluster;
@@ -433,23 +439,22 @@ static NTSTATUS HDDFSTransfer(HDDFS_VOLUME *v, HDDFS_FCB *f, bool write, ULONGLO
             run = length;
         LONGLONG disk = HDDFSClusterOffset(v, cluster) + within;
         ULONG mask = v->SectorSize - 1;
-        // The plan HDDFSTransferRun will make (the same arguments), for the split counters and the switch: with SplitOn clear, a read that would be split goes
+        // The plan HDDFSTransferRunC will make (the same arguments), for the split counters and the switch: with SplitOn clear, a read that would be split goes
         // through the block cache whole, as before the split.
-        auto &stats = hardware::ide::H720Stats;
         bool through = throughCache, directBuffer = !through && !((ULONG)(ULONG_PTR)buffer & 3);
-        HDDFS_PLAN plan = HDDFSPlanRun((ULONG)disk, run, mask, HDDFS_RUN_ENV::BLOCK, directBuffer, write);
-        if ((plan.Kind == HDDFS_PIECE_HEAD || plan.Kind == HDDFS_PIECE_MIDDLE) && !stats.SplitOn) {
+        HDDFS_PLAN plan = HDDFSPlanRun((ULONG)disk, run, mask, HDDFS_BLOCK_SIZE, directBuffer, write);
+        if ((plan.Kind == HDDFS_PIECE_HEAD || plan.Kind == HDDFS_PIECE_MIDDLE) && !H720Stats.SplitOn) {
             through = true;
             plan.Kind = HDDFS_PIECE_CACHE;
         }
-        stats.SplitHead += plan.Kind == HDDFS_PIECE_HEAD;
-        stats.SplitDirect += plan.Kind == HDDFS_PIECE_MIDDLE;
-        stats.SplitTail += plan.Kind == HDDFS_PIECE_CACHE && afterMiddle; // the bytes after the whole sectors of a split read (fewer than a block)
+        H720Stats.SplitHead += (plan.Kind == HDDFS_PIECE_HEAD);
+        H720Stats.SplitDirect += (plan.Kind == HDDFS_PIECE_MIDDLE);
+        H720Stats.SplitTail += (plan.Kind == HDDFS_PIECE_CACHE && afterMiddle); // the bytes after the whole sectors of a split read (fewer than a block)
         ULONG used = 0;
-        status = HDDFSTransferRun(env, disk, run, buffer, through, write, mask, used);
+        status = HDDFSTransferRunC(&HDDFSTransferOps, v, disk, run, buffer, through, write, mask, &used);
         if (!NT_SUCCESS(status))
             return status;
-        afterMiddle = plan.Kind == HDDFS_PIECE_MIDDLE;
+        afterMiddle = (plan.Kind == HDDFS_PIECE_MIDDLE);
         run = used;
         offset += run;
         buffer += run;
@@ -459,13 +464,12 @@ static NTSTATUS HDDFSTransfer(HDDFS_VOLUME *v, HDDFS_FCB *f, bool write, ULONGLO
 }
 
 // Scatter/gather: one page-sized piece of the transfer per segment element (spec/stock/11 §5).
-static NTSTATUS HDDFSTransferIrp(HDDFS_VOLUME *v, HDDFS_FCB *f, PIRP Irp, bool write, ULONGLONG offset, PUCHAR buffer, ULONG length,
-                                 bool throughCache = false) {
+static NTSTATUS HDDFSTransferIrp(HDDFS_VOLUME *v, HDDFS_FCB *f, PIRP Irp, bool write, ULONGLONG offset, PUCHAR buffer, ULONG length, bool throughCache) {
     if (!Irp->SegmentArray)
         return HDDFSTransfer(v, f, write, offset, buffer, length, throughCache);
     for (ULONG i = 0; length; i++) {
         ULONG run = length < PAGE_SIZE ? length : PAGE_SIZE;
-        NTSTATUS status = HDDFSTransfer(v, f, write, offset, (PUCHAR)Irp->SegmentArray[i].Buffer, run);
+        NTSTATUS status = HDDFSTransfer(v, f, write, offset, (PUCHAR)Irp->SegmentArray[i].Buffer, run, false);
         if (!NT_SUCCESS(status))
             return status;
         offset += run;
@@ -478,28 +482,28 @@ static NTSTATUS HDDFSTransferIrp(HDDFS_VOLUME *v, HDDFS_FCB *f, PIRP Irp, bool w
 // Debug (serial builds): a title that reads the same thing again and again. The last 8 reads are kept; when a read repeats the one before it exactly, they are
 // printed once, then the repeat count at each power of two. Each keeps a copy of the file's name and size: its FCB may be closed and freed by the time the
 // log is printed (a dashboard's repeated read after a quick reboot stopped a serial kernel on a freed FCB, 2026-11-17).
-constexpr ULONG READ_LOG_NAME = 32; // characters of the file's name kept
-struct HDDFS_READ_LOG {
-    HDDFS_FCB *Fcb;            // which file (compared, never followed)
-    char Name[READ_LOG_NAME];  // its name, cut to READ_LOG_NAME characters
+#define READ_LOG_NAME 32U // characters of the file's name kept
+typedef struct _HDDFS_READ_LOG {
+    HDDFS_FCB *Fcb;           // which file (compared, never followed)
+    char Name[READ_LOG_NAME]; // its name, cut to READ_LOG_NAME characters
     ULONG NameLength;
     ULONG FileSize;
     ULONGLONG Offset;
     ULONG Length, Done;
     NTSTATUS Status;
-};
+} HDDFS_READ_LOG;
 static HDDFS_READ_LOG HDDFSReadLog[8];
 static ULONG HDDFSReadCount, HDDFSRepeats;
 
 static void HDDFSLogRead(HDDFS_FCB *f, ULONGLONG offset, ULONG length, NTSTATUS status, ULONG done) {
-    HDDFS_READ_LOG &last = HDDFSReadLog[(HDDFSReadCount - 1) & 7];
-    if (HDDFSReadCount && last.Fcb == f && last.Offset == offset && last.Length == length) {
+    HDDFS_READ_LOG *last = &HDDFSReadLog[(HDDFSReadCount - 1) & 7];
+    if (HDDFSReadCount && last->Fcb == f && last->Offset == offset && last->Length == length) {
         HDDFSRepeats++;
         if (HDDFSRepeats == 1) {
             for (ULONG i = HDDFSReadCount > 8 ? HDDFSReadCount - 8 : 0; i < HDDFSReadCount; i++) {
-                HDDFS_READ_LOG &r = HDDFSReadLog[i & 7];
-                XK_SERIAL("hddfs: read %.*s size %lx offset %lx length %lx -> %08lx, %lx bytes\n", (int)r.NameLength, r.Name, r.FileSize, (ULONG)r.Offset,
-                          r.Length, (ULONG)r.Status, r.Done);
+                HDDFS_READ_LOG *r = &HDDFSReadLog[i & 7];
+                XK_SERIAL("hddfs: read %.*s size %lx offset %lx length %lx -> %08lx, %lx bytes\n", (int)r->NameLength, r->Name, r->FileSize, (ULONG)r->Offset,
+                          r->Length, (ULONG)r->Status, r->Done);
             }
         }
         if (!(HDDFSRepeats & (HDDFSRepeats - 1))) {
@@ -509,15 +513,15 @@ static void HDDFSLogRead(HDDFS_FCB *f, ULONGLONG offset, ULONG length, NTSTATUS 
         return;
     }
     HDDFSRepeats = 0;
-    HDDFS_READ_LOG &entry = HDDFSReadLog[HDDFSReadCount++ & 7];
-    entry.Fcb = f;
-    entry.NameLength = f->NameLength < READ_LOG_NAME ? f->NameLength : READ_LOG_NAME;
-    memcpy(entry.Name, f->Name, entry.NameLength);
-    entry.FileSize = f->FileSize;
-    entry.Offset = offset;
-    entry.Length = length;
-    entry.Done = done;
-    entry.Status = status;
+    HDDFS_READ_LOG *entry = &HDDFSReadLog[HDDFSReadCount++ & 7];
+    entry->Fcb = f;
+    entry->NameLength = f->NameLength < READ_LOG_NAME ? f->NameLength : READ_LOG_NAME;
+    memcpy(entry->Name, f->Name, entry->NameLength);
+    entry->FileSize = f->FileSize;
+    entry->Offset = offset;
+    entry->Length = length;
+    entry->Done = done;
+    entry->Status = status;
 }
 #endif
 
@@ -531,7 +535,7 @@ static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     LARGE_INTEGER offset = s->Parameters.Read.ByteOffset;
     PUCHAR buffer = (PUCHAR)Irp->UserBuffer;
     if (!f || (f->Flags & FCB_DIRECTORY))
-        return HDDFSComplete(Irp, STATUS_INVALID_DEVICE_REQUEST);
+        return HDDFSComplete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     if (f->Flags & FCB_VOLUME) {
         // Raw access to the partition through a volume handle: pass down unchanged (exFAT: a folder partition has no sectors of its own, see
         // EXFATVolumeTransfer).
@@ -545,7 +549,7 @@ static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     // reads files that way).
     bool unaligned = ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) || Irp->SegmentArray) && ((offset.LowPart | length) & (v->SectorSize - 1));
     if (write && unaligned)
-        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER);
+        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     // The reference pends exactly one kind of transfer (spec/stock/04b, asynchronous completion): a non-cached one on an asynchronous file object (no
     // FO_SYNCHRONOUS_IO) that reaches the disk: length above 0, sector-aligned, a read starting inside the file, a write that does not extend it. It decides
     // before the transfer, so the caller gets STATUS_PENDING whatever the disk then reports, and the result arrives in its I/O status block. Titles depend on
@@ -576,9 +580,9 @@ static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         else if (length && end > size)
             status = HDDFSSetFileSize(v, f, end, growLate);
         if (NT_SUCCESS(status) && length)
-            status = HDDFSTransferIrp(v, f, Irp, true, (ULONGLONG)offset.QuadPart, buffer, length);
+            status = HDDFSTransferIrp(v, f, Irp, true, (ULONGLONG)offset.QuadPart, buffer, length, false);
         if (NT_SUCCESS(status) && growLate && !defer)
-            status = HDDFSBarrier(v); // the data is on the disk before the entry publishes the new size
+            status = HDDFSBarrier(v, false); // the data is on the disk before the entry publishes the new size
         if (NT_SUCCESS(status) && growLate) {
             f->FileSize = (ULONG)end;
             f->Flags |= FCB_DIRENT_DIRTY;
@@ -608,17 +612,15 @@ static NTSTATUS NTAPI HDDFSFsdReadWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             // processor then writes the caller's buffer itself, so a title that reserves memory and commits each page from its exception handler when it is
             // first touched gets its data, where a disk transfer would leave pages it has not committed yet empty.
             bool throughCache = !(Irp->Flags & IRP_NOCACHE) && !Irp->SegmentArray && (fo->Flags & FO_RANDOM_ACCESS);
-            {   // H720 probe 1b counters: what the title asks for
-                auto &st = hardware::ide::H720Stats;
-                st.RdCalls++;
-                st.RdBytes += done;
-                st.HistRdSize[hardware::ide::H720ReadSizeBucket(done)]++;
-                st.RdUnalignedStart += (offset.LowPart & (v->SectorSize - 1)) != 0;
-                st.RdUnalignedEnd += ((offset.LowPart + done) & (v->SectorSize - 1)) != 0;
-                st.ThroughCacheReads += throughCache;
-                st.UnalignedBufReads += ((ULONG)buffer & 3) != 0;
-                st.SgReads += Irp->SegmentArray != nullptr;
-            }
+            // H720 probe 1b counters: what the title asks for
+            H720Stats.RdCalls++;
+            H720Stats.RdBytes += done;
+            H720Stats.HistRdSize[H720ReadSizeBucket(done)]++;
+            H720Stats.RdUnalignedStart += ((offset.LowPart & (v->SectorSize - 1)) != 0);
+            H720Stats.RdUnalignedEnd += (((offset.LowPart + done) & (v->SectorSize - 1)) != 0);
+            H720Stats.ThroughCacheReads += throughCache;
+            H720Stats.UnalignedBufReads += (((ULONG)buffer & 3) != 0);
+            H720Stats.SgReads += (Irp->SegmentArray != NULL);
             status = HDDFSTransferIrp(v, f, Irp, false, (ULONGLONG)offset.QuadPart, buffer, done, throughCache);
             if (!NT_SUCCESS(status))
                 done = 0;
@@ -697,9 +699,9 @@ static NTSTATUS NTAPI HDDFSFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP
     PFILE_OBJECT fo = s->FileObject;
     HDDFS_FCB *f = HDDFSFcbOf(fo);
     ULONG len = s->Parameters.QueryFile.Length;
-    auto out = (PUCHAR)Irp->UserBuffer;
+    PUCHAR out = (PUCHAR)Irp->UserBuffer;
     if (!f || (f->Flags & FCB_VOLUME))
-        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER);
+        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     HDDFSAcquireShared(v); // reads FCB fields only; a writer changes them under the exclusive lock
     NTSTATUS status = STATUS_SUCCESS;
     ULONG info = 0;
@@ -712,7 +714,7 @@ static NTSTATUS NTAPI HDDFSFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP
         info = 40;
         break;
     case FileStandardInformation: {
-        auto p = (PULONG)out;
+        PULONG p = (PULONG)out;
         *(ULONGLONG *)p = HDDFSAllocationSize(v, f);
         p[2] = f->FileSize;
         p[3] = f->FileSizeHigh;
@@ -745,7 +747,7 @@ static NTSTATUS NTAPI HDDFSFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP
     }
     case FileNetworkOpenInformation: {
         memcpy(out, times, 32);
-        auto p = (PULONG)(out + 32);
+        PULONG p = (PULONG)(out + 32);
         *(ULONGLONG *)p = HDDFSAllocationSize(v, f);
         p[2] = f->FileSize;
         p[3] = f->FileSizeHigh;
@@ -785,8 +787,8 @@ static NTSTATUS NTAPI HDDFSFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP
 static NTSTATUS HDDFSRename(HDDFS_VOLUME *v, HDDFS_FCB *f, PFILE_OBJECT target, PUCHAR in) {
     // FILE_RENAME_INFORMATION: {BOOLEAN ReplaceIfExists; HANDLE RootDirectory; OBJECT_STRING FileName}
     BOOLEAN replace = in[0];
-    auto name = (POBJECT_STRING)(in + 8);
-    OBJECT_STRING rest = *name, element;
+    POBJECT_STRING name = (POBJECT_STRING)(in + 8);
+    OBJECT_STRING rest = *name, element = {0, 0, NULL};
     // The I/O manager resolved the target directory when one is given (RootDirectory or an absolute name).
     HDDFS_FCB *dir = target ? HDDFSFcbOf(target) : f->Parent;
     while (rest.Length) // final element of the new name
@@ -797,7 +799,7 @@ static NTSTATUS HDDFSRename(HDDFS_VOLUME *v, HDDFS_FCB *f, PFILE_OBJECT target, 
         if (p == f)
             return STATUS_INVALID_PARAMETER; // into its own subtree
     }
-    if (f->Flags & FCB_DIRECTORY && !IsListEmpty(&f->ChildList))
+    if ((f->Flags & FCB_DIRECTORY) && !IsListEmpty(&f->ChildList))
         return STATUS_ACCESS_DENIED; // open children
     // The game's partition (H720 #780, review F2): moving a folder to another parent takes several sector writes, and a power cut inside them leaves the folder
     // as an empty file with its whole tree unreachable. Refused there (the folder keeps its place; renaming it inside its parent is one sector and stays); nothing
@@ -805,13 +807,12 @@ static NTSTATUS HDDFSRename(HDDFS_VOLUME *v, HDDFS_FCB *f, PFILE_OBJECT target, 
     if ((f->Flags & FCB_DIRECTORY) && dir != f->Parent && HDDFSIsGamePartition(v))
         return (NTSTATUS)0xC00000D4; // STATUS_NOT_SAME_DEVICE
     HDDFS_ENTRY existing;
-    HDDFS_FCB tmp = {}; // a stand-in for the entry a replace deletes (it has no FCB)
-    ULONG index = ~0u; // set by HDDFSLookup only when the name exists
+    HDDFS_FCB tmp = {0}; // a stand-in for the entry a replace deletes (it has no FCB)
+    ULONG index = ~0u;   // set by HDDFSLookup only when the name exists
     NTSTATUS status = HDDFSLookup(v, dir, &element, &existing, &index);
     bool same = NT_SUCCESS(status) && dir == f->Parent && index == f->DirentIndex;
     if (NT_SUCCESS(status) && !same) {
-        if (!replace || (existing.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-            HDDFSFindOpenFcb(dir, element.Buffer, element.Length))
+        if (!replace || (existing.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || HDDFSFindOpenFcb(dir, element.Buffer, element.Length))
             return STATUS_OBJECT_NAME_COLLISION;
         tmp.Parent = dir;
         tmp.DirentIndex = index;
@@ -836,11 +837,11 @@ static NTSTATUS HDDFSRename(HDDFS_VOLUME *v, HDDFS_FCB *f, PFILE_OBJECT target, 
     bool late = !v->IsEXFAT;
     status = HDDFSCreateDirent(v, dir, &element, late ? (UCHAR)(f->Attributes & ~FILE_ATTRIBUTE_DIRECTORY) : f->Attributes, late ? 0 : f->FirstCluster, &index);
     if (NT_SUCCESS(status))
-        status = HDDFSBarrier(v); // the new, empty entry is on the disk before the old one goes
+        status = HDDFSBarrier(v, false); // the new, empty entry is on the disk before the old one goes
     if (!NT_SUCCESS(status))
         return status;
     status = HDDFSRemoveDirent(v, f);
-    NTSTATUS barrier = NT_SUCCESS(status) ? HDDFSBarrier(v) : STATUS_SUCCESS; // the old entry is gone on the disk before the new one owns the chain
+    NTSTATUS barrier = NT_SUCCESS(status) ? HDDFSBarrier(v, false) : STATUS_SUCCESS; // the old entry is gone on the disk before the new one owns the chain
     if (!NT_SUCCESS(status) && late)
         return status; // the old entry stays, and so does the new, empty one
     RemoveEntryList(&f->SiblingLink);
@@ -862,14 +863,14 @@ static NTSTATUS NTAPI HDDFSFsdSetInformation(PDEVICE_OBJECT DeviceObject, PIRP I
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
     HDDFS_FCB *f = HDDFSFcbOf(fo);
-    auto in = (PUCHAR)Irp->UserBuffer;
+    PUCHAR in = (PUCHAR)Irp->UserBuffer;
     if (!f || (f->Flags & FCB_VOLUME))
-        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER);
+        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     HDDFSAcquireVolume(v);
     NTSTATUS status = STATUS_SUCCESS;
     switch (s->Parameters.SetFile.FileInformationClass) {
     case FileBasicInformation: {
-        auto t = (PLARGE_INTEGER)in;
+        PLARGE_INTEGER t = (PLARGE_INTEGER)in;
         if (t[0].QuadPart)
             f->CreationTime = HDDFSTimeToTimestamp(&t[0]);
         if (t[1].QuadPart)
@@ -910,7 +911,7 @@ static NTSTATUS NTAPI HDDFSFsdSetInformation(PDEVICE_OBJECT DeviceObject, PIRP I
         } else if (size.QuadPart < 0) {
             status = (NTSTATUS)0xC000007F; // STATUS_DISK_FULL
         } else if (s->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation || (ULONGLONG)size.QuadPart < HDDFSFileSize64(f)) {
-            status = HDDFSSetFileSize(v, f, (ULONGLONG)size.QuadPart);
+            status = HDDFSSetFileSize(v, f, (ULONGLONG)size.QuadPart, false);
         } else if (v->IsEXFAT) { // allocation only: exFAT cannot hold clusters past the length (spec 07 §3a)
         } else { // allocation only grows the chain (FATX: sizes below 4 GB, FileSizeHigh stays 0); the size is the writes' to publish
             status = HDDFSSetFileSize(v, f, (ULONGLONG)size.QuadPart, true);
@@ -927,7 +928,7 @@ static NTSTATUS NTAPI HDDFSFsdSetInformation(PDEVICE_OBJECT DeviceObject, PIRP I
     }
     status = HDDFSEndCall(v, status);
     HDDFSReleaseVolume(v);
-    return HDDFSComplete(Irp, status);
+    return HDDFSComplete(Irp, status, 0);
 }
 
 // --- Directory enumeration (IRP_MJ_DIRECTORY_CONTROL / IRP_MN_QUERY_DIRECTORY)
@@ -937,13 +938,13 @@ static NTSTATUS NTAPI HDDFSFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
     HDDFS_FCB *f = HDDFSFcbOf(fo);
-    auto ccb = (HDDFS_CCB *)fo->FsContext2;
+    HDDFS_CCB *ccb = (HDDFS_CCB *)fo->FsContext2;
     if (s->MinorFunction != 1 || !f || !(f->Flags & FCB_DIRECTORY))
-        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER);
+        return HDDFSComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     FILE_INFORMATION_CLASS cls = s->Parameters.QueryDirectory.FileInformationClass;
     ULONG fixed = cls == FileNamesInformation ? 12 : cls == FileDirectoryInformation ? 0x40 : 0;
     if (!fixed)
-        return HDDFSComplete(Irp, STATUS_INVALID_INFO_CLASS);
+        return HDDFSComplete(Irp, STATUS_INVALID_INFO_CLASS, 0);
     HDDFSAcquireVolume(v);
     bool first = !ccb->HaveMask;
     POBJECT_STRING mask = s->Parameters.QueryDirectory.FileName;
@@ -960,9 +961,9 @@ static NTSTATUS NTAPI HDDFSFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP
         }
         first = true;
     }
-    auto out = (PUCHAR)Irp->UserBuffer;
+    PUCHAR out = (PUCHAR)Irp->UserBuffer;
     ULONG len = s->Parameters.QueryDirectory.Length, used = 0, lastEntry = 0;
-    bool single = s->Flags & SL_RETURN_SINGLE_ENTRY, any = false;
+    bool single = (s->Flags & SL_RETURN_SINGLE_ENTRY) != 0, any = false;
     NTSTATUS status = STATUS_SUCCESS;
     for (;;) {
         HDDFS_ENTRY entry, *e = &entry;
@@ -1002,7 +1003,7 @@ static NTSTATUS NTAPI HDDFSFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP
             HDDFSTimestampToTime(e->LastAccessTime, (PLARGE_INTEGER)(p + 0x10));
             HDDFSTimestampToTime(e->LastWriteTime, (PLARGE_INTEGER)(p + 0x18));
             *(PLARGE_INTEGER)(p + 0x20) = *(PLARGE_INTEGER)(p + 0x18);
-            bool isDir = e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+            bool isDir = (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             ULONGLONG size = isDir ? 0 : (ULONGLONG)e->FileSizeHigh << 32 | e->FileSize;
             *(ULONGLONG *)(p + 0x28) = size;
             *(ULONGLONG *)(p + 0x30) = (size + v->BytesPerCluster - 1) & ~(ULONGLONG)(v->BytesPerCluster - 1);
@@ -1041,25 +1042,23 @@ static HANDLE HDDFSTitleFolderHandle;
 
 // The title deleted its D: link (a dashboard such as XBMC links D: to the DVD drive instead): its folder is no disc, and reports the disk's own sector size
 // again (spec/oxos_internal/25 §2).
-void HDDFSForgetTitleFolder() {
+void HDDFSForgetTitleFolder(void) {
     if (HDDFSTitleFolderHandle) {
         NtClose(HDDFSTitleFolderHandle);
-        HDDFSTitleFolderHandle = nullptr;
+        HDDFSTitleFolderHandle = NULL;
     }
-    HDDFSTitleFolder = nullptr;
+    HDDFSTitleFolder = NULL;
 }
 
-void HDDFSRememberTitleFolder() {
+void HDDFSRememberTitleFolder(void) {
     HDDFSForgetTitleFolder(); // the previous one (the boot self-tests call this before the title does)
     HANDLE h;
-    if (!NT_SUCCESS(io::OpenFile("\\??\\D:\\", 0x0001 /*FILE_LIST_DIRECTORY*/, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE,
-                                 &h)))
+    if (!NT_SUCCESS(OpenFile("\\??\\D:\\", 0x0001 /*FILE_LIST_DIRECTORY*/, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &h)))
         return;
     PFILE_OBJECT fo;
     if (NT_SUCCESS(ObReferenceObjectByHandle(h, &IoFileObjectType, (PVOID *)&fo))) {
-        if (fo->DeviceObject && fo->DeviceObject->DriverObject == &HDDFSDriverObject) {
+        if (fo->DeviceObject && fo->DeviceObject->DriverObject == &HDDFSDriverObject)
             HDDFSTitleFolder = (HDDFS_FCB *)fo->FsContext; // the open handle keeps it
-        }
         ObfDereferenceObject(fo);
     }
     if (HDDFSTitleFolder)
@@ -1069,7 +1068,7 @@ void HDDFSRememberTitleFolder() {
 }
 
 static bool HDDFSInTitleFolder(PFILE_OBJECT fo) {
-    for (auto f = fo ? (HDDFS_FCB *)fo->FsContext : nullptr; f && HDDFSTitleFolder; f = f->Parent) {
+    for (HDDFS_FCB *f = fo ? (HDDFS_FCB *)fo->FsContext : NULL; f && HDDFSTitleFolder; f = f->Parent) {
         if (f == HDDFSTitleFolder)
             return true;
     }
@@ -1079,7 +1078,7 @@ static bool HDDFSInTitleFolder(PFILE_OBJECT fo) {
 static NTSTATUS NTAPI HDDFSFsdQueryVolumeInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     HDDFS_VOLUME *v = HDDFSVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
-    auto out = (PUCHAR)Irp->UserBuffer;
+    PUCHAR out = (PUCHAR)Irp->UserBuffer;
     ULONG len = s->Parameters.QueryVolume.Length, info = 0;
     NTSTATUS status = STATUS_SUCCESS;
     HDDFSAcquireVolume(v);
@@ -1103,7 +1102,7 @@ static NTSTATUS NTAPI HDDFSFsdQueryVolumeInformation(PDEVICE_OBJECT DeviceObject
             status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        auto p = (PULONG)out;
+        PULONG p = (PULONG)out;
         ULONG bps = v->SectorSize;
         if (bps < 2048 && HDDFSInTitleFolder(s->FileObject) && spc * bps % 2048 == 0) {
             spc = spc * bps / 2048;
@@ -1143,7 +1142,7 @@ static NTSTATUS NTAPI HDDFSFsdQueryVolumeInformation(PDEVICE_OBJECT DeviceObject
         ((PULONG)out)[1] = v->IsEXFAT ? HDDFS_MAX_NAME : FATX_MAX_NAME;
         { // the name: "FATX", or "exFAT" on an exFAT volume unless [storage] show_exfat_as_fatx = yes (spec/oxos_internal/05 §3.1)
             const char *name = v->IsEXFAT && !ExfatShownAsFatx ? "exFAT" : "FATX";
-            ULONG nameLength = strlen(name);
+            ULONG nameLength = (ULONG)strlen(name);
             ((PULONG)out)[2] = nameLength;
             info = 12;
             if (len < 12 + nameLength) {
@@ -1162,6 +1161,7 @@ static NTSTATUS NTAPI HDDFSFsdQueryVolumeInformation(PDEVICE_OBJECT DeviceObject
 }
 
 // --- Flush, device and file-system control, dismount, and the driver object
+
 static NTSTATUS NTAPI HDDFSFsdFlushOrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     // Flushing: the cache is write-through, so only the drive cache is left: pass down. Device controls on a volume handle go to the partition.
     // #790 probe 17: a flush of a file whose size is not published yet publishes it first (the drive flush the request passes down then makes the entry durable).
@@ -1174,7 +1174,7 @@ static NTSTATUS NTAPI HDDFSFsdFlushOrDeviceControl(PDEVICE_OBJECT DeviceObject, 
             NTSTATUS published = (f->Flags & FCB_GROW_PENDING) ? HDDFSGrowPublish(v, f, HDDFS_GROW_FLUSH) : STATUS_SUCCESS;
             HDDFSReleaseVolume(v);
             if (!NT_SUCCESS(published))
-                return HDDFSComplete(Irp, published);
+                return HDDFSComplete(Irp, published, 0);
         }
     }
     IoCopyCurrentIrpStackLocationToNext(Irp);
@@ -1187,8 +1187,8 @@ static NTSTATUS NTAPI HDDFSDismountVolume(PDEVICE_OBJECT DeviceObject);
 // the new file system). The reference also accepts 0x9411C / 0x98120.
 static NTSTATUS NTAPI HDDFSFsdFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (IoGetCurrentIrpStackLocation(Irp)->Parameters.FileSystemControl.FsControlCode == FSCTL_DISMOUNT_VOLUME)
-        return HDDFSComplete(Irp, HDDFSDismountVolume(DeviceObject));
-    return HDDFSComplete(Irp, STATUS_INVALID_DEVICE_REQUEST);
+        return HDDFSComplete(Irp, HDDFSDismountVolume(DeviceObject), 0);
+    return HDDFSComplete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
 // Dismount: new opens remount; the volume device goes away with its last file object.
@@ -1200,7 +1200,7 @@ static NTSTATUS NTAPI HDDFSDismountVolume(PDEVICE_OBJECT DeviceObject) {
     v->Dismounted = TRUE;
     KIRQL old = KeRaiseIrqlToDpcLevel();
     if (v->MountTarget->MountedOrSelfDevice == DeviceObject)
-        v->MountTarget->MountedOrSelfDevice = nullptr;
+        v->MountTarget->MountedOrSelfDevice = NULL;
     KfLowerIrql(old);
     HDDFSReleaseVolume(v);
     IoDeleteDevice(DeviceObject);
@@ -1215,13 +1215,12 @@ static void NTAPI HDDFSDeleteVolume(PDEVICE_OBJECT DeviceObject) {
 }
 
 DRIVER_OBJECT HDDFSDriverObject = {
-    nullptr,
+    NULL,
     HDDFSDeleteVolume,
     HDDFSDismountVolume,
     {HDDFSFsdCreate, HDDFSFsdClose, HDDFSFsdReadWrite, HDDFSFsdReadWrite, HDDFSFsdQueryInformation, HDDFSFsdSetInformation, HDDFSFsdFlushOrDeviceControl,
      HDDFSFsdQueryVolumeInformation, HDDFSFsdDirectoryControl, HDDFSFsdFileSystemControl, HDDFSFsdFlushOrDeviceControl, IoInvalidDeviceRequest,
      IoInvalidDeviceRequest, HDDFSFsdCleanup}};
-
 
 // Export 415, oxos_file_sectors (spec/oxos_internal/53 §8.2): the open File's place on the hard disk, as runs of absolute sectors of the whole disk, in file
 // order: each cluster's sectors (HDDFSClusterOffset) from the volume's device's start on the disk, contiguous clusters merged. STATUS_BUFFER_TOO_SMALL (Count:
@@ -1234,7 +1233,7 @@ NTSTATUS GetFileSectors(HANDLE File, OXOS_SECTOR_RUN *Runs, ULONG MaxRuns, ULONG
     status = STATUS_INVALID_DEVICE_REQUEST;
     if (fo->DeviceObject && fo->DeviceObject->DriverObject == &HDDFSDriverObject && fo->FsContext) {
         HDDFS_VOLUME *v = HDDFSVolume(fo->DeviceObject);
-        auto f = (HDDFS_FCB *)fo->FsContext;
+        HDDFS_FCB *f = (HDDFS_FCB *)fo->FsContext;
         HDDFSAcquireVolume(v);
         if (!(f->Flags & (FCB_DIRECTORY | FCB_VOLUME | FCB_ROOT)) && v->TargetDevice && v->TargetDevice->DeviceExtension) {
             LONGLONG base = ((PIDE_DISK_EXTENSION)v->TargetDevice->DeviceExtension)->PartitionInformation.StartingOffset.QuadPart;
@@ -1268,5 +1267,3 @@ NTSTATUS GetFileSectors(HANDLE File, OXOS_SECTOR_RUN *Runs, ULONG MaxRuns, ULONG
     ObfDereferenceObject(fo);
     return status;
 }
-
-} // namespace xk::filesystems

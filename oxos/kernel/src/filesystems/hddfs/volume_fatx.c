@@ -1,9 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // FATX volumes: reading the boot sector and the FAT size at mount (spec/stock/04 §6), and counting the free clusters.
 #include <filesystems/hddfs/hddfs.h>
 #include <diagnostics/diagnostics.h>
 #include <io/io.h>
-
-namespace xk::filesystems {
 
 static void FATXInitFcb(HDDFS_FCB *f, ULONG Flags) {
     memset(f, 0, sizeof(*f));
@@ -16,15 +15,14 @@ static void FATXInitFcb(HDDFS_FCB *f, ULONG Flags) {
 NTSTATUS FATXMountVolume(PDEVICE_OBJECT TargetDevice) {
     DISK_GEOMETRY geometry;
     PARTITION_INFORMATION partition;
-    NTSTATUS status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_DRIVE_GEOMETRY, TargetDevice, nullptr, 0, &geometry, sizeof(geometry), nullptr, FALSE);
-    if (NT_SUCCESS(status)) {
-        status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO, TargetDevice, nullptr, 0, &partition, sizeof(partition), nullptr, FALSE);
-    }
+    NTSTATUS status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_DRIVE_GEOMETRY, TargetDevice, NULL, 0, &geometry, sizeof(geometry), NULL, FALSE);
+    if (NT_SUCCESS(status))
+        status = IoSynchronousDeviceIoControlRequest(IOCTL_DISK_GET_PARTITION_INFO, TargetDevice, NULL, 0, &partition, sizeof(partition), NULL, FALSE);
     if (!NT_SUCCESS(status))
         return status;
 
     PDEVICE_OBJECT dev;
-    status = IoCreateDevice(&HDDFSDriverObject, sizeof(HDDFS_VOLUME), nullptr, 8 /*FILE_DEVICE_DISK_FILE_SYSTEM*/, FALSE, &dev);
+    status = IoCreateDevice(&HDDFSDriverObject, sizeof(HDDFS_VOLUME), NULL, 8 /*FILE_DEVICE_DISK_FILE_SYSTEM*/, FALSE, &dev);
     if (!NT_SUCCESS(status))
         return status;
     dev->StackSize = (CHAR)(dev->StackSize + TargetDevice->StackSize);
@@ -41,7 +39,9 @@ NTSTATUS FATXMountVolume(PDEVICE_OBJECT TargetDevice) {
     v->PartitionLength = partition.PartitionLength.QuadPart;
     v->PartitionNumber = partition.PartitionNumber; // the game partition's flushes (hddfs.h HDDFSBarrier) find their volume by it
     v->SectorSize = geometry.BytesPerSector;
-    v->CacheExtension = {TargetDevice, partition.PartitionLength, geometry.BytesPerSector};
+    v->CacheExtension.TargetDeviceObject = TargetDevice;
+    v->CacheExtension.PartitionLength = partition.PartitionLength;
+    v->CacheExtension.SectorSize = geometry.BytesPerSector;
     v->Cache = &v->CacheExtension;
     FATXInitFcb(&v->RootFcb, FCB_DIRECTORY | FCB_ROOT);
     FATXInitFcb(&v->VolumeFcb, FCB_VOLUME);
@@ -53,8 +53,7 @@ NTSTATUS FATXMountVolume(PDEVICE_OBJECT TargetDevice) {
     status = STATUS_UNRECOGNIZED_VOLUME;
     PUCHAR boot;
     HDDFSAcquireVolume(v); // the block cache is shared
-    if (v->PartitionLength > reserved && NT_SUCCESS(HDDFSMapBlock(v, 0, &boot)) &&
-        *(ULONG *)boot == FATX_SIGNATURE) {
+    if (v->PartitionLength > reserved && NT_SUCCESS(HDDFSMapBlock(v, 0, &boot)) && *(ULONG *)boot == FATX_SIGNATURE) {
         ULONG spc = *(ULONG *)(boot + 8), root = *(ULONG *)(boot + 0xC);
         v->SerialNumber = *(ULONG *)(boot + 4);
         // Any power of two up to 32 MB clusters, as the retail arithmetic allows: the retail kernel stops at 128 sectors (spec/stock/04 §6), disk formatters
@@ -102,5 +101,3 @@ NTSTATUS FATXMountVolume(PDEVICE_OBJECT TargetDevice) {
     TargetDevice->MountedOrSelfDevice = dev;
     return STATUS_SUCCESS;
 }
-
-} // namespace xk::filesystems

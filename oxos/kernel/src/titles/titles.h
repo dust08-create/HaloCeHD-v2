@@ -17,6 +17,38 @@ typedef struct _XBE_SECTION_HEADER {
 } XBE_SECTION_HEADER;
 XK_SIZE(XBE_SECTION_HEADER, 0x38);
 
+// Game-agnostic in-memory .jmp hotpatch table (Issue #6): populated in XK_PERSIST by a launcher XBE before
+// XLaunchNewImage("\Device\CdRom0\default.xbe") and applied to each loaded XBE section in LoadXbeSection().
+// Compatible with Jay's .jmp offset:hexbytes records (default: raw XBE file offset; XK_HOTPATCH_REC_VA: VA).
+#define XK_HOTPATCH_MAGIC ((ULONG)0x504D4A48) // "HJMP"
+#define XK_HOTPATCH_VERSION ((ULONG)1)
+#define XK_HOTPATCH_FLAG_ACTIVE ((ULONG)1)  // table is armed for the next matching title load
+#define XK_HOTPATCH_FLAG_PERSIST ((ULONG)2) // keep armed across subsequent title loads
+#define XK_HOTPATCH_REC_VA ((UCHAR)1)       // record Offset is a virtual address (0 = raw XBE file offset)
+
+typedef struct _XK_HOTPATCH_RECORD {
+    ULONG Offset;     // XBE file offset (default) or virtual address (when Flags & XK_HOTPATCH_REC_VA)
+    USHORT Length;    // patch byte count in Data[]
+    UCHAR Flags;      // XK_HOTPATCH_REC_*
+    UCHAR Reserved;
+    ULONG DataOffset; // byte offset into XK_HOTPATCH_TABLE.Data
+} XK_HOTPATCH_RECORD;
+XK_SIZE(XK_HOTPATCH_RECORD, 12);
+
+typedef struct _XK_HOTPATCH_TABLE {
+    ULONG Magic;          // XK_HOTPATCH_MAGIC
+    ULONG Version;        // XK_HOTPATCH_VERSION
+    ULONG Flags;          // XK_HOTPATCH_FLAG_*
+    ULONG TargetTitleId;  // 0 = any non-dashboard title; non-zero = exact XBE certificate TitleId
+    ULONG RecordCount;    // number of XK_HOTPATCH_RECORD entries at Records
+    ULONG DataBytes;      // total byte length of Data
+    ULONG AppliedCount;   // diagnostics: patches applied during the current/last title load
+    ULONG Reserved;
+    const XK_HOTPATCH_RECORD *Records; // persisted contiguous buffer
+    const UCHAR *Data;                 // persisted contiguous byte payload
+} XK_HOTPATCH_TABLE;
+XK_SIZE(XK_HOTPATCH_TABLE, 40);
+
 static inline bool IsLaunchAwayFromDisc(const char *Path) {
     bool onDisc = strncasecmp(Path, "\\Device\\CdRom0", 14) == 0 && (!Path[14] || Path[14] == '\\');
     return !onDisc && strncasecmp(Path, "\\Device\\Harddisk0\\Partition1\\TDATA\\", 35) != 0;
@@ -25,6 +57,8 @@ static inline bool IsLaunchAwayFromDisc(const char *Path) {
 #ifdef __cplusplus
 namespace xk::titles {
 using ::XBE_SECTION_HEADER;
+using ::XK_HOTPATCH_RECORD;
+using ::XK_HOTPATCH_TABLE;
 using ::IsLaunchAwayFromDisc;
 constexpr ULONG KERNEL_FROM_DISK_HANDED_OVER = 0x80000000;
 constexpr ULONG KERNEL_FROM_DISK_BUTTONS_CHECKED = 1;
@@ -35,6 +69,8 @@ extern "C" {
 #define KERNEL_FROM_DISK_BUTTONS_CHECKED ((ULONG)1)
 enum { BOOTED_FROM_FLASH = 1, BOOTED_FROM_NETBOOT = 2, BOOTED_FROM_DISK = 3 };
 #endif
+
+extern XK_PERSIST XK_HOTPATCH_TABLE XkHotpatchTable;
 
 extern ULONG ConsoleGameRegion;      // the console's game region (from the EEPROM; all regions until it is read)
 extern ULONG DiscTitleId;            // the title pinned to the current game disc (0 = none)

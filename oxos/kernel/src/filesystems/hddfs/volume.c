@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // The volume layer both formats share: the lock, the block cache, FAT access, cluster allocation, file sizes, names and timestamps (spec/stock/04 §6,
 // spec/stock/04b).
 #include <filesystems/hddfs/hddfs.h>
@@ -7,8 +8,6 @@
 #include <io/io.h>
 #include <filesystems/hddfs/rw_lock.h>
 
-namespace xk::filesystems {
-
 // #790 (probe 17): the lock is a shared/exclusive lock (rw_lock.h). File reads and plain queries hold it shared (HDDFSAcquireShared) and overlap, also across the
 // disk wait; everything that writes or changes the file system's structures holds it exclusive (HDDFSAcquireVolume). Waiters are served in arrival order. A
 // shared holder that is not at the head of the queue never overtakes a waiting writer.
@@ -16,13 +15,16 @@ static HDDFS_RWLOCK HDDFSRw;
 // #790: while a thread owns the lock, or the lock was handed to it, it runs at no less than this priority (core/priority_floor.h; switch H720Stats.FloorOn).
 // The title's threads run at 8 and 9 and the kernel's own at 8 and below (the hang dump thread at 1); real-time threads (16 and up) are not touched, and a thread
 // above the floor keeps its priority. 12 leaves 13 to 15 free for a title's own threads that must beat the file system. Every holder, shared or not, has the floor.
-constexpr SCHAR HDDFS_FLOOR_PRIORITY = 12;
+#define HDDFS_FLOOR_PRIORITY ((SCHAR)12)
 
 // Blocks mapped under the lock; unmapped when it is released (the oldest earlier if many are mapped). Each holder has its own set: the exclusive holder's is
 // HDDFSExcl (it is also what code outside the lock sees), a shared holder's is in its slot. The file cache has only 16 pages at boot, so a shared holder keeps
 // at most HDDFS_SHARED_HELD blocks mapped (the FAT block it walks and the data block it copies) and HDDFS_SHARED_SLOTS holders keep their share below that.
-constexpr ULONG HDDFS_MAX_HELD = 12, HDDFS_SHARED_HELD = 2, HDDFS_SHARED_SLOTS = 4;
-struct HDDFS_HELDSET {
+#define HDDFS_MAX_HELD 12U
+#define HDDFS_SHARED_HELD 2U
+#define HDDFS_SHARED_SLOTS 4U
+
+typedef struct _HDDFS_HELDSET {
     struct {
         PVOID Buffer;
         HDDFS_VOLUME *Volume;
@@ -31,15 +33,19 @@ struct HDDFS_HELDSET {
     ULONG Count;
     ULONG Max;     // blocks this holder may keep mapped
     ULONG Changed; // bit N: Held[N] was changed in a batch and is not written yet (only the exclusive holder changes blocks)
-};
+} HDDFS_HELDSET;
+
 static HDDFS_HELDSET HDDFSExcl;
+
 // A shared holder: its thread, its blocks, and the PM timer reading when it took the lock (the hold time).
-static struct HDDFS_HOLDER {
+typedef struct _HDDFS_HOLDER {
     bool Used;
     PKTHREAD Thread;
     HDDFS_HELDSET Set;
     ULONG HoldTick;
-} HDDFSHolder[HDDFS_SHARED_SLOTS];
+} HDDFS_HOLDER;
+
+static HDDFS_HOLDER HDDFSHolder[HDDFS_SHARED_SLOTS];
 #if H720_PROBE1
 static ULONG HDDFSExclHoldTick; // the same for the exclusive holder (there is one)
 #endif
@@ -50,12 +56,12 @@ static ULONG HDDFSBatchDepth;
 // Files whose size runs ahead of their entry (FCB_GROW_PENDING), oldest first; the exclusive holder's.
 static LIST_ENTRY HDDFSGrowList;
 
-static void HDDFSStartSweeper();
+static void HDDFSStartSweeper(void);
 #if H720_PROBE1
 static bool HDDFSPublishing, HDDFSAfterPublish; // the exclusive holder is the sweeper publishing; the lock was last released by one (the readers that queued behind it)
 #endif
 
-void HDDFSInitialize() {
+void HDDFSInitialize(void) {
     InitializeListHead(&HDDFSGrowList);
     memset(&HDDFSRw, 0, sizeof(HDDFSRw));
     HDDFSRw.MaxShared = HDDFS_SHARED_SLOTS;
@@ -65,193 +71,202 @@ void HDDFSInitialize() {
     HDDFSStartSweeper();
 }
 
-bool HDDFSLockIsFree() {
+bool HDDFSLockIsFree(void) {
     return !HDDFSRw.Writer && !HDDFSRw.Readers && !HDDFSRw.Head;
 }
 
 // The calling thread's mapped blocks: its slot's set when it holds the lock shared, else the exclusive holder's.
-static HDDFS_HELDSET &HDDFSHeldSet() {
+static HDDFS_HELDSET *HDDFSHeldSet(void) {
     PKTHREAD me = KeGetCurrentThread();
-    for (auto &h : HDDFSHolder) {
-        if (h.Used && h.Thread == me)
-            return h.Set;
+    for (ULONG i = 0; i < HDDFS_SHARED_SLOTS; i++) {
+        if (HDDFSHolder[i].Used && HDDFSHolder[i].Thread == me)
+            return &HDDFSHolder[i].Set;
     }
-    return HDDFSExcl;
+    return &HDDFSExcl;
 }
 
 static HDDFS_HOLDER *HDDFSFindHolder(PKTHREAD Thread) {
-    for (auto &h : HDDFSHolder) {
-        if (h.Used && h.Thread == Thread)
-            return &h;
+    for (ULONG i = 0; i < HDDFS_SHARED_SLOTS; i++) {
+        if (HDDFSHolder[i].Used && HDDFSHolder[i].Thread == Thread)
+            return &HDDFSHolder[i];
     }
-    return nullptr;
+    return NULL;
 }
 
 // A slot for a thread that was granted the lock shared (DISPATCH_LEVEL: two threads never pick the same). There is always one: the lock admits as many
 // shared holders as there are slots.
 static HDDFS_HOLDER *HDDFSClaimHolder(PKTHREAD Thread) {
-    for (auto &h : HDDFSHolder) {
-        if (!h.Used) {
-            h.Used = true;
-            h.Thread = Thread;
-            h.Set.Count = h.Set.Changed = 0;
-            h.Set.Max = HDDFS_SHARED_HELD;
-            return &h;
+    for (ULONG i = 0; i < HDDFS_SHARED_SLOTS; i++) {
+        HDDFS_HOLDER *h = &HDDFSHolder[i];
+        if (!h->Used) {
+            h->Used = true;
+            h->Thread = Thread;
+            h->Set.Count = h->Set.Changed = 0;
+            h->Set.Max = HDDFS_SHARED_HELD;
+            return h;
         }
     }
-    return nullptr;
+    return NULL;
 }
 
 // A waiter: what the lock logic queues, the event that wakes it, and (probe) when the lock was handed to it.
-struct HDDFS_WAITER : HDDFS_RWWAITER {
+typedef struct _HDDFS_WAITER {
+    HDDFS_RWWAITER Rw;
     KEVENT Wake;
     ULONG GrantTick; // PM timer reading at the hand-over; 0 = it did not wait
-};
+} HDDFS_WAITER;
 
 // The lock is held inside a critical region (normal kernel APCs off), as NT's file systems hold theirs: a thread suspended while it holds the lock (a
 // launch's or a screenshot's pause of the title, spec/oxos_internal/22 §9.3) would leave every other file call waiting for ever.
 static void HDDFSAcquire(bool Shared) {
     KeEnterCriticalRegion();
 #if H720_PROBE1
-    ULONG t0 = hardware::ide::H720Now();
+    ULONG t0 = H720Now();
 #endif
     PKTHREAD me = KeGetCurrentThread();
     HDDFS_WAITER w;
     w.GrantTick = 0;
     bool waited = false;
     KIRQL old = KeRaiseIrqlToDpcLevel();
-    if (RwTryAcquire(HDDFSRw, !Shared)) {
+    if (RwTryAcquirePtr(&HDDFSRw, !Shared)) {
         if (Shared)
             HDDFSClaimHolder(me);
         KiUnlockDispatcherDatabase(old);
     } else {
         KeInitializeEvent(&w.Wake, NotificationEvent, FALSE);
-        w.Writer = !Shared;
-        w.Thread = me;
-        RwQueue(HDDFSRw, &w);
+        w.Rw.Writer = !Shared;
+        w.Rw.Thread = me;
+        RwQueuePtr(&HDDFSRw, &w.Rw);
         KiUnlockDispatcherDatabase(old);
-        core::WaitForObject(&w.Wake);
+        WaitForObject(&w.Wake);
         waited = true;
     }
     (void)waited;
 #if H720_PROBE1
-    ULONG run = hardware::ide::H720Now(); // the holder runs
+    ULONG run = H720Now(); // the holder runs
 #endif
-    if (hardware::ide::H720Stats.FloorOn) { // the holder normally has the floor from the hand-over already; this is the call for a lock that was free
+    if (H720Stats.FloorOn) { // the holder normally has the floor from the hand-over already; this is the call for a lock that was free
         KIRQL fl = KeRaiseIrqlToDpcLevel();
-        ULONG raised = core::FloorEnsure(me, HDDFS_FLOOR_PRIORITY);
+        ULONG raised = FloorEnsure(me, HDDFS_FLOOR_PRIORITY);
         KiUnlockDispatcherDatabase(fl);
 #if H720_PROBE1
-        hardware::ide::H720NoteFloor(false, raised);
+        H720NoteFloor(false, raised);
 #else
         (void)raised;
 #endif
     }
 #if H720_PROBE1
     if (w.GrantTick) // the lock was handed to this thread: the time from the hand-over to here
-        hardware::ide::H720NoteGrantRun(run - w.GrantTick);
+        H720NoteGrantRun(run - w.GrantTick);
     if (Shared) {
-        if (HDDFS_HOLDER *h = HDDFSFindHolder(me))
+        HDDFS_HOLDER *h = HDDFSFindHolder(me);
+        if (h)
             h->HoldTick = run;
     } else {
         HDDFSExclHoldTick = run;
     }
-    hardware::ide::H720FsMark = run; // #790: the file system's own time (approximate while shared holders overlap)
-    hardware::ide::H720NoteLock(run - t0, Shared, HDDFSRw.PeakReaders, HDDFSRw.Overlaps);
-    if (Shared && waited && HDDFSAfterPublish && run - t0 > hardware::ide::H720Stats.PublishRdWorst)
-        hardware::ide::H720Stats.PublishRdWorst = run - t0; // a reader that queued behind the sweeper's publish (approximate: the last exclusive release was its)
+    H720FsMark = run; // #790: the file system's own time (approximate while shared holders overlap)
+    H720NoteLock(run - t0, Shared, HDDFSRw.PeakReaders, HDDFSRw.Overlaps);
+    if (Shared && waited && HDDFSAfterPublish && run - t0 > H720Stats.PublishRdWorst)
+        H720Stats.PublishRdWorst = run - t0; // a reader that queued behind the sweeper's publish (approximate: the last exclusive release was its)
 #endif
+}
+
+static void HDDFSGrantWaiter(HDDFS_RWWAITER *rw) {
+    HDDFS_WAITER *w = CONTAINING_RECORD(rw, HDDFS_WAITER, Rw);
+    PKTHREAD thread = (PKTHREAD)rw->Thread;
+    bool writer = rw->Writer;
+    if (!writer)
+        HDDFSClaimHolder(thread);
+#if H720_PROBE1
+    ULONG tick = H720Now();
+    w->GrantTick = tick ? tick : 1; // never 0: that means "did not wait"
+#endif
+    if (H720Stats.FloorOn) {
+        ULONG raised = FloorEnter(thread, HDDFS_FLOOR_PRIORITY);
+#if H720_PROBE1
+        H720NoteFloor(true, raised);
+#else
+        (void)raised;
+#endif
+    }
+    SignalEvent(&w->Wake); // last: the waiter may run and its frame go away
 }
 
 static void HDDFSRelease(bool Shared) {
     PKTHREAD me = KeGetCurrentThread();
-    HDDFS_HOLDER *h = Shared ? HDDFSFindHolder(me) : nullptr;
-    HDDFS_HELDSET &set = h ? h->Set : HDDFSExcl;
-    while (set.Count)
-        UnmapCacheBuffer(set.Held[--set.Count].Buffer);
+    HDDFS_HOLDER *h = Shared ? HDDFSFindHolder(me) : NULL;
+    HDDFS_HELDSET *set = h ? &h->Set : &HDDFSExcl;
+    while (set->Count)
+        UnmapCacheBuffer(set->Held[--set->Count].Buffer);
     // The holder's floor ends and the next holders' begin in one step at DISPATCH_LEVEL, before the hand-over wakes them: the waiters at the head of the queue are
     // the ones the lock goes to, so each is made ready already above the spinning title thread and runs at once instead of after its slice.
     KIRQL old = KeRaiseIrqlToDpcLevel();
 #if H720_PROBE1
-    ULONG now = hardware::ide::H720Now();
-    hardware::ide::H720NoteHold(now - (h ? h->HoldTick : HDDFSExclHoldTick));
-    hardware::ide::H720FsMark = 0;
+    ULONG now = H720Now();
+    H720NoteHold(now - (h ? h->HoldTick : HDDFSExclHoldTick));
+    H720FsMark = 0;
     if (!h) {
         HDDFSAfterPublish = HDDFSPublishing;
         HDDFSPublishing = false;
     }
 #endif
-    core::FloorLeave(me);
+    FloorLeave(me);
     if (h) {
         h->Used = false;
-        h->Thread = nullptr;
-        RwReleaseShared(HDDFSRw);
+        h->Thread = NULL;
+        RwReleaseSharedPtr(&HDDFSRw);
     } else {
-        RwReleaseExclusive(HDDFSRw);
+        RwReleaseExclusivePtr(&HDDFSRw);
     }
-    RwGrantNext(HDDFSRw, [](HDDFS_RWWAITER *rw) {
-        auto w = static_cast<HDDFS_WAITER *>(rw);
-        PKTHREAD thread = (PKTHREAD)w->Thread;
-        bool writer = w->Writer;
-        if (!writer)
-            HDDFSClaimHolder(thread);
-#if H720_PROBE1
-        ULONG tick = hardware::ide::H720Now();
-        w->GrantTick = tick ? tick : 1; // never 0: that means "did not wait"
-#endif
-        if (hardware::ide::H720Stats.FloorOn) {
-            ULONG raised = core::FloorEnter(thread, HDDFS_FLOOR_PRIORITY);
-#if H720_PROBE1
-            hardware::ide::H720NoteFloor(true, raised);
-#else
-            (void)raised;
-#endif
-        }
-        core::SignalEvent(&w->Wake); // last: the waiter may run and its frame go away
-    });
+    RwGrantNextPtr(&HDDFSRw, HDDFSGrantWaiter);
     KiUnlockDispatcherDatabase(old);
     KeLeaveCriticalRegion();
 }
 
-void HDDFSAcquireVolume(HDDFS_VOLUME *) {
+void HDDFSAcquireVolume(HDDFS_VOLUME *v) {
+    (void)v;
     HDDFSAcquire(false);
 }
 
-void HDDFSReleaseVolume(HDDFS_VOLUME *) {
+void HDDFSReleaseVolume(HDDFS_VOLUME *v) {
+    (void)v;
     HDDFSRelease(false);
 }
 
 // For a call that only reads (file data, information): shares the lock with other such calls. With the switch off (H720Stats.SharedOn = 0) it is exclusive, as
 // before probe 17; HDDFSReleaseShared sees from the thread's slot which it got.
-void HDDFSAcquireShared(HDDFS_VOLUME *) {
-    HDDFSAcquire(hardware::ide::H720Stats.SharedOn != 0);
+void HDDFSAcquireShared(HDDFS_VOLUME *v) {
+    (void)v;
+    HDDFSAcquire(H720Stats.SharedOn != 0);
 }
 
-void HDDFSReleaseShared(HDDFS_VOLUME *) {
-    HDDFSRelease(HDDFSFindHolder(KeGetCurrentThread()) != nullptr);
+void HDDFSReleaseShared(HDDFS_VOLUME *v) {
+    (void)v;
+    HDDFSRelease(HDDFSFindHolder(KeGetCurrentThread()) != NULL);
 }
 
 #if H720_FLUSH
 static bool HDDFSWroteSinceFlush; // a write went to the game's partition since the last flush
 
 bool HDDFSIsGamePartition(HDDFS_VOLUME *v) {
-    ULONG game = hardware::ide::H720Game.GamePart;
+    ULONG game = H720Game.GamePart;
     return !v->IsEXFAT && game && v->PartitionNumber == game && (game < 3 || game > 5);
 }
 
 NTSTATUS HDDFSBarrier(HDDFS_VOLUME *v, bool Force) {
-    if (!HDDFSWroteSinceFlush || (!Force && !hardware::ide::H720Game.FlushOn) || !HDDFSIsGamePartition(v))
+    if (!HDDFSWroteSinceFlush || (!Force && !H720Game.FlushOn) || !HDDFSIsGamePartition(v))
         return STATUS_SUCCESS;
     LARGE_INTEGER o;
     o.QuadPart = 0;
-    NTSTATUS status = IoSynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS, v->TargetDevice, nullptr, 0, &o);
+    NTSTATUS status = IoSynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS, v->TargetDevice, NULL, 0, &o);
     if (NT_SUCCESS(status))
         HDDFSWroteSinceFlush = false; // on an error the next barrier tries again
     return status;
 }
 
 NTSTATUS HDDFSEndCall(HDDFS_VOLUME *v, NTSTATUS Status) {
-    NTSTATUS flushed = HDDFSBarrier(v);
+    NTSTATUS flushed = HDDFSBarrier(v, false);
     return NT_SUCCESS(Status) ? flushed : Status;
 }
 #endif
@@ -273,38 +288,40 @@ static ULONG HDDFSMappedIndex;
 
 // Write a held block that a batch changed: the whole block. Safe: a block holds what the disk holds (every change is written, a direct transfer invalidates
 // the blocks it covers), and blocks never overlap (HDDFSMapBlock aligns them on the disk).
-static NTSTATUS HDDFSWriteChanged(HDDFS_HELDSET &S, ULONG Index) {
-    auto &h = S.Held[Index];
-    if (!(S.Changed & (1u << Index)) || !h.Volume) // unchanged, or invalidated: a direct transfer rewrites it
+static NTSTATUS HDDFSWriteChanged(HDDFS_HELDSET *S, ULONG Index) {
+    if (!(S->Changed & (1u << Index)) || !S->Held[Index].Volume) // unchanged, or invalidated: a direct transfer rewrites it
         return STATUS_SUCCESS;
-    return HDDFSDeviceIo(h.Volume, IRP_MJ_WRITE, h.Block, h.Buffer, HDDFS_BLOCK_SIZE);
+    return HDDFSDeviceIo(S->Held[Index].Volume, IRP_MJ_WRITE, S->Held[Index].Block, S->Held[Index].Buffer, HDDFS_BLOCK_SIZE);
 }
 
 NTSTATUS HDDFSMapBlock(HDDFS_VOLUME *v, LONGLONG Offset, PUCHAR *Data) {
-    HDDFS_HELDSET &set = HDDFSHeldSet();
+    HDDFS_HELDSET *set = HDDFSHeldSet();
     LONGLONG block = Offset & ~(LONGLONG)(HDDFS_BLOCK_SIZE - 1);
-    for (ULONG i = set.Count; i--;) { // already held under this lock (FAT scans map the same block repeatedly)
-        if (set.Held[i].Volume == v && set.Held[i].Block == block) {
+    for (ULONG i = set->Count; i--;) { // already held under this lock (FAT scans map the same block repeatedly)
+        if (set->Held[i].Volume == v && set->Held[i].Block == block) {
             HDDFSMappedIndex = i;
-            *Data = (PUCHAR)set.Held[i].Buffer + (ULONG)(Offset - block);
+            *Data = (PUCHAR)set->Held[i].Buffer + (ULONG)(Offset - block);
             return STATUS_SUCCESS;
         }
     }
-    if (set.Count == set.Max) { // the oldest block makes room, written first if a batch changed it
+    if (set->Count == set->Max) { // the oldest block makes room, written first if a batch changed it
         NTSTATUS status = HDDFSWriteChanged(set, 0);
         if (!NT_SUCCESS(status))
             return status;
-        UnmapCacheBuffer(set.Held[0].Buffer);
-        memmove(set.Held, set.Held + 1, (set.Max - 1) * sizeof(set.Held[0]));
-        set.Count--;
-        set.Changed >>= 1;
+        UnmapCacheBuffer(set->Held[0].Buffer);
+        memmove(set->Held, set->Held + 1, (set->Max - 1) * sizeof(set->Held[0]));
+        set->Count--;
+        set->Changed >>= 1;
     }
     PVOID p;
     NTSTATUS status = MapCacheBuffer(v->Cache, block, TRUE, &p);
     if (!NT_SUCCESS(status))
         return status;
-    HDDFSMappedIndex = set.Count;
-    set.Held[set.Count++] = {p, v, block};
+    HDDFSMappedIndex = set->Count;
+    set->Held[set->Count].Buffer = p;
+    set->Held[set->Count].Volume = v;
+    set->Held[set->Count].Block = block;
+    set->Count++;
     *Data = (PUCHAR)p + (ULONG)(Offset - block);
     return STATUS_SUCCESS;
 }
@@ -328,7 +345,7 @@ NTSTATUS HDDFSWriteBlockRange(HDDFS_VOLUME *v, LONGLONG BlockOffset, ULONG Start
     return written;
 }
 
-void HDDFSBeginBatch() {
+void HDDFSBeginBatch(void) {
     HDDFSBatchDepth++;
 }
 
@@ -337,8 +354,8 @@ NTSTATUS HDDFSEndBatch(NTSTATUS Status) {
         return Status;
     bool failed = false;
     for (ULONG i = 0; i < HDDFSExcl.Count; i++) {
-        NTSTATUS written = HDDFSWriteChanged(HDDFSExcl, i);
-        failed |= !NT_SUCCESS(written);
+        NTSTATUS written = HDDFSWriteChanged(&HDDFSExcl, i);
+        failed = failed || !NT_SUCCESS(written);
         if (NT_SUCCESS(Status))
             Status = written;
     }
@@ -358,10 +375,10 @@ NTSTATUS HDDFSEndBatch(NTSTATUS Status) {
 }
 
 void HDDFSInvalidateRange(HDDFS_VOLUME *v, LONGLONG Offset, ULONG Length) {
-    HDDFS_HELDSET &set = HDDFSHeldSet(); // callers write, so they hold the lock exclusive: no shared holder keeps a block mapped meanwhile
-    for (ULONG i = 0; i < set.Count; i++) { // held blocks of the range are not reused either
-        if (set.Held[i].Volume == v && set.Held[i].Block + HDDFS_BLOCK_SIZE > Offset && set.Held[i].Block < Offset + Length)
-            set.Held[i].Volume = nullptr;
+    HDDFS_HELDSET *set = HDDFSHeldSet(); // callers write, so they hold the lock exclusive: no shared holder keeps a block mapped meanwhile
+    for (ULONG i = 0; i < set->Count; i++) { // held blocks of the range are not reused either
+        if (set->Held[i].Volume == v && set->Held[i].Block + HDDFS_BLOCK_SIZE > Offset && set->Held[i].Block < Offset + Length)
+            set->Held[i].Volume = NULL;
     }
     InvalidateCacheRange(v->Cache, Offset, Length);
 }
@@ -507,9 +524,9 @@ NTSTATUS HDDFSAllocateClusters(HDDFS_VOLUME *v, ULONG PreviousLast, ULONG Count,
     bool oneSector = SameSectorLink && !v->IsEXFAT && PreviousLast && NT_SUCCESS(status) && HDDFSAllocLow <= HDDFSAllocHigh &&
                      HDDFSFatSector(v, PreviousLast) == HDDFSFatSector(v, HDDFSAllocLow) && HDDFSFatSector(v, PreviousLast) == HDDFSFatSector(v, HDDFSAllocHigh);
     if (oneSector)
-        hardware::ide::H720Stats.AllocNoBarrier++;
+        H720Stats.AllocNoBarrier++;
     else if (NT_SUCCESS(status))
-        status = HDDFSBarrier(v); // the new clusters are on the disk before anything links to them
+        status = HDDFSBarrier(v, false); // the new clusters are on the disk before anything links to them
     if (NT_SUCCESS(status) && PreviousLast)
         status = HDDFSSetFatEntry(v, PreviousLast, *First);
     return status;
@@ -637,8 +654,10 @@ NTSTATUS HDDFSNextCluster(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG Cluster, ULONG *N
 
 // FileFsSizeInformation: total and free allocation units and sectors per unit.
 void HDDFSVolumeSize(HDDFS_VOLUME *v, ULONG *Total, ULONG *Free, ULONG *SectorsPerUnit) {
-    if (v->IsEXFAT)
-        return EXFATVolumeSize(v, Total, Free, SectorsPerUnit);
+    if (v->IsEXFAT) {
+        EXFATVolumeSize(v, Total, Free, SectorsPerUnit);
+        return;
+    }
     *Total = v->NumberOfClusters;
     *Free = v->Alloc->FreeClusters;
     *SectorsPerUnit = v->BytesPerCluster / v->SectorSize;
@@ -698,7 +717,7 @@ ULONG HDDFSTimeToTimestamp(const LARGE_INTEGER *Time) {
 }
 
 void HDDFSTimestampToTime(ULONG Stamp, PLARGE_INTEGER Time) {
-    TIME_FIELDS f = {};
+    TIME_FIELDS f = {0};
     f.Year = (SHORT)(2000 + (Stamp >> 25));
     f.Month = (SHORT)((Stamp >> 21) & 15);
     f.Day = (SHORT)((Stamp >> 16) & 31);
@@ -709,7 +728,7 @@ void HDDFSTimestampToTime(ULONG Stamp, PLARGE_INTEGER Time) {
         Time->QuadPart = 0;
 }
 
-ULONG HDDFSCurrentTimestamp() {
+ULONG HDDFSCurrentTimestamp(void) {
     LARGE_INTEGER now;
     KeQuerySystemTime(&now);
     return HDDFSTimeToTimestamp(&now);
@@ -753,7 +772,7 @@ NTSTATUS HDDFSSetFileSize(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONGLONG NewSize, bool
             f->Flags |= FCB_DIRENT_DIRTY;
             status = HDDFSFlushFcb(v, f);
             if (NT_SUCCESS(status))
-                status = HDDFSBarrier(v); // the entry is on the disk before the chain is cut and freed
+                status = HDDFSBarrier(v, false); // the entry is on the disk before the chain is cut and freed
             if (!NT_SUCCESS(status))
                 return status;
         }
@@ -769,7 +788,7 @@ NTSTATUS HDDFSSetFileSize(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONGLONG NewSize, bool
             if (NT_SUCCESS(status))
                 status = HDDFSSetFatEntry(v, keep, HDDFS_CLUSTER_LAST);
             if (NT_SUCCESS(status))
-                status = HDDFSBarrier(v); // the cut is on the disk before the tail is freed
+                status = HDDFSBarrier(v, false); // the cut is on the disk before the tail is freed
             if (NT_SUCCESS(status))
                 status = HDDFSFreeChain(v, next, have - need);
         }
@@ -782,7 +801,7 @@ NTSTATUS HDDFSSetFileSize(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONGLONG NewSize, bool
     if (need > have && last && !v->IsEXFAT) {
         // The link to the new clusters is on the disk before the entry names the larger size: a drive that reorders must not land the entry first (a size beyond
         // the chain). The file is not pending here, so HDDFSFlushFcb adds no barrier of its own.
-        status = HDDFSBarrier(v);
+        status = HDDFSBarrier(v, false);
         if (!NT_SUCCESS(status))
             return status;
     }
@@ -794,13 +813,12 @@ NTSTATUS HDDFSSetFileSize(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONGLONG NewSize, bool
 
 // --- Growing files (#790 probe 17; the rules are at HDDFSGrowOn in hddfs.h)
 
-constexpr ULONG HDDFS_TICKS_PER_MS = 3375; // ticks of the PM timer per millisecond
-static ULONG HDDFSNowMs();
-static void HDDFSStartSweeper();
+#define HDDFS_TICKS_PER_MS 3375U // ticks of the PM timer per millisecond
+static ULONG HDDFSNowMs(void);
 
 bool HDDFSGrowOn(HDDFS_VOLUME *v) {
 #if H720_FLUSH
-    return hardware::ide::H720Stats.GrowOn && hardware::ide::H720Game.FlushOn && !v->IsEXFAT && HDDFSIsGamePartition(v);
+    return H720Stats.GrowOn && H720Game.FlushOn && !v->IsEXFAT && HDDFSIsGamePartition(v);
 #else
     (void)v;
     return false;
@@ -809,7 +827,7 @@ bool HDDFSGrowOn(HDDFS_VOLUME *v) {
 
 // A write raised f's FileSize beyond the entry (or wrote inside what is already beyond it): f waits on the list for its publish. The first such write stamps the time.
 void HDDFSGrowDefer(HDDFS_VOLUME *v, HDDFS_FCB *f) {
-    hardware::ide::H720Stats.GrowWrites++;
+    H720Stats.GrowWrites++;
     if (f->Flags & FCB_GROW_PENDING)
         return;
     f->Flags |= FCB_GROW_PENDING;
@@ -824,7 +842,7 @@ void HDDFSGrowPublished(HDDFS_FCB *f) {
     if (f->Flags & FCB_GROW_PENDING) {
         f->Flags &= ~FCB_GROW_PENDING;
         RemoveEntryList(&f->GrowLink);
-        hardware::ide::H720Stats.GrowPublishes++;
+        H720Stats.GrowPublishes++;
     }
 }
 
@@ -836,10 +854,9 @@ void HDDFSGrowForget(HDDFS_FCB *f) {
 }
 
 NTSTATUS HDDFSGrowPublish(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG Why) {
-    auto &st = hardware::ide::H720Stats;
-    st.GrowByBytes += Why == HDDFS_GROW_BYTES;
-    st.GrowByTime += Why == HDDFS_GROW_TIME;
-    st.GrowFlushes += Why == HDDFS_GROW_FLUSH;
+    H720Stats.GrowByBytes += (Why == HDDFS_GROW_BYTES);
+    H720Stats.GrowByTime += (Why == HDDFS_GROW_TIME);
+    H720Stats.GrowFlushes += (Why == HDDFS_GROW_FLUSH);
     NTSTATUS status = HDDFSFlushFcb(v, f); // the drive flush for the data and the link, then the entry
     if (NT_SUCCESS(status))
         status = HDDFSBarrier(v, true); // and the entry on the disk
@@ -848,9 +865,9 @@ NTSTATUS HDDFSGrowPublish(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG Why) {
 
 // Milliseconds since the first call, from the 32-bit PM timer (3375 ticks per ms, so it wraps in 21 minutes). The elapsed ticks are added up at every call, and the
 // sweeper thread calls twice a second while anything is pending, so no wrap is missed and a file's age never aliases. Under the lock.
-static ULONG HDDFSNowMs() {
+static ULONG HDDFSNowMs(void) {
     static ULONG lastTick, ms, rem;
-    ULONG tick = hardware::ide::H720Now(), delta = tick - lastTick; // modulo 2^32: right for any gap under 21 minutes
+    ULONG tick = H720Now(), delta = tick - lastTick; // modulo 2^32: right for any gap under 21 minutes
     lastTick = tick;
     ms += delta / HDDFS_TICKS_PER_MS;
     rem += delta % HDDFS_TICKS_PER_MS;
@@ -861,7 +878,7 @@ static ULONG HDDFSNowMs() {
     return ms;
 }
 
-bool HDDFSGrowHasPending() {
+bool HDDFSGrowHasPending(void) {
     return !IsListEmpty(&HDDFSGrowList);
 }
 
@@ -872,10 +889,10 @@ void HDDFSGrowSweep(bool All) {
     PLIST_ENTRY next;
     for (PLIST_ENTRY l = HDDFSGrowList.Flink; l != &HDDFSGrowList; l = next) {
         next = l->Flink; // publishing takes f off the list
-        auto f = CONTAINING_RECORD(l, HDDFS_FCB, GrowLink);
+        HDDFS_FCB *f = CONTAINING_RECORD(l, HDDFS_FCB, GrowLink);
         if (f->GrowVolume->Dismounted)
             continue; // its pending files were published, or dropped, at the dismount
-        if (All || now - f->GrowSince >= hardware::ide::H720Stats.GrowMs)
+        if (All || now - f->GrowSince >= H720Stats.GrowMs)
             HDDFSGrowPublish(f->GrowVolume, f, HDDFS_GROW_TIME); // a failure leaves it pending: the next call tries again
     }
 }
@@ -886,7 +903,7 @@ void HDDFSGrowPublishVolume(HDDFS_VOLUME *v) {
     PLIST_ENTRY next;
     for (PLIST_ENTRY l = HDDFSGrowList.Flink; l != &HDDFSGrowList; l = next) {
         next = l->Flink;
-        auto f = CONTAINING_RECORD(l, HDDFS_FCB, GrowLink);
+        HDDFS_FCB *f = CONTAINING_RECORD(l, HDDFS_FCB, GrowLink);
         if (f->GrowVolume != v)
             continue;
         HDDFSGrowPublish(v, f, HDDFS_GROW_TIME);
@@ -898,18 +915,20 @@ void HDDFSGrowPublishVolume(HDDFS_VOLUME *v) {
 // and idles, or leaves, would otherwise keep the tail unpublished for ever). It starts at HDDFSInitialize (outside every lock: the thread-create notify routines
 // of a title run in its creation) and wakes twice a second, or at once when a shutdown asks (HDDFSPublishAll).
 static KEVENT HDDFSPublishRequest, HDDFSPublishDone; // both auto-reset: the shutdown asks, the sweeper answers
-static bool HDDFSSweeperUp;                           // the sweeper thread exists
+static bool HDDFSSweeperUp;                          // the sweeper thread exists
+
 // What the sweeper does when it wakes (and the host test, which has no thread): the lock, the publish, the lock released. All: every pending file, else the old ones.
 void HDDFSPublishPending(bool All) {
-    HDDFSAcquireVolume(nullptr);
+    HDDFSAcquireVolume(NULL);
 #if H720_PROBE1
     HDDFSPublishing = true;
 #endif
     HDDFSGrowSweep(All);
-    HDDFSReleaseVolume(nullptr);
+    HDDFSReleaseVolume(NULL);
 }
 
-static void NTAPI HDDFSSweeperThread(PVOID) {
+static void NTAPI HDDFSSweeperThread(PVOID Context) {
+    (void)Context;
     for (;;) {
         LARGE_INTEGER t;
         t.QuadPart = -10000LL * 500;
@@ -917,14 +936,14 @@ static void NTAPI HDDFSSweeperThread(PVOID) {
         if (asked || HDDFSGrowHasPending())
             HDDFSPublishPending(asked);
         if (asked)
-            core::SignalEvent(&HDDFSPublishDone);
+            SignalEvent(&HDDFSPublishDone);
     }
 }
 
-static void HDDFSStartSweeper() {
+static void HDDFSStartSweeper(void) {
     KeInitializeEvent(&HDDFSPublishRequest, SynchronizationEvent, FALSE);
     KeInitializeEvent(&HDDFSPublishDone, SynchronizationEvent, FALSE);
-    HDDFSSweeperUp = core::CreateSystemThread(HDDFSSweeperThread, nullptr, 0x4000, 8) != nullptr; // when it cannot start, the other publish points stay
+    HDDFSSweeperUp = CreateSystemThread(HDDFSSweeperThread, NULL, 0x4000, 8) != NULL; // when it cannot start, the other publish points stay
 }
 
 // Shutdown (HalReturnToFirmware, PowerCycle): publish everything pending, so a title that left its files open keeps what it wrote. It never blocks on the file
@@ -936,13 +955,13 @@ void HDDFSPublishAll(ULONG WaitMs) {
     KIRQL irql = KeGetCurrentIrql();
     if (irql > DISPATCH_LEVEL)
         return;
-    core::SignalEvent(&HDDFSPublishRequest);
+    SignalEvent(&HDDFSPublishRequest);
     if (irql != PASSIVE_LEVEL || !WaitMs)
         return;
     LARGE_INTEGER t;
     t.QuadPart = -10000LL * WaitMs;
     if (KeWaitForSingleObject(&HDDFSPublishDone, Executive, KernelMode, FALSE, &t) == STATUS_TIMEOUT)
-        hardware::ide::H720Stats.PublishTimeouts++;
+        H720Stats.PublishTimeouts++;
 }
 
 // The cache may be shrunk by a title (FscSetCacheSize). A reader keeps up to two blocks mapped, so with fewer than 2 x readers pages, readers that each hold one
@@ -961,27 +980,24 @@ void HDDFSLimitShared(ULONG CachePages) {
 // A cache shrink (FscSetCacheSize, a title's call) discards every unmapped page. Readers inside the lock, each holding one block and waiting for a second, would
 // wait for ever once too few pages are left: the shrink takes the lock exclusive first (the readers drain: they hold it shared), and sets the readers' limit for
 // the new size before anybody comes in again. The lock order, file system lock then cache lock, is every other path's.
-void HDDFSShrinkBegin() {
-    HDDFSAcquireVolume(nullptr);
+void HDDFSShrinkBegin(void) {
+    HDDFSAcquireVolume(NULL);
 }
 
 void HDDFSShrinkEnd(ULONG CachePages) {
     HDDFSLimitShared(CachePages); // no reader is inside (the lock is ours): the limit is in place when the first one comes in
-    HDDFSReleaseVolume(nullptr);
+    HDDFSReleaseVolume(NULL);
 }
 
 NTSTATUS HDDFSGrowAfterWrite(HDDFS_VOLUME *v, HDDFS_FCB *f) {
-    auto &st = hardware::ide::H720Stats;
     NTSTATUS status = STATUS_SUCCESS;
     if (f->Flags & FCB_GROW_PENDING) {
         ULONG ahead = f->FileSize - f->PublishedSize, age = HDDFSNowMs() - f->GrowSince;
-        if ((ahead >> 10) >= st.GrowKb)
+        if ((ahead >> 10) >= H720Stats.GrowKb)
             status = HDDFSGrowPublish(v, f, HDDFS_GROW_BYTES);
-        else if (age >= st.GrowMs)
+        else if (age >= H720Stats.GrowMs)
             status = HDDFSGrowPublish(v, f, HDDFS_GROW_TIME);
     }
-    HDDFSGrowSweep();
+    HDDFSGrowSweep(false);
     return status;
 }
-
-} // namespace xk::filesystems

@@ -1,23 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Open files: the tree of FCBs (only open files and their ancestors have one), shared by both formats.
 #include <filesystems/hddfs/hddfs.h>
 
-namespace xk::filesystems {
-
 HDDFS_FCB *HDDFSFindOpenFcb(HDDFS_FCB *dir, const CHAR *Name, ULONG Length) {
     for (PLIST_ENTRY l = dir->ChildList.Flink; l != &dir->ChildList; l = l->Flink) {
-        auto f = CONTAINING_RECORD(l, HDDFS_FCB, SiblingLink);
+        HDDFS_FCB *f = CONTAINING_RECORD(l, HDDFS_FCB, SiblingLink);
         if (!(f->Flags & FCB_DELETE_PENDING) || f->CleanupCount) {
             if (HDDFSNameEqual(f->Name, f->NameLength, Name, Length))
                 return f;
         }
     }
-    return nullptr;
+    return NULL;
 }
 
 HDDFS_FCB *HDDFSCreateFcb(HDDFS_FCB *Parent, const HDDFS_ENTRY *e, ULONG Index) {
-    auto f = (HDDFS_FCB *)ExAllocatePoolWithTag(sizeof(HDDFS_FCB), 'fxtF');
+    HDDFS_FCB *f = (HDDFS_FCB *)ExAllocatePoolWithTag(sizeof(HDDFS_FCB), 'fxtF');
     if (!f)
-        return nullptr;
+        return NULL;
     memset(f, 0, sizeof(*f));
     InitializeListHead(&f->ChildList);
     f->Parent = Parent;
@@ -51,5 +50,3 @@ void HDDFSDereferenceFcb(HDDFS_FCB *f) {
         f = parent;
     }
 }
-
-} // namespace xk::filesystems

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // XDVDFS (Xbox game disc file system), read-only (spec/stock/04c).
 #include <filesystems/filesystems.h>
 #include <diagnostics/diagnostics.h>
@@ -5,18 +6,17 @@
 #include <runtime/runtime.h>
 #include <io/io.h>
 
-namespace xk::filesystems {
-
 #pragma code_seg(".xkf_dvd$m")
 #pragma const_seg(".xkf_dr")
 
-constexpr ULONG XDVDFS_SECTOR = 0x800, XDVDFS_VOLUME_SECTOR = 32;
+#define XDVDFS_SECTOR 0x800U
+#define XDVDFS_VOLUME_SECTOR 32U
 static const char XdvdfsMagic[] = "MICROSOFT*XBOX*MEDIA";
-constexpr ULONG FILE_OPENED = 1;
-constexpr NTSTATUS STATUS_MEDIA_WRITE_PROTECTED = (NTSTATUS)0xC00000A2;
+#define XDVDFS_FILE_OPENED ((ULONG)1)
+#define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2)
 
 // Titles' XGetFilePhysicalSortKey reads the start sector at FsContext + 0 on a "GDFX" volume (spec/oxos_internal/25).
-struct XDVDFS_FCB {
+typedef struct _XDVDFS_FCB {
     ULONG StartSector; // file data, or the directory table
     LIST_ENTRY Link;
     LONG ReferenceCount;
@@ -26,27 +26,27 @@ struct XDVDFS_FCB {
     CHAR Name[256];
     ULONG EntryOffset; // FileIndex: the entry's offset in its parent directory
     BOOLEAN Directory, Volume;
-};
+} XDVDFS_FCB;
 
 XK_OFFSET(XDVDFS_FCB, StartSector, 0);
 
-struct XDVDFS_CCB {
+typedef struct _XDVDFS_CCB {
     ULONG NextIndex; // in-order position for directory enumeration
     BOOLEAN HaveMask;
     UCHAR MaskLength;
     CHAR Mask[64];
-};
+} XDVDFS_CCB;
 
-struct XDVDFS_VOLUME {
+typedef struct _XDVDFS_VOLUME {
     PDEVICE_OBJECT TargetDevice;
     ULONG RootSector, RootSize;
     LARGE_INTEGER Time;
     LONGLONG MediaLength;
     KEVENT Lock;
     LIST_ENTRY Fcbs;
-    PUCHAR Bounce; // one sector
+    PUCHAR Bounce;                    // one sector
     FSCACHE_EXTENSION CacheExtension; // the volume's key in the file system cache
-};
+} XDVDFS_VOLUME;
 
 extern DRIVER_OBJECT XdvdfsDriverObject;
 static XDVDFS_VOLUME *XdvdfsVolume(PDEVICE_OBJECT d) {
@@ -103,17 +103,17 @@ static int XdvdfsCompare(const CHAR *a, ULONG al, const CHAR *b, ULONG bl) {
 }
 
 // A directory entry as read from the disc: the tree links, the file's extent, attributes and name.
-struct XDVDFS_ENTRY {
+typedef struct _XDVDFS_ENTRY {
     USHORT Left, Right; // in dwords from the table start, 0 = none
     ULONG StartSector, Size;
     UCHAR Attributes, NameLength;
     CHAR Name[256];
-};
+} XDVDFS_ENTRY;
 
 static NTSTATUS XdvdfsReadEntry(XDVDFS_VOLUME *v, XDVDFS_FCB *dir, ULONG offset, XDVDFS_ENTRY *e) {
     if (offset + 14 > dir->Size)
         return (NTSTATUS)0xC0000032; // STATUS_DISK_CORRUPT_ERROR
-    UCHAR raw[14 + 255];
+    UCHAR raw[14];
     NTSTATUS status = XdvdfsRead(v, (LONGLONG)dir->StartSector * XDVDFS_SECTOR + offset, raw, 14);
     if (!NT_SUCCESS(status))
         return status;
@@ -174,7 +174,7 @@ static NTSTATUS XdvdfsNth(XDVDFS_VOLUME *v, XDVDFS_FCB *dir, ULONG offset, ULONG
 
 // --- Opening files
 
-static NTSTATUS XdvdfsComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information = 0) {
+static NTSTATUS XdvdfsComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information) {
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = Information;
     IofCompleteRequest(Irp, 0);
@@ -182,9 +182,9 @@ static NTSTATUS XdvdfsComplete(PIRP Irp, NTSTATUS Status, ULONG_PTR Information 
 }
 
 static XDVDFS_FCB *XdvdfsNewFcb(XDVDFS_VOLUME *v, const XDVDFS_ENTRY *e, ULONG where) {
-    auto f = (XDVDFS_FCB *)ExAllocatePoolWithTag(sizeof(XDVDFS_FCB), 'fdvX');
+    XDVDFS_FCB *f = (XDVDFS_FCB *)ExAllocatePoolWithTag(sizeof(XDVDFS_FCB), 'fdvX');
     if (!f)
-        return nullptr;
+        return NULL;
     memset(f, 0, sizeof(*f));
     f->ReferenceCount = 1;
     f->StartSector = e->StartSector;
@@ -206,7 +206,7 @@ static NTSTATUS XdvdfsCreate(XDVDFS_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     OBJECT_STRING rest = *s->Parameters.Create.RemainingName;
     XDVDFS_ENTRY e;
     ULONG where = 0;
-    XDVDFS_FCB *dir = fo->RelatedFileObject ? (XDVDFS_FCB *)fo->RelatedFileObject->FsContext : nullptr;
+    XDVDFS_FCB *dir = fo->RelatedFileObject ? (XDVDFS_FCB *)fo->RelatedFileObject->FsContext : NULL;
     if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | FILE_WRITE_ATTRIBUTES))
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF)
@@ -214,17 +214,20 @@ static NTSTATUS XdvdfsCreate(XDVDFS_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     SHARE_ACCESS share; // read-only media: nothing conflicts, but the file object needs its access bits
     IoSetShareAccess(access, s->Parameters.Create.ShareAccess, fo, &share);
     if (!dir && !rest.Length) { // the volume itself
-        e = {0, 0, 0, 0, 0, 0, {}};
+        memset(&e, 0, sizeof(e));
         XDVDFS_FCB *f = XdvdfsNewFcb(v, &e, 0);
         if (!f)
             return STATUS_INSUFFICIENT_RESOURCES;
         f->Volume = TRUE;
         fo->FsContext = f;
-        *info = FILE_OPENED;
+        *info = XDVDFS_FILE_OPENED;
         return STATUS_SUCCESS;
     }
     // Start at the root (or the related directory) and walk the path.
-    e = {0, 0, v->RootSector, v->RootSize, 0x10, 0, {}};
+    memset(&e, 0, sizeof(e));
+    e.StartSector = v->RootSector;
+    e.Size = v->RootSize;
+    e.Attributes = 0x10;
     if (dir) {
         if (!dir->Directory)
             return STATUS_INVALID_PARAMETER;
@@ -255,7 +258,7 @@ static NTSTATUS XdvdfsCreate(XDVDFS_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
         }
         if (!(e.Attributes & 0x10))
             return STATUS_OBJECT_PATH_NOT_FOUND;
-        XDVDFS_FCB parent = {};
+        XDVDFS_FCB parent = {0};
         parent.StartSector = e.StartSector;
         parent.Size = e.Size;
         NTSTATUS status = XdvdfsLookup(v, &parent, rest.Buffer, n, &e, &where);
@@ -269,7 +272,7 @@ static NTSTATUS XdvdfsCreate(XDVDFS_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
         if (!NT_SUCCESS(status))
             return status;
     }
-    bool isDir = e.Attributes & 0x10;
+    bool isDir = (e.Attributes & 0x10) != 0;
     if (isDir && (options & FILE_NON_DIRECTORY_FILE))
         return (NTSTATUS)0xC00000BA; // STATUS_FILE_IS_A_DIRECTORY
     if (!isDir && ((options & FILE_DIRECTORY_FILE) || trailing))
@@ -277,7 +280,7 @@ static NTSTATUS XdvdfsCreate(XDVDFS_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     XDVDFS_FCB *f = XdvdfsNewFcb(v, &e, where);
     if (!f)
         return STATUS_INSUFFICIENT_RESOURCES;
-    auto ccb = (XDVDFS_CCB *)ExAllocatePoolWithTag(sizeof(XDVDFS_CCB), 'cdvX');
+    XDVDFS_CCB *ccb = (XDVDFS_CCB *)ExAllocatePoolWithTag(sizeof(XDVDFS_CCB), 'cdvX');
     if (!ccb) {
         RemoveEntryList(&f->Link);
         ExFreePool(f);
@@ -286,16 +289,16 @@ static NTSTATUS XdvdfsCreate(XDVDFS_VOLUME *v, PIRP Irp, ULONG_PTR *info) {
     memset(ccb, 0, sizeof(*ccb));
     fo->FsContext = f;
     fo->FsContext2 = ccb;
-    *info = FILE_OPENED;
+    *info = XDVDFS_FILE_OPENED;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI XdvdfsFsdCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
-    core::WaitForObject(&v->Lock);
+    WaitForObject(&v->Lock);
     ULONG_PTR info = 0;
     NTSTATUS status = XdvdfsCreate(v, Irp, &info);
-    core::SignalEvent(&v->Lock);
+    SignalEvent(&v->Lock);
     return XdvdfsComplete(Irp, status, NT_SUCCESS(status) ? info : 0);
 }
 
@@ -304,31 +307,32 @@ static NTSTATUS NTAPI XdvdfsFsdCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 static NTSTATUS NTAPI XdvdfsFsdClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
     PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
-    core::WaitForObject(&v->Lock);
-    if (auto f = (XDVDFS_FCB *)fo->FsContext) {
+    WaitForObject(&v->Lock);
+    XDVDFS_FCB *f = (XDVDFS_FCB *)fo->FsContext;
+    if (f) {
         RemoveEntryList(&f->Link);
         ExFreePool(f);
     }
     if (fo->FsContext2)
         ExFreePool(fo->FsContext2);
-    fo->FsContext = fo->FsContext2 = nullptr;
-    core::SignalEvent(&v->Lock);
-    return XdvdfsComplete(Irp, STATUS_SUCCESS);
+    fo->FsContext = fo->FsContext2 = NULL;
+    SignalEvent(&v->Lock);
+    return XdvdfsComplete(Irp, STATUS_SUCCESS, 0);
 }
 
 static NTSTATUS NTAPI XdvdfsFsdRead(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
-    auto f = (XDVDFS_FCB *)fo->FsContext;
+    XDVDFS_FCB *f = (XDVDFS_FCB *)fo->FsContext;
     if (!f)
-        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER);
+        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (f->Volume) { // raw sectors of the disc
         IoCopyCurrentIrpStackLocationToNext(Irp);
         return IofCallDriver(v->TargetDevice, Irp);
     }
     if (f->Directory)
-        return XdvdfsComplete(Irp, STATUS_INVALID_DEVICE_REQUEST);
+        return XdvdfsComplete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     LARGE_INTEGER offset = s->Parameters.Read.ByteOffset;
     ULONG length = s->Parameters.Read.Length;
     // Non-cached reads start on a sector, but their length need not be whole sectors: the reference rounds the transfer up and reports the length clipped to
@@ -336,10 +340,10 @@ static NTSTATUS NTAPI XdvdfsFsdRead(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     // End of file comes first: after such a tail the file position is the (unaligned) file size, and the next read must report END_OF_FILE (Brute Force copies
     // its .tgz files to the cache partition until it sees it).
     if (offset.HighPart || offset.LowPart >= f->Size)
-        return XdvdfsComplete(Irp, length ? STATUS_END_OF_FILE : STATUS_SUCCESS);
+        return XdvdfsComplete(Irp, length ? STATUS_END_OF_FILE : STATUS_SUCCESS, 0);
     if ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && (offset.LowPart & (XDVDFS_SECTOR - 1))) {
         XK_SERIAL("xdvdfs: non-cached read %#lx at unaligned %#lx (file sector %#lx)\n", length, offset.LowPart, f->StartSector);
-        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER);
+        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     }
     // The reference rounds a read that ends the file up to whole sectors only when the caller asked for at least that much (0x8002b4e0): then the transfer may
     // fill the buffer up to the sector's end.
@@ -351,12 +355,11 @@ static NTSTATUS NTAPI XdvdfsFsdRead(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     // completion): on an asynchronous file object it completes as a pended one. A synchronous file object gets the final status, as the reference's caller
     // after the I/O manager's wait.
     bool pend = (fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && !(fo->Flags & FO_SYNCHRONOUS_IO);
-    core::WaitForObject(&v->Lock);
+    WaitForObject(&v->Lock);
     // Cached reads go through the file system cache (CachedRead decides what is copied from cache buffers).
-    NTSTATUS status = (fo->Flags & FO_NO_INTERMEDIATE_BUFFERING)
-                          ? XdvdfsReadDirect(v, disc, Irp->UserBuffer, length)
-                          : CachedRead(&v->CacheExtension, fo->Flags, disc, length, Irp->UserBuffer, toEnd);
-    core::SignalEvent(&v->Lock);
+    NTSTATUS status = (fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) ? XdvdfsReadDirect(v, disc, Irp->UserBuffer, length)
+                                                                 : CachedRead(&v->CacheExtension, fo->Flags, disc, length, Irp->UserBuffer, toEnd);
+    SignalEvent(&v->Lock);
     if (!NT_SUCCESS(status)) {
         XK_SERIAL("xdvdfs: read %#lx at %#lx (file sector %#lx, %s): %#lx\n", length, offset.LowPart, f->StartSector,
                   (fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) ? "non-cached" : "cached", status);
@@ -379,10 +382,10 @@ static NTSTATUS NTAPI XdvdfsFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIR
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
-    auto f = (XDVDFS_FCB *)fo->FsContext;
-    auto out = (PUCHAR)Irp->UserBuffer;
+    XDVDFS_FCB *f = (XDVDFS_FCB *)fo->FsContext;
+    PUCHAR out = (PUCHAR)Irp->UserBuffer;
     if (!f || f->Volume)
-        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER);
+        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     ULONG alloc = (f->Size + XDVDFS_SECTOR - 1) & ~(XDVDFS_SECTOR - 1);
     switch (s->Parameters.QueryFile.FileInformationClass) {
     case FileBasicInformation:
@@ -413,17 +416,17 @@ static NTSTATUS NTAPI XdvdfsFsdQueryInformation(PDEVICE_OBJECT DeviceObject, PIR
         ((PULONG)out)[12] = XdvdfsAttributes(f->Attributes);
         return XdvdfsComplete(Irp, STATUS_SUCCESS, 56);
     default:
-        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER);
+        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     }
 }
 
-static NTSTATUS NTAPI XdvdfsFsdSetInformation(PDEVICE_OBJECT, PIRP Irp) {
+static NTSTATUS NTAPI XdvdfsFsdSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     if (s->Parameters.SetFile.FileInformationClass == FilePositionInformation) {
         s->FileObject->CurrentByteOffset = *(PLARGE_INTEGER)Irp->UserBuffer;
-        return XdvdfsComplete(Irp, STATUS_SUCCESS);
+        return XdvdfsComplete(Irp, STATUS_SUCCESS, 0);
     }
-    return XdvdfsComplete(Irp, STATUS_MEDIA_WRITE_PROTECTED);
+    return XdvdfsComplete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
 }
 
 static bool XdvdfsMatch(const CHAR *m, ULONG ml, const CHAR *n, ULONG nl) {
@@ -443,12 +446,12 @@ static NTSTATUS NTAPI XdvdfsFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIR
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = s->FileObject;
-    auto f = (XDVDFS_FCB *)fo->FsContext;
-    auto ccb = (XDVDFS_CCB *)fo->FsContext2;
+    XDVDFS_FCB *f = (XDVDFS_FCB *)fo->FsContext;
+    XDVDFS_CCB *ccb = (XDVDFS_CCB *)fo->FsContext2;
     if (s->MinorFunction != 1 || !f || !f->Directory || !ccb)
-        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER);
+        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (s->Parameters.QueryDirectory.FileInformationClass != FileDirectoryInformation)
-        return XdvdfsComplete(Irp, STATUS_INVALID_INFO_CLASS);
+        return XdvdfsComplete(Irp, STATUS_INVALID_INFO_CLASS, 0);
     bool first = !ccb->HaveMask;
     POBJECT_STRING mask = s->Parameters.QueryDirectory.FileName;
     if (first || (s->Flags & SL_RESTART_SCAN)) {
@@ -463,7 +466,7 @@ static NTSTATUS NTAPI XdvdfsFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIR
         first = true;
     }
     ULONG len = s->Parameters.QueryDirectory.Length;
-    core::WaitForObject(&v->Lock);
+    WaitForObject(&v->Lock);
     NTSTATUS status = (NTSTATUS)0x80000006; // STATUS_NO_MORE_FILES
     ULONG used = 0;
     while (f->Size) {
@@ -484,12 +487,12 @@ static NTSTATUS NTAPI XdvdfsFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIR
             ccb->NextIndex--;
             break;
         }
-        auto p = (PUCHAR)Irp->UserBuffer;
+        PUCHAR p = (PUCHAR)Irp->UserBuffer;
         memset(p, 0, 0x40);
         *(PULONG)(p + 4) = where;
         for (int i = 0; i < 4; i++)
             ((PLARGE_INTEGER)(p + 8))[i] = v->Time;
-        bool dir = e.Attributes & 0x10;
+        bool dir = (e.Attributes & 0x10) != 0;
         *(PULONG)(p + 0x28) = dir ? 0 : e.Size;
         *(PULONG)(p + 0x30) = dir ? 0 : (e.Size + XDVDFS_SECTOR - 1) & ~(XDVDFS_SECTOR - 1);
         *(PULONG)(p + 0x38) = XdvdfsAttributes(e.Attributes);
@@ -500,7 +503,7 @@ static NTSTATUS NTAPI XdvdfsFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIR
         status = copy < e.NameLength ? (NTSTATUS)0x80000005 : STATUS_SUCCESS;
         break;
     }
-    core::SignalEvent(&v->Lock);
+    SignalEvent(&v->Lock);
     if (status == (NTSTATUS)0x80000006 && first)
         status = (NTSTATUS)0xC000000F; // STATUS_NO_SUCH_FILE
     return XdvdfsComplete(Irp, status, used);
@@ -509,12 +512,12 @@ static NTSTATUS NTAPI XdvdfsFsdDirectoryControl(PDEVICE_OBJECT DeviceObject, PIR
 static NTSTATUS NTAPI XdvdfsFsdQueryVolume(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
-    auto out = (PULONG)Irp->UserBuffer;
+    PULONG out = (PULONG)Irp->UserBuffer;
     ULONG len = s->Parameters.QueryVolume.Length;
     switch (s->Parameters.QueryVolume.FsInformationClass) {
     case FileFsSizeInformation:
         if (len < 24)
-            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         out[0] = (ULONG)(v->MediaLength / XDVDFS_SECTOR);
         out[1] = 0;
         out[2] = out[3] = 0;
@@ -523,13 +526,13 @@ static NTSTATUS NTAPI XdvdfsFsdQueryVolume(PDEVICE_OBJECT DeviceObject, PIRP Irp
         return XdvdfsComplete(Irp, STATUS_SUCCESS, 24);
     case FileFsDeviceInformation:
         if (len < 8)
-            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         out[0] = FILE_DEVICE_CD_ROM;
         out[1] = 1; // FILE_REMOVABLE_MEDIA
         return XdvdfsComplete(Irp, STATUS_SUCCESS, 8);
     case FileFsAttributeInformation:
         if (len < 18)
-            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         // The name titles' libraries expect for the disc's file system (XGetFilePhysicalSortKey).
         out[0] = 0x80000;
         out[1] = 255;
@@ -538,12 +541,12 @@ static NTSTATUS NTAPI XdvdfsFsdQueryVolume(PDEVICE_OBJECT DeviceObject, PIRP Irp
         return XdvdfsComplete(Irp, STATUS_SUCCESS, 18);
     case FileFsVolumeInformation:
         if (len < 18)
-            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH);
+            return XdvdfsComplete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         memset(out, 0, 18);
         *(PLARGE_INTEGER)out = v->Time;
         return XdvdfsComplete(Irp, STATUS_SUCCESS, 18);
     default:
-        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER);
+        return XdvdfsComplete(Irp, STATUS_INVALID_PARAMETER, 0);
     }
 }
 
@@ -552,8 +555,8 @@ static NTSTATUS NTAPI XdvdfsFsdPassDown(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return IofCallDriver(XdvdfsVolume(DeviceObject)->TargetDevice, Irp);
 }
 
-static NTSTATUS NTAPI XdvdfsFsdSuccess(PDEVICE_OBJECT, PIRP Irp) {
-    return XdvdfsComplete(Irp, STATUS_SUCCESS);
+static NTSTATUS NTAPI XdvdfsFsdSuccess(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    return XdvdfsComplete(Irp, STATUS_SUCCESS, 0);
 }
 
 // --- Dismounting, the driver object, mounting
@@ -562,7 +565,7 @@ static NTSTATUS NTAPI XdvdfsDismountVolume(PDEVICE_OBJECT DeviceObject) {
     XDVDFS_VOLUME *v = XdvdfsVolume(DeviceObject);
     KIRQL old = KeRaiseIrqlToDpcLevel();
     if (v->TargetDevice->MountedOrSelfDevice == DeviceObject)
-        v->TargetDevice->MountedOrSelfDevice = nullptr;
+        v->TargetDevice->MountedOrSelfDevice = NULL;
     KfLowerIrql(old);
     IoDeleteDevice(DeviceObject);
     return STATUS_SUCCESS;
@@ -577,22 +580,21 @@ static void NTAPI XdvdfsDeleteVolume(PDEVICE_OBJECT DeviceObject) {
 }
 
 DRIVER_OBJECT XdvdfsDriverObject = {
-    nullptr,
+    NULL,
     XdvdfsDeleteVolume,
     XdvdfsDismountVolume,
     {XdvdfsFsdCreate, XdvdfsFsdClose, XdvdfsFsdRead, IoInvalidDeviceRequest, XdvdfsFsdQueryInformation, XdvdfsFsdSetInformation, XdvdfsFsdSuccess,
-     XdvdfsFsdQueryVolume, XdvdfsFsdDirectoryControl, io::DismountOnlyFsControl, XdvdfsFsdPassDown, IoInvalidDeviceRequest, IoInvalidDeviceRequest,
+     XdvdfsFsdQueryVolume, XdvdfsFsdDirectoryControl, DismountOnlyFsControl, XdvdfsFsdPassDown, IoInvalidDeviceRequest, IoInvalidDeviceRequest,
      XdvdfsFsdSuccess}};
 
 NTSTATUS XdvdfsMountVolume(PDEVICE_OBJECT TargetDevice) {
     DISK_GEOMETRY g;
     // Authenticate an Xbox game disc first (the result only matters to the XBE loader's media check).
-    IoSynchronousDeviceIoControlRequest(0x24080, TargetDevice, nullptr, 0, nullptr, 0, nullptr, FALSE);
-    NTSTATUS status =
-        IoSynchronousDeviceIoControlRequest(0x2404C, TargetDevice, nullptr, 0, &g, sizeof(g), nullptr, FALSE);
+    IoSynchronousDeviceIoControlRequest(0x24080, TargetDevice, NULL, 0, NULL, 0, NULL, FALSE);
+    NTSTATUS status = IoSynchronousDeviceIoControlRequest(0x2404C, TargetDevice, NULL, 0, &g, sizeof(g), NULL, FALSE);
     if (!NT_SUCCESS(status))
         return status;
-    auto sector = (PUCHAR)ExAllocatePoolWithTag(XDVDFS_SECTOR, 'bdvX');
+    PUCHAR sector = (PUCHAR)ExAllocatePoolWithTag(XDVDFS_SECTOR, 'bdvX');
     if (!sector)
         return STATUS_INSUFFICIENT_RESOURCES;
     LARGE_INTEGER o;
@@ -606,7 +608,7 @@ NTSTATUS XdvdfsMountVolume(PDEVICE_OBJECT TargetDevice) {
         return NT_SUCCESS(status) ? STATUS_UNRECOGNIZED_VOLUME : status;
     }
     PDEVICE_OBJECT dev;
-    status = IoCreateDevice(&XdvdfsDriverObject, sizeof(XDVDFS_VOLUME), nullptr, 8, FALSE, &dev);
+    status = IoCreateDevice(&XdvdfsDriverObject, sizeof(XDVDFS_VOLUME), NULL, 8, FALSE, &dev);
     if (!NT_SUCCESS(status)) {
         ExFreePool(sector);
         return status;
@@ -633,5 +635,3 @@ NTSTATUS XdvdfsMountVolume(PDEVICE_OBJECT TargetDevice) {
 
 #pragma code_seg()
 #pragma const_seg()
-
-} // namespace xk::filesystems

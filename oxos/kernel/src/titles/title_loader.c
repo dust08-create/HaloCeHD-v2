@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // XBE loader and title launch (spec/stock/05 §2-4).
 #include <titles/titles.h>
 #include <diagnostics/diagnostics.h>
@@ -15,24 +16,30 @@
 #include <crypto/crypto.h>
 #include <filesystems/filesystems.h>
 
-// The exported launch state (titles see these names): outside the namespace.
+// The exported launch state (titles see these names).
 OBJECT_STRING XeImageFileName;
 XK_PERSIST PVOID LaunchDataPage;
 
-namespace xk::titles {
-
-constexpr ULONG XBE_BASE = 0x10000, XBE_MAGIC = 0x48454258; // "XBEH"
+#define XBE_BASE ((ULONG)0x10000)
+#define XBE_MAGIC ((ULONG)0x48454258) // "XBEH"
 // The XOR keys of the header's entry point (+0x128) and kernel thunk table address (+0x158): retail and debug XBEs.
-constexpr ULONG XBE_ENTRY_KEY_RETAIL = 0xA8FC57AB, XBE_THUNK_KEY_RETAIL = 0x5B6D40B6;
-constexpr ULONG XBE_ENTRY_KEY_DEBUG = 0x94859D4B, XBE_THUNK_KEY_DEBUG = 0xEFB1F152;
-constexpr ULONG XBE_SECTION_WRITABLE = 1, XBE_SECTION_PRELOAD = 2, XBE_SECTION_HEAD_RO = 0x10, XBE_SECTION_TAIL_RO = 0x20;
-constexpr ULONG XBE_INIT_LIMIT_64_MB = 4; // header +0x124 (init flags): the title keeps to 64 MB on a 128 MB console
+#define XBE_ENTRY_KEY_RETAIL ((ULONG)0xA8FC57AB)
+#define XBE_THUNK_KEY_RETAIL ((ULONG)0x5B6D40B6)
+#define XBE_ENTRY_KEY_DEBUG ((ULONG)0x94859D4B)
+#define XBE_THUNK_KEY_DEBUG ((ULONG)0xEFB1F152)
+#define XBE_SECTION_WRITABLE ((ULONG)1)
+#define XBE_SECTION_PRELOAD ((ULONG)2)
+#define XBE_SECTION_HEAD_RO ((ULONG)0x10)
+#define XBE_SECTION_TAIL_RO ((ULONG)0x20)
+#define XBE_INIT_LIMIT_64_MB ((ULONG)4) // header +0x124 (init flags): the title keeps to 64 MB on a 128 MB console
 // The titles whose contiguous memory may reach the upper 64 MB of a 128 MB console (test image): stock Halo CE (older mod builds) and Halo CE HD,
 // the mod's own title ID "H720" (#691, D-arch-201).
-constexpr ULONG UPPER_CONTIGUOUS_TITLE_ID_STOCK = 0x4D530004, UPPER_CONTIGUOUS_TITLE_ID_H720 = 0x48373230;
-constexpr NTSTATUS STATUS_INVALID_IMAGE_FORMAT = (NTSTATUS)0xC000007B, STATUS_ORDINAL_NOT_FOUND = (NTSTATUS)0xC0000138,
-                   STATUS_REGION_MISMATCH = (NTSTATUS)0xC0050001, STATUS_MEDIA_MISMATCH = (NTSTATUS)0xC0050002;
-
+#define UPPER_CONTIGUOUS_TITLE_ID_STOCK ((ULONG)0x4D530004)
+#define UPPER_CONTIGUOUS_TITLE_ID_H720 ((ULONG)0x48373230)
+#define STATUS_INVALID_IMAGE_FORMAT ((NTSTATUS)0xC000007B)
+#define STATUS_ORDINAL_NOT_FOUND ((NTSTATUS)0xC0000138)
+#define STATUS_REGION_MISMATCH ((NTSTATUS)0xC0050001)
+#define STATUS_MEDIA_MISMATCH ((NTSTATUS)0xC0050002)
 
 static ULONG XbeField(ULONG offset) {
     return *(ULONG *)(XBE_BASE + offset);
@@ -48,12 +55,10 @@ XK_PERSIST UCHAR TitleDiscAuthenticated; // set by the DVD authentication (src/h
 
 // --- Exported state
 XBAPI UCHAR XboxSignatureKey[16], XboxLANKey[16], XboxAlternateSignatureKeys[16][16];
-XBAPI UCHAR XePublicKeyData[284];
-UCHAR XboxSignatureKey[16], XboxLANKey[16], XboxAlternateSignatureKeys[16][16];
 // No Microsoft key: an open BSAFE key with public exponent 1 (2048 bits, modulus unused), so a valid signature is the PKCS#1 block of the digest itself. The
 // CD-ROM driver signs the disc security sectors titles read this way (spec/stock/04 §3a); anything signed by Microsoft does not verify, as with no key at all
 // (spec/stock/05 §4.5).
-UCHAR XePublicKeyData[284] = {'R', 'S', 'A', '1', 0x08, 0x01, 0, 0, 0, 0x08, 0, 0, 0xFF, 0, 0, 0, 1, 0, 0, 0};
+XBAPI UCHAR XePublicKeyData[284] = {'R', 'S', 'A', '1', 0x08, 0x01, 0, 0, 0, 0x08, 0, 0, 0xFF, 0, 0, 0, 1, 0, 0, 0};
 
 XK_PERSIST ULONG ConsoleGameRegion = 0x7FFFFFFF; // all regions until the EEPROM is read
 
@@ -61,71 +66,131 @@ XK_PERSIST ULONG ConsoleGameRegion = 0x7FFFFFFF; // all regions until the EEPROM
 volatile NTSTATUS LastLoadStatus;
 volatile ULONG LastMissingOrdinal;
 
-static NTSTATUS ReadWholeFile(HANDLE h, PVOID buffer, ULONG length, ULONG offset, ULONG *got = nullptr) {
+static NTSTATUS ReadWholeFile(HANDLE h, PVOID buffer, ULONG length, ULONG offset, ULONG *got) {
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER o;
     o.QuadPart = offset;
-    NTSTATUS status = NtReadFile(h, nullptr, nullptr, nullptr, &iosb, buffer, length, &o);
+    NTSTATUS status = NtReadFile(h, NULL, NULL, NULL, &iosb, buffer, length, &o);
     if (got)
         *got = NT_SUCCESS(status) ? iosb.Information : 0;
     return status;
 }
 
 static NTSTATUS OpenImage(HANDLE *h) {
-    OBJECT_ATTRIBUTES a = {nullptr, &XeImageFileName, OBJ_CASE_INSENSITIVE};
+    OBJECT_ATTRIBUTES a = {NULL, &XeImageFileName, OBJ_CASE_INSENSITIVE};
     IO_STATUS_BLOCK iosb;
     return NtOpenFile(h, GENERIC_READ | SYNCHRONIZE, &a, &iosb, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
 }
 
-// --- Kernel files in C:\OXOS (oxos_settings.ini, oxos_title_patches.ini): C: on a FATX disk, /C/OXOS on an
-// exFAT disk
+// --- Kernel files in C:\OXOS: C: on a FATX disk, /C/OXOS on an exFAT disk
 
 // A whole file of at most MaxSize bytes, in pool memory the caller frees, with its length in *Got. Null when it does not open (*Status says why:
 // STATUS_OBJECT_NAME_NOT_FOUND when it does not exist), is empty or larger, or cannot be read.
 char *ReadOXOSFile(PCSZ Path, ULONG MaxSize, ULONG Tag, ULONG *Got, NTSTATUS *Status) {
     *Got = 0;
     HANDLE h;
-    NTSTATUS status = io::OpenFile(Path, GENERIC_READ, FILE_SHARE_READ, FILE_NON_DIRECTORY_FILE, &h);
+    NTSTATUS status = OpenFile(Path, GENERIC_READ, FILE_SHARE_READ, FILE_NON_DIRECTORY_FILE, &h);
     *Status = status;
     if (!NT_SUCCESS(status))
-        return nullptr;
+        return NULL;
     IO_STATUS_BLOCK iosb;
-    ULONG info[6] = {}; // FILE_STANDARD_INFORMATION: EndOfFile at +8
+    ULONG info[6] = {0}; // FILE_STANDARD_INFORMATION: EndOfFile at +8
     status = NtQueryInformationFile(h, &iosb, info, sizeof(info), FileStandardInformation);
     ULONG size = info[2];
     if (NT_SUCCESS(status) && (info[3] || size > MaxSize))
         status = STATUS_INSUFFICIENT_RESOURCES;
-    auto text = NT_SUCCESS(status) && size ? (char *)ExAllocatePoolWithTag(size, Tag) : nullptr;
+    char *text = NT_SUCCESS(status) && size ? (char *)ExAllocatePoolWithTag(size, Tag) : NULL;
     if (text)
         status = ReadWholeFile(h, text, size, 0, Got);
     NtClose(h);
     *Status = status;
     if (text && !NT_SUCCESS(status)) {
         ExFreePool(text);
-        return nullptr;
+        return NULL;
     }
     return text;
 }
 
-// --- Title patches from C:\OXOS\oxos_title_patches.ini (spec/oxos_internal/25 §3): read once per title load, written into
-// each section whenever it is read from the image (at load for preloaded sections, later through XeLoadSection).
+// --- Game-agnostic in-memory .jmp hotpatch engine (Issue #6)
+// A launcher XBE populates XkHotpatchTable in XK_PERSIST (with persisted contiguous Records + Data buffers)
+// before calling XLaunchNewImage("\Device\CdRom0\default.xbe"). When active and matching the loaded title,
+// ApplyPatches() overlays matching .jmp offset:hexbytes (or VA) records onto each loaded section in LoadXbeSection()
+// (covering both preloaded sections and dynamically loaded sections via XeLoadSection). Zero cost when inactive.
 
-static void LoadPatches(ULONG, ULONG, const XBE_SECTION_HEADER *, ULONG) {}
-static void ApplyPatches(const XBE_SECTION_HEADER *) {}
+XK_PERSIST XK_HOTPATCH_TABLE XkHotpatchTable;
+static bool HotpatchArmedForTitle;
+
+static void LoadPatches(ULONG TitleId, BOOLEAN Dashboard) {
+    HotpatchArmedForTitle = false;
+    if (XkHotpatchTable.Magic != XK_HOTPATCH_MAGIC || XkHotpatchTable.Version != XK_HOTPATCH_VERSION || !(XkHotpatchTable.Flags & XK_HOTPATCH_FLAG_ACTIVE))
+        return;
+    bool valid = XkHotpatchTable.RecordCount && XkHotpatchTable.DataBytes && XkHotpatchTable.Records && XkHotpatchTable.Data &&
+                 MmIsAddressValid((PVOID)XkHotpatchTable.Records) &&
+                 MmIsAddressValid((PVOID)(XkHotpatchTable.Records + XkHotpatchTable.RecordCount - 1)) &&
+                 MmIsAddressValid((PVOID)XkHotpatchTable.Data) &&
+                 MmIsAddressValid((PVOID)(XkHotpatchTable.Data + XkHotpatchTable.DataBytes - 1));
+    if (!valid) {
+        XkHotpatchTable.Flags &= ~XK_HOTPATCH_FLAG_ACTIVE;
+        return;
+    }
+    bool match = XkHotpatchTable.TargetTitleId ? (XkHotpatchTable.TargetTitleId == TitleId) : !Dashboard;
+    if (match) {
+        HotpatchArmedForTitle = true;
+        XkHotpatchTable.AppliedCount = 0;
+        if (!(XkHotpatchTable.Flags & XK_HOTPATCH_FLAG_PERSIST))
+            XkHotpatchTable.Flags &= ~XK_HOTPATCH_FLAG_ACTIVE; // consumed for this title (HotpatchArmedForTitle stays true for XeLoadSection)
+    } else if (!(XkHotpatchTable.Flags & XK_HOTPATCH_FLAG_PERSIST)) {
+        XkHotpatchTable.Flags &= ~XK_HOTPATCH_FLAG_ACTIVE;
+    }
+}
+
+static void ApplyPatches(const XBE_SECTION_HEADER *s) {
+    if (!HotpatchArmedForTitle)
+        return;
+    ULONG count = XkHotpatchTable.RecordCount;
+    ULONG dataBytes = XkHotpatchTable.DataBytes;
+    const XK_HOTPATCH_RECORD *recs = XkHotpatchTable.Records;
+    const UCHAR *data = XkHotpatchTable.Data;
+    for (ULONG i = 0; i < count; i++) {
+        const XK_HOTPATCH_RECORD *r = &recs[i];
+        ULONG len = r->Length;
+        if (!len || r->DataOffset > dataBytes || len > dataBytes - r->DataOffset || r->Offset > 0xFFFFFFFFu - len)
+            continue;
+        ULONG recStart = r->Offset, recEnd = recStart + len;
+        ULONG secStart, secEnd, baseVa;
+        if (r->Flags & XK_HOTPATCH_REC_VA) {
+            secStart = s->VirtualAddress;
+            secEnd = secStart + s->VirtualSize;
+            baseVa = secStart;
+        } else {
+            if (!s->SizeOfRawData)
+                continue;
+            secStart = s->PointerToRawData;
+            secEnd = secStart + s->SizeOfRawData;
+            baseVa = s->VirtualAddress;
+        }
+        if (recStart < secEnd && recEnd > secStart) {
+            ULONG lo = recStart > secStart ? recStart : secStart;
+            ULONG hi = recEnd < secEnd ? recEnd : secEnd;
+            memcpy((PUCHAR)(baseVa + (lo - secStart)), data + r->DataOffset + (lo - recStart), hi - lo);
+            XkHotpatchTable.AppliedCount++;
+        }
+    }
+}
 
 // --- Sections (refcounted; neighbouring sections share their head/tail pages)
 
 static NTSTATUS LoadXbeSection(HANDLE file, XBE_SECTION_HEADER *s) {
     PVOID base = (PVOID)s->VirtualAddress;
     SIZE_T size = s->VirtualSize;
-    NTSTATUS status = memory::CommitImageMemory(&base, &size);
+    NTSTATUS status = CommitImageMemory(&base, &size);
     XK_MARK("mark: load: section committed");
     if (!NT_SUCCESS(status))
         return status;
     (*s->HeadSharedPageReferenceCount)++;
     (*s->TailSharedPageReferenceCount)++;
     if (s->SizeOfRawData)
-        status = ReadWholeFile(file, (PVOID)s->VirtualAddress, s->SizeOfRawData, s->PointerToRawData);
+        status = ReadWholeFile(file, (PVOID)s->VirtualAddress, s->SizeOfRawData, s->PointerToRawData, NULL);
     XK_MARK("mark: load: section read");
     if (NT_SUCCESS(status)) {
         if (s->VirtualSize > s->SizeOfRawData)
@@ -186,14 +251,14 @@ XBAPI NTSTATUS NTAPI XeUnloadSection(XBE_SECTION_HEADER *Section) {
 // --- Kernel thunks: entries are ordinals (low 16 bits), resolved through our own export directory.
 
 ULONG KernelExportAddress(ULONG Ordinal) {
-    auto image = (PUCHAR)0x80010000;
+    PUCHAR image = (PUCHAR)0x80010000;
     PUCHAR nt = image + *(ULONG *)(image + 0x3C);
     ULONG exportRva = *(ULONG *)(nt + 0x78);
     if (!exportRva)
         return 0;
     PUCHAR exports = image + exportRva;
     ULONG index = Ordinal - *(ULONG *)(exports + 0x10);
-    auto functions = (PULONG)(image + *(ULONG *)(exports + 0x1C));
+    PULONG functions = (PULONG)(image + *(ULONG *)(exports + 0x1C));
     if (index >= *(ULONG *)(exports + 0x14) || !functions[index])
         return 0;
     return (ULONG)image + functions[index];
@@ -231,12 +296,12 @@ static NTSTATUS MediaFlags(HANDLE file, ULONG *flags) {
         return STATUS_SUCCESS;
     }
     // An authenticated Xbox game disc, or a disc image.
-    if (TitleDiscAuthenticated || storage::IsDvdImageMounted()) {
+    if (TitleDiscAuthenticated || IsDvdImageMounted()) {
         *flags = 2;
         return STATUS_SUCCESS;
     }
-    ULONG in[6] = {}, out[6] = {};
-    status = NtDeviceIoControlFile(file, nullptr, nullptr, nullptr, &iosb, 0x335140 /*IOCTL_DVD_READ_STRUCTURE*/, in, sizeof(in), out, sizeof(out));
+    ULONG in[6] = {0}, out[6] = {0};
+    status = NtDeviceIoControlFile(file, NULL, NULL, NULL, &iosb, 0x335140 /*IOCTL_DVD_READ_STRUCTURE*/, in, sizeof(in), out, sizeof(out));
     if (status == (NTSTATUS)0xC0000014) { // not a DVD
         *flags = 0xC;
         return STATUS_SUCCESS;
@@ -248,14 +313,22 @@ static NTSTATUS MediaFlags(HANDLE file, ULONG *flags) {
     return STATUS_SUCCESS;
 }
 
-static void ReleaseImage() {
+static void ReleaseImage(void) {
     PVOID base = (PVOID)XBE_BASE;
     SIZE_T size = 0;
     NtFreeVirtualMemory(&base, &size, 0x8000 /*MEM_RELEASE*/);
 }
 
+static bool XbeVaInside(ULONG va, ULONG sizeOfImage) {
+    return va >= XBE_BASE && va < XBE_BASE + sizeOfImage;
+}
+
+static bool XbeEntryThunkUsable(ULONG e, ULONG t, ULONG sizeOfImage) {
+    return XbeVaInside(e, sizeOfImage) && (!t || XbeVaInside(t, sizeOfImage));
+}
+
 static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
-    diagnostics::BootStep(diagnostics::STEP_IMAGE);
+    BootStep(STEP_IMAGE);
     if (XeImageFileName.Buffer)
         ExFreePool(XeImageFileName.Buffer);
     ULONG n = 0;
@@ -272,7 +345,7 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
     NTSTATUS status = OpenImage(&h);
     if (!NT_SUCCESS(status))
         return status;
-    auto head = (PUCHAR)ExAllocatePoolWithTag(0x1000, 'iHeX');
+    PUCHAR head = (PUCHAR)ExAllocatePoolWithTag(0x1000, 'iHeX');
     ULONG got = 0;
     if (!head) {
         NtClose(h);
@@ -291,33 +364,28 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
         reserved = NT_SUCCESS(status);
         size = sizeOfHeaders;
         if (reserved)
-            status = memory::CommitImageMemory(&base, &size);
+            status = CommitImageMemory(&base, &size);
     }
     if (NT_SUCCESS(status)) {
         memcpy((PVOID)XBE_BASE, head, got < sizeOfHeaders ? got : sizeOfHeaders);
         XK_MARK("mark: load: first page copied");
         if (sizeOfHeaders > got)
-            status = ReadWholeFile(h, (PVOID)(XBE_BASE + got), sizeOfHeaders - got, got);
+            status = ReadWholeFile(h, (PVOID)(XBE_BASE + got), sizeOfHeaders - got, got, NULL);
     }
     ExFreePool(head);
     // The header fields only once the headers are in memory: a file that failed the first-page checks reserved nothing.
     bool loaded = NT_SUCCESS(status);
     ULONG cert = loaded ? XbeField(0x118) : 0, sections = loaded ? XbeField(0x120) : 0, count = loaded ? XbeField(0x11C) : 0;
-    if (NT_SUCCESS(status) && (cert < XBE_BASE || cert + 0x1D0 > XBE_BASE + sizeOfHeaders || sections < XBE_BASE ||
-                               sections + count * 0x38 > XBE_BASE + sizeOfHeaders || XbeField(0x15C)))
+    if (NT_SUCCESS(status) &&
+        (cert < XBE_BASE || cert + 0x1D0 > XBE_BASE + sizeOfHeaders || sections < XBE_BASE || sections + count * 0x38 > XBE_BASE + sizeOfHeaders ||
+         XbeField(0x15C)))
         status = STATUS_INVALID_IMAGE_FORMAT;
     if (NT_SUCCESS(status)) {
         // Entry point and thunk table are XOR-encoded: the retail keys when they give an entry point and thunk table inside the image, else the debug keys. A
         // thunk table at 0 is an XBE with no kernel imports for the loader (packed XBEs such as EvolutionX's dashboard resolve their own), and is left
         // unresolved.
         ULONG entry = XbeField(0x128), thunk = XbeField(0x158);
-        auto inside = [&](ULONG va) {
-            return va >= XBE_BASE && va < XBE_BASE + sizeOfImage;
-        };
-        auto usable = [&](ULONG e, ULONG t) {
-            return inside(e) && (!t || inside(t));
-        };
-        if (usable(entry ^ XBE_ENTRY_KEY_RETAIL, thunk ^ XBE_THUNK_KEY_RETAIL)) {
+        if (XbeEntryThunkUsable(entry ^ XBE_ENTRY_KEY_RETAIL, thunk ^ XBE_THUNK_KEY_RETAIL, sizeOfImage)) {
             entry ^= XBE_ENTRY_KEY_RETAIL;
             thunk ^= XBE_THUNK_KEY_RETAIL;
         } else {
@@ -326,7 +394,7 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
         }
         *(ULONG *)(XBE_BASE + 0x128) = entry;
         *(ULONG *)(XBE_BASE + 0x158) = thunk;
-        if (!usable(entry, thunk))
+        if (!XbeEntryThunkUsable(entry, thunk, sizeOfImage))
             status = STATUS_INVALID_IMAGE_FORMAT;
     }
     // Media/region policy: XK_RETAIL_MEDIA_POLICY=1 enforces both like a retail kernel; the default behaves like a modded BIOS (which patches the stock kernel
@@ -350,32 +418,31 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
     }
     TitleOnHardDisk = media == 1;
     TitleIsDashboard = Dashboard;
-    auto sec = (XBE_SECTION_HEADER *)sections;
+    XBE_SECTION_HEADER *sec = (XBE_SECTION_HEADER *)sections;
     if (NT_SUCCESS(status))
-        LoadPatches(*(ULONG *)(cert + 8), *(ULONG *)(cert + 0xAC), sec, count);
+        LoadPatches(*(ULONG *)(cert + 8), Dashboard);
     XK_MARK("mark: load: patches read");
     for (ULONG i = 0; NT_SUCCESS(status) && i < count; i++) {
-        if (sec[i].Flags & XBE_SECTION_PRELOAD) {
+        if (sec[i].Flags & XBE_SECTION_PRELOAD)
             status = LoadXbeSection(h, &sec[i]);
-        }
     }
     // SMC events from now on; an eject handled during boot sends a disc title back (to the dashboard), as the reference does (spec/stock/05 §4.16). A title on
     // the hard disk still starts: a console without a DVD drive reports an eject at every boot.
     XK_MARK("mark: load: sections loaded");
-    if (NT_SUCCESS(status) && hardware::chipset::ArmSmcEvents(Dashboard) && !Dashboard && media != 1)
+    if (NT_SUCCESS(status) && ArmSmcEvents(Dashboard) && !Dashboard && media != 1)
         status = (NTSTATUS)0xC000003A;
     XK_MARK("mark: load: SMC events armed");
     // SMC "reset on eject" (spec/stock/05 §4.16): kept off (0x19 = 1, boot flag 8) for the dashboard, titles allowed on non-secure media, boot flag 4 and
     // manufacturing units; turned back on for everything else.
     if (NT_SUCCESS(status)) {
-        bool keepOff = Dashboard || (*(ULONG *)(cert + 0x9C) & 0x80000000) || (hardware::chipset::BootFlags & 4) || (ConsoleGameRegion & 0x80000000);
-        if (!keepOff && (!KiQuickRebootFlag || (hardware::chipset::BootFlags & 8))) {
-            hardware::chipset::BootFlags &= ~8;
+        bool keepOff = Dashboard || (*(ULONG *)(cert + 0x9C) & 0x80000000) || (BootFlags & 4) || (ConsoleGameRegion & 0x80000000);
+        if (!keepOff && (!KiQuickRebootFlag || (BootFlags & 8))) {
+            BootFlags &= ~8;
             while (!NT_SUCCESS(HalWriteSMBusValue(0x20, 0x19, FALSE, 0))) {
                 // Retry until the SMC accepts the write.
             }
-        } else if (keepOff && !KiQuickRebootFlag && !(hardware::chipset::BootFlags & 8)) {
-            hardware::chipset::BootFlags |= 8;
+        } else if (keepOff && !KiQuickRebootFlag && !(BootFlags & 8)) {
+            BootFlags |= 8;
             while (!NT_SUCCESS(HalWriteSMBusValue(0x20, 0x19, FALSE, 1))) {
                 // Retry until the SMC accepts the write.
             }
@@ -406,16 +473,16 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
         // A 128 MB console's upper half, unless the XBE asks for the 64 MB limit (spec/stock/09 §10).
         bool noLimit = !(XbeField(0x124) & XBE_INIT_LIMIT_64_MB);
         if (noLimit)
-            memory::AllowUpperMemory();
+            AllowUpperMemory();
         // Contiguous memory above 64 MB only for the titles that ask for it (decided here for every load, so the next title starts without it): a
         // title that is not held to 64 MB and has one of these title IDs (the certificate's +8). Other titles without the limit flag (homebrew) get what
         // v0.6.9 gave.
         ULONG titleId = *(ULONG *)(cert + 8);
-        memory::AllowUpperContiguousMemory(noLimit && (titleId == UPPER_CONTIGUOUS_TITLE_ID_STOCK || titleId == UPPER_CONTIGUOUS_TITLE_ID_H720));
+        AllowUpperContiguousMemory(noLimit && (titleId == UPPER_CONTIGUOUS_TITLE_ID_STOCK || titleId == UPPER_CONTIGUOUS_TITLE_ID_H720));
     }
     NtClose(h);
     if (NT_SUCCESS(status))
-        hardware::ide::SetGamePartition(Path); // level 2 (D-arch-285): the partition of the image the kernel really started
+        SetGamePartition(Path); // level 2 (D-arch-285): the partition of the image the kernel really started
     if (!NT_SUCCESS(status) && reserved)
         ReleaseImage();
     LastLoadStatus = status;
@@ -425,32 +492,30 @@ static NTSTATUS LoadImageFile(PCSZ Path, BOOLEAN Dashboard) {
 // Path's title-loading event (spec/oxos_internal/34 §7.2), then Path. Target (INI_REDIRECT_MAX_PATH + 1 bytes), for a launch an extension may redirect: when
 // one names an XBE there (oxos_title_redirect), Path is not loaded and the result is STATUS_REPARSE.
 NTSTATUS LoadImage(PCSZ Path, BOOLEAN Dashboard, char *Target) {
-    hardware::ide::SetGamePartition(nullptr);
+    SetGamePartition(NULL);
     if (Target)
         Target[0] = 0;
-    memory::QueueKeptPagesLast(); // the title's pages from above 0x61000 first, as on the stock kernel
+    QueueKeptPagesLast(); // the title's pages from above 0x61000 first, as on the stock kernel
     NTSTATUS status = LoadImageFile(Path, Dashboard);
     XK_SERIAL("load %s: %#lx\n", Path, status);
     if (!NT_SUCCESS(status)) { // #790: the next question of a start that ends on the dashboard
-        hardware::ide::H720Stats.LoadFailStatus = (ULONG)status;
-        hardware::ide::H720Stats.LoadFails += hardware::ide::H720Stats.LoadFails < 255;
+        H720Stats.LoadFailStatus = (ULONG)status;
+        H720Stats.LoadFails += (H720Stats.LoadFails < 255);
     }
     return status;
 }
 
 // --- Launch (spec/stock/05 §1-3, §5)
 
-volatile ULONG TitleLaunched; // 1 = disc title, 2 = dashboard, 3 = from the LaunchDataPage, 4 = from the File Manager, 5 = the boot video player
+volatile ULONG TitleLaunched;          // 1 = disc title, 2 = dashboard, 3 = from the LaunchDataPage, 4 = from the File Manager, 5 = the boot video player
 volatile ULONG LaunchReason;           // the cold-boot pre-launch check result (§1)
 volatile ULONG DashboardLaunchData[3]; // diagnostics: {type, reason, code} as last written for the dashboard
 
-// The dashboard (spec/oxos_internal/19_dashboard_choice.md): the ones C:\OXOS\oxos_settings.ini's [dashboard] lists, in order (the dashboard resolver module,
-// kernel/modules/dashboard_resolver.cpp; not in safe mode, nor without the kernel modules), then the Xbox dashboard, C:\xboxdash.xbe, as the stock kernel
-// starts it.
-constexpr char STOCK_DASHBOARD[] = "\\Device\\Harddisk0\\Partition2\\xboxdash.xbe";
+// The dashboard (spec/oxos_internal/19_dashboard_choice.md): the Xbox dashboard, C:\xboxdash.xbe, as the stock kernel starts it.
+#define STOCK_DASHBOARD "\\Device\\Harddisk0\\Partition2\\xboxdash.xbe"
 
 // The launch data page's layout (one 4 KB page; the fields the kernel reads).
-struct LAUNCH_DATA_PAGE {
+typedef struct _LAUNCH_DATA_PAGE {
     ULONG LaunchDataType;
     ULONG TitleId;
     CHAR LaunchPath[520];
@@ -460,55 +525,55 @@ struct LAUNCH_DATA_PAGE {
     ULONG Reserved;
     ULONG DashboardCode;   // +0x408
     UCHAR LaunchData[3060];
-};
-static_assert(sizeof(LAUNCH_DATA_PAGE) == 0x1000);
+} LAUNCH_DATA_PAGE;
+XK_SIZE(LAUNCH_DATA_PAGE, 0x1000);
 
 #if H720_PROBE1 && H720_WATCHDOG
 static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool Redirectable);
 #endif
 
 // noinline: the caller's return address says which launch path chose the dashboard (#790: written to the statistics block, resolved with the map).
-__attribute__((noinline)) static void LaunchDashboard() {
-    hardware::ide::H720Stats.DashCaller = (ULONG)__builtin_return_address(0);
-    hardware::ide::H720Stats.HandedOver = (KernelFromDiskFlags & KERNEL_FROM_DISK_HANDED_OVER) != 0;
-    hardware::ide::H720Stats.DashCount += hardware::ide::H720Stats.DashCount < 255;
+static __attribute__((noinline)) void LaunchDashboard(void) {
+    H720Stats.DashCaller = (ULONG)__builtin_return_address(0);
+    H720Stats.HandedOver = (KernelFromDiskFlags & KERNEL_FROM_DISK_HANDED_OVER) != 0;
+    H720Stats.DashCount += (H720Stats.DashCount < 255);
 #if H720_PROBE1 && H720_WATCHDOG
     { // Dev/playtest recovery: try <game_folder>\default.xbe once before ever falling back to dashboard (#763).
         static bool wdDashFallbackTried;
         CHAR fb[160];
         ULONG fbl = 0;
-        if (!wdDashFallbackTried && diagnostics::WdFallbackPath(fb, sizeof(fb), &fbl)) {
+        if (!wdDashFallbackTried && WdFallbackPath(fb, sizeof(fb), &fbl)) {
             wdDashFallbackTried = true;
             if (NT_SUCCESS(LoadFromFolder(fb, fbl, true)))
                 return;
         }
     }
 #endif
-    if (NT_SUCCESS(LoadImage(STOCK_DASHBOARD, TRUE)))
+    if (NT_SUCCESS(LoadImage(STOCK_DASHBOARD, TRUE, NULL)))
         return;
     if (!KiQuickRebootFlag) {
-        auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
+        LAUNCH_DATA_PAGE *ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
         ULONG code = 13;
         if (ldp && ldp->LaunchDataType == 1)
             code += ldp->DashboardReason;
         else if (TitleDiscAuthenticated)
             code = 20;
-        core::FatalErrorHalt(code);
+        FatalErrorHalt(code);
     }
     HalReturnToFirmware(4);
 }
 
-static bool IsDashboardOnDisk() {
-    return io::PathExists(STOCK_DASHBOARD);
+static bool IsDashboardOnDisk(void) {
+    return PathExists(STOCK_DASHBOARD);
 }
 
 // Made where PrepareToEnterTitle would move it before the next title: made at the top of memory (MmAllocateContiguousMemory), it sat there, persisted, from
 // the quick reboot until that move, and the extensions' TITLE_LOADED came in between (test_extensions caught it there now and then).
-PVOID AllocateLaunchDataPage() {
+PVOID AllocateLaunchDataPage(void) {
     ULONG kernelPhys = MmGetPhysicalAddress((PVOID)0x80010000);
-    PVOID page = memory::AllocateKeptMemory(0x1000, 0, kernelPhys - 1, PAGE_READWRITE);
+    PVOID page = AllocateKeptMemory(0x1000, 0, kernelPhys - 1, PAGE_READWRITE, false);
     if (!page)
-        page = memory::AllocateKeptMemory(0x1000, 0, OXOS_KEPT_MEMORY_HIGHEST, PAGE_READWRITE);
+        page = AllocateKeptMemory(0x1000, 0, OXOS_KEPT_MEMORY_HIGHEST, PAGE_READWRITE, false);
     if (!page)
         page = MmAllocateContiguousMemory(0x1000);
     return page;
@@ -519,7 +584,7 @@ static void LaunchDashboardWithReason(ULONG Reason, ULONG Code) {
         LaunchDataPage = AllocateLaunchDataPage();
     if (LaunchDataPage) {
         MmPersistContiguousMemory(LaunchDataPage, 0x1000, TRUE);
-        auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
+        LAUNCH_DATA_PAGE *ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
         memset(ldp, 0, 0x1000);
         ldp->LaunchDataType = 1;
         ldp->DashboardReason = Reason;
@@ -528,14 +593,14 @@ static void LaunchDashboardWithReason(ULONG Reason, ULONG Code) {
         DashboardLaunchData[1] = Reason;
         DashboardLaunchData[2] = Code;
     }
-    hardware::ide::H720Stats.DashReason = Reason;
-    hardware::ide::H720Stats.DashCode = Code;
+    H720Stats.DashReason = Reason;
+    H720Stats.DashCode = Code;
     LaunchDashboard();
 }
 
-static void FreeLaunchDataPage() {
+static void FreeLaunchDataPage(void) {
     PVOID page = LaunchDataPage;
-    LaunchDataPage = nullptr;
+    LaunchDataPage = NULL;
     MmFreeContiguousMemory(page);
 }
 
@@ -544,25 +609,30 @@ static bool ShowPlainDashboardError(NTSTATUS s) {
            s == (NTSTATUS)0xC00000A3 || s == (NTSTATUS)0xC000014F;
 }
 
-static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool = false) {
+static NTSTATUS LoadFromFolder(PCSZ Path, ULONG FolderLength, bool Redirectable) {
+    (void)Redirectable;
     char folder[256];
     bool linked = false;
     if (FolderLength && FolderLength < sizeof(folder)) {
         strlcpy(folder, Path, FolderLength + 1);
-        linked = NT_SUCCESS(io::CreateLink("\\??\\D:", folder));
+        linked = NT_SUCCESS(CreateLink("\\??\\D:", folder));
     }
-    NTSTATUS status = LoadImage(Path, FALSE, nullptr);
+    NTSTATUS status = LoadImage(Path, FALSE, NULL);
     if (!NT_SUCCESS(status) && linked)
-        io::DeleteLink("\\??\\D:");
+        DeleteLink("\\??\\D:");
 #if H720_PROBE1 && H720_WATCHDOG
     if (NT_SUCCESS(status))
-        diagnostics::WdNoteTitleLoaded(FolderLength);
+        WdNoteTitleLoaded(FolderLength);
 #endif
     return status;
 }
 
-static bool RedirectLaunch(PCSZ) { return false; }
-enum BOOT_VIDEO_PLACE : ULONG { BOOT_VIDEO_NONE = 0, BOOT_VIDEO_COLD_BOOT = 1, BOOT_VIDEO_QUICK_REBOOT = 2, BOOT_VIDEO_TITLE = 3 };
+static bool RedirectLaunch(PCSZ Path) {
+    (void)Path;
+    return false;
+}
+
+enum { BOOT_VIDEO_NONE = 0, BOOT_VIDEO_COLD_BOOT = 1, BOOT_VIDEO_QUICK_REBOOT = 2, BOOT_VIDEO_TITLE = 3 };
 XK_PERSIST volatile ULONG BootVideoPlace;
 
 #if H720_PROBE1 && H720_WATCHDOG
@@ -570,7 +640,7 @@ XK_PERSIST volatile ULONG BootVideoPlace;
 // launching the fallback/relaunch title so the crash dump survives even if default.xbe swaps kernels
 // (wiping .persist) or is a release build without a dev crash flusher (#1476).
 static void WdFlushPendingCrashFile(const char *folderPath, ULONG folderLen) {
-    const ULONG *hdr = (const ULONG *)diagnostics::H720H7Pk;
+    const ULONG *hdr = (const ULONG *)H720H7Pk;
     if (hdr[0] != 0x4B503748u || hdr[2] != 1536u || !folderPath || !folderLen || folderLen + 32u >= 192u)
         return;
     CHAR p[192];
@@ -578,15 +648,14 @@ static void WdFlushPendingCrashFile(const char *folderPath, ULONG folderLen) {
     static const char suffix[] = "\\h720dev\\crash\\CRASH.BIN";
     memcpy(p + folderLen, suffix, sizeof(suffix));
     OBJECT_STRING s = {(USHORT)(folderLen + sizeof(suffix) - 1), (USHORT)(folderLen + sizeof(suffix)), p};
-    OBJECT_ATTRIBUTES oa = {nullptr, &s, OBJ_CASE_INSENSITIVE};
+    OBJECT_ATTRIBUTES oa = {NULL, &s, OBJ_CASE_INSENSITIVE};
     IO_STATUS_BLOCK iosb;
-    HANDLE h = nullptr;
-    NTSTATUS st = NtCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, nullptr,
-                               FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+    HANDLE h = NULL;
+    NTSTATUS st = NtCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
     if (NT_SUCCESS(st) && h) {
-        LARGE_INTEGER off = {};
-        NtWriteFile(h, nullptr, nullptr, nullptr, &iosb, diagnostics::H720H7Pk + 0x10, 1536u, &off);
+        LARGE_INTEGER off = {0};
+        NtWriteFile(h, NULL, NULL, NULL, &iosb, H720H7Pk + 0x10, 1536u, &off);
         NtClose(h);
     }
 }
@@ -595,18 +664,18 @@ static void WdFlushPendingCrashFile(const char *folderPath, ULONG folderLen) {
 // §2. Returns with TitleLaunched set once an image is loaded (or does not return).
 static void LaunchTitle(ULONG Reason) {
     NTSTATUS status;
-    auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
+    LAUNCH_DATA_PAGE *ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
     if (!Reason && ldp && (ldp->Flags & 1)) { // already tried once: do not loop
         FreeLaunchDataPage();
-        ldp = nullptr;
+        ldp = NULL;
     }
 #if H720_PROBE1 && H720_WATCHDOG
-    CHAR wdPath[sizeof(diagnostics::H720WdRelaunchPath)];
+    CHAR wdPath[sizeof(H720WdRelaunchPath)];
     wdPath[0] = 0;
-    if (diagnostics::H720WdRelaunchPath[0]) {
-        memcpy(wdPath, diagnostics::H720WdRelaunchPath, sizeof(wdPath));
+    if (H720WdRelaunchPath[0]) {
+        memcpy(wdPath, H720WdRelaunchPath, sizeof(wdPath));
         wdPath[sizeof(wdPath) - 1] = 0;
-        diagnostics::H720WdRelaunchPath[0] = 0; // always consume so a stale path never persists across LaunchDataPage / Reason boots
+        H720WdRelaunchPath[0] = 0; // always consume so a stale path never persists across LaunchDataPage / Reason boots
     }
     if (!Reason && !ldp && wdPath[0]) {
         ULONG folder = 0;
@@ -617,13 +686,11 @@ static void LaunchTitle(ULONG Reason) {
                 break;
             }
         }
-        ULONG lastStage = (diagnostics::H720H7Rb[0] == WD_RB_MAGIC)
-            ? (diagnostics::H720H7Rb[2] >> 16) : diagnostics::H720WdRb.stage;
-        if (wd_should_fallback_default(wdPath, &diagnostics::H720WdRb, lastStage)) {
+        ULONG lastStage = (H720H7Rb[0] == WD_RB_MAGIC) ? (H720H7Rb[2] >> 16) : H720WdRb.stage;
+        if (wd_should_fallback_default(wdPath, &H720WdRb, lastStage)) {
             // #1476 Hole #2: broken scratch XBE failed early or hit max fails -> fall back to default.xbe and flush CRASH.BIN
             // AFTER LoadFromFolder() sets H720Game.GamePart (level-2 write guard).
-            if (diagnostics::WdFallbackPath(wdPath, sizeof(wdPath), &folder) &&
-                NT_SUCCESS(LoadFromFolder(wdPath, folder, true))) {
+            if (WdFallbackPath(wdPath, sizeof(wdPath), &folder) && NT_SUCCESS(LoadFromFolder(wdPath, folder, true))) {
                 WdFlushPendingCrashFile(wdPath, folder);
                 TitleLaunched = 3;
                 return;
@@ -637,7 +704,7 @@ static void LaunchTitle(ULONG Reason) {
             return;
         }
         // Scratch XBE (e.g. h720dev\xbx\bench_head.xbe) missing/deleted: fall back to <game_folder>\default.xbe (#763).
-        if (diagnostics::WdFallbackPath(wdPath, sizeof(wdPath), &folder) && NT_SUCCESS(LoadFromFolder(wdPath, folder, true))) {
+        if (WdFallbackPath(wdPath, sizeof(wdPath), &folder) && NT_SUCCESS(LoadFromFolder(wdPath, folder, true))) {
             TitleLaunched = 3;
             return;
         }
@@ -653,7 +720,8 @@ static void LaunchTitle(ULONG Reason) {
             FreeLaunchDataPage();
         if (!path[0]) {
             TitleLaunched = 2;
-            return LaunchDashboard();
+            LaunchDashboard();
+            return;
         }
         // "\Device\...\dir;name.xbe": D: is the directory, the image is dir\name.xbe.
         ULONG folder = 0;
@@ -667,7 +735,7 @@ static void LaunchTitle(ULONG Reason) {
         // An image that is not on the disc (a dashboard starting a title from the hard disk): a disc image left mounted by an earlier launch is unmounted, so
         // this title's own restart or exit falls back to the dashboard, not to that image's title (spec/oxos_internal/16 §5).
         if (IsLaunchAwayFromDisc(path))
-            storage::UnmountVirtualDiscs();
+            UnmountVirtualDiscs();
         // The redirect file's target in its place (spec/oxos_internal/33), else the image the page names.
         if (RedirectLaunch(path)) {
             TitleLaunched = 3;
@@ -679,9 +747,9 @@ static void LaunchTitle(ULONG Reason) {
             return;
         }
     } else {
-        // B. A title delivered by netboot (titles/title_netboot.cpp), else the disc, else the dashboard. The netbooted title runs whatever the dashboard would
+        // B. A title delivered by netboot (titles/title_netboot.c), else the disc, else the dashboard. The netbooted title runs whatever the dashboard would
         // be asked to do (a console without a clock backup always has a reason: the clock is not set).
-        if (memory::BootPagesPresent() && LaunchNetbootTitle()) {
+        if (BootPagesPresent() && LaunchNetbootTitle()) {
             TitleLaunched = 1;
             return;
         }
@@ -693,35 +761,43 @@ static void LaunchTitle(ULONG Reason) {
             return;
         }
         TitleLaunched = 2;
-        if (Reason)
-            return LaunchDashboardWithReason(3, Reason);
+        if (Reason) {
+            LaunchDashboardWithReason(3, Reason);
+            return;
+        }
         HalReadSMCTrayState(&tray, &after);
-        if (tray != 0x60)
-            return LaunchDashboard();
+        if (tray != 0x60) {
+            LaunchDashboard();
+            return;
+        }
         if (before != after)
             status = (NTSTATUS)0xC00000A3;
-        if (ShowPlainDashboardError(status))
-            return LaunchDashboard();
+        if (ShowPlainDashboardError(status)) {
+            LaunchDashboard();
+            return;
+        }
     }
     TitleLaunched = 2;
     LaunchDashboardWithReason(1, status == STATUS_REGION_MISMATCH ? 3 : status == STATUS_MEDIA_MISMATCH ? 5 : 1);
 }
 
 // Whether the launch data page asks for a title: a launch path not yet tried (a return to the dashboard asks for none).
-static void LaunchAfterQuickReboot() {
+static void LaunchAfterQuickReboot(void) {
     ULONG place = BootVideoPlace;
     BootVideoPlace = BOOT_VIDEO_NONE;
     if ((place & 0xFF) == BOOT_VIDEO_TITLE) {
         LaunchReason = place >> 8;
-        return LaunchTitle(LaunchReason);
+        LaunchTitle(LaunchReason);
+        return;
     }
-    if (place == BOOT_VIDEO_COLD_BOOT && (hardware::chipset::BootFlags & 0x08)) {
+    if (place == BOOT_VIDEO_COLD_BOOT && (BootFlags & 0x08)) {
         TitleLaunched = 2;
-        return LaunchDashboard();
+        LaunchDashboard();
+        return;
     }
-    auto ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
-    if (place == BOOT_VIDEO_NONE && (!ldp || (ldp->Flags & 1)) && !storage::HasVirtualDiscFromLastTitle())
-        storage::UnmountVirtualDiscs();
+    LAUNCH_DATA_PAGE *ldp = (LAUNCH_DATA_PAGE *)LaunchDataPage;
+    if (place == BOOT_VIDEO_NONE && (!ldp || (ldp->Flags & 1)) && !HasVirtualDiscFromLastTitle())
+        UnmountVirtualDiscs();
     LaunchTitle(0);
 }
 
@@ -730,7 +806,7 @@ static void LaunchAfterQuickReboot() {
 // MB a title's Direct3D takes from there (spec/oxos_internal/34 §8.2). Run first thing after the quick reboot that brings it, before the extensions load and
 // the next title loads (until then the extensions' TITLE_LOADED saw it at the top: test_extensions caught it there now and then), and again before a title
 // runs.
-static void MoveLaunchDataPageLow() {
+static void MoveLaunchDataPageLow(void) {
     if (!LaunchDataPage)
         return;
     ULONG kernelPhys = MmGetPhysicalAddress((PVOID)0x80010000), at = MmGetPhysicalAddress(LaunchDataPage);
@@ -738,18 +814,18 @@ static void MoveLaunchDataPageLow() {
         return; // already there
     PVOID page = MmAllocateContiguousMemoryEx(0x1000, 0, kernelPhys - 1, 0, PAGE_READWRITE);
     if (!page)
-        page = memory::AllocateKeptMemory(0x1000, 0, OXOS_KEPT_MEMORY_HIGHEST, PAGE_READWRITE);
+        page = AllocateKeptMemory(0x1000, 0, OXOS_KEPT_MEMORY_HIGHEST, PAGE_READWRITE, false);
     XK_SERIAL("launch: launch page at %#lx, moved to %#lx\n", at, page ? MmGetPhysicalAddress(page) : 0);
     if (!page) {
         // No low page to be had. A page that lies in the GPU's freed reserve is the reserve's again after the quick reboot: it must not stay the hand-over (the
         // next title could take it as memory). Counted for the PC (H720Hang) and dropped, never freed here; a page elsewhere stays as it was.
-        if (memory::IsKernelOwnedPage(at >> PAGE_SHIFT)) {
+        if (IsKernelOwnedPage(at >> PAGE_SHIFT)) {
 #if !H720_BESPOKE || H720_WATCHDOG
-            diagnostics::H720Hang.FreeGuardHits++;
-            if (!diagnostics::H720Hang.FreeGuardInfo)
-                diagnostics::H720Hang.FreeGuardInfo = (at >> PAGE_SHIFT) << 16;
+            H720Hang.FreeGuardHits++;
+            if (!H720Hang.FreeGuardInfo)
+                H720Hang.FreeGuardInfo = (at >> PAGE_SHIFT) << 16;
 #endif
-            LaunchDataPage = nullptr;
+            LaunchDataPage = NULL;
         }
         return;
     }
@@ -760,29 +836,29 @@ static void MoveLaunchDataPageLow() {
     // A page the last title persisted inside the GPU's instance memory (it lay in the part of the spare lower copy the title's claim freed) belongs to that
     // reserve again after the quick reboot, which took all of it: its entry is the reserve's, with no end-of-allocation mark, so a free would run on into the
     // page tables (#792). It was copied, so it is simply left to the reserve.
-    if (!memory::IsKernelOwnedPage(at >> PAGE_SHIFT))
+    if (!IsKernelOwnedPage(at >> PAGE_SHIFT))
         MmFreeContiguousMemory(old);
 }
 
 // Just before the title runs: the splash ends (for the boot video player its picture stays on screen until the player's mode set, spec/oxos_internal/38
 // §2), the saved display moves below 16 MB, and the launch data page is low (spec/stock/28).
-static void PrepareToEnterTitle() {
-    diagnostics::BootStep(diagnostics::STEP_PREPARE);
+static void PrepareToEnterTitle(void) {
+    BootStep(STEP_PREPARE);
     {
         ULONG_PTR start, end;
-        hardware::video::VideoTablesInUse(&start, &end);
-        memory::FreeBootPages(start, end);
+        VideoTablesInUse(&start, &end);
+        FreeBootPages(start, end);
     }
-    memory::ReclaimUnusedXkfPages(storage::DiskHasEXFATLayout != 0, storage::IsDvdImageMounted(), !TitleOnHardDisk && !TitleIsDashboard, TitleIsDashboard != 0);
-    storage::ForgetVirtualDiscMounters(); // images mounted until now are not this title's
-    hardware::video::MoveSavedDisplay();
+    ReclaimUnusedXkfPages(DiskHasEXFATLayout != 0, IsDvdImageMounted(), !TitleOnHardDisk && !TitleIsDashboard, TitleIsDashboard != 0);
+    ForgetVirtualDiscMounters(); // images mounted until now are not this title's
+    MoveSavedDisplay();
     MoveLaunchDataPageLow();
-    diagnostics::BootStep(diagnostics::STEP_PREPARED);
+    BootStep(STEP_PREPARED);
 }
 
 // --- Launches asked for by extensions (spec/oxos_internal/34 §7.3), for in-game shortcuts (spec/oxos_internal/48)
 
-static void NTAPI TitleThread(PVOID, PVOID);
+static void NTAPI TitleThread(PVOID StartContext1, PVOID StartContext2);
 
 // The running title's threads, not the caller's (spec/oxos_internal/22 §9.3): those started in title code (below 0x80000000), and the title's main thread
 // (the title launcher's thread, which entered the title). Up to Max of them in Threads.
@@ -790,9 +866,9 @@ static ULONG ListTitleThreads(PKTHREAD *Threads, ULONG Max) {
     PKTHREAD self = KeGetCurrentThread();
     ULONG count = 0;
     KIRQL old = KeRaiseIrqlToDpcLevel();
-    for (PLIST_ENTRY e = core::SystemProcess.ThreadListHead.Flink; e != &core::SystemProcess.ThreadListHead && count < Max; e = e->Flink) {
-        auto t = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
-        auto start = ((PETHREAD)t)->StartAddress;
+    for (PLIST_ENTRY e = SystemProcess.ThreadListHead.Flink; e != &SystemProcess.ThreadListHead && count < Max; e = e->Flink) {
+        PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
+        PVOID start = ((PETHREAD)t)->StartAddress;
         if (t != self && ((ULONG)start < 0x80000000 || start == (PVOID)TitleThread))
             Threads[count++] = t;
     }
@@ -802,12 +878,12 @@ static ULONG ListTitleThreads(PKTHREAD *Threads, ULONG Max) {
 
 // Suspends every thread of the running title, then 50 ms, so each takes the suspend at its next safe point. Without it a title's own code ran on during the
 // quick reboot and wrote to memory already given back.
-static void SuspendTitleThreads() {
+static void SuspendTitleThreads(void) {
     PKTHREAD threads[64];
     ULONG count = ListTitleThreads(threads, 64);
     for (ULONG i = 0; i < count; i++)
         KeSuspendThread(threads[i]);
-    core::SleepMilliseconds(50);
+    SleepMilliseconds(50);
     XK_SERIAL("title: %lu title threads suspended\n", count);
 }
 
@@ -816,9 +892,9 @@ static void SuspendTitleThreads() {
 // each callback runs under a guard: a timer of one second that resumes every suspended thread (once) when the callback has not returned by then, which is
 // how the callbacks ran before the switch. The guard is armed before each callback and cancelled after it.
 #if H720_BESPOKE && !H720_WATCHDOG
-void SuspendTitleThreadsForShutdown() {}
-void ArmShutdownGuard() {}
-void DisarmShutdownGuard() {}
+void SuspendTitleThreadsForShutdown(void) {}
+void ArmShutdownGuard(void) {}
+void DisarmShutdownGuard(void) {}
 #else
 static PKTHREAD ShutdownThreads[64]; // the threads this run suspended
 static ULONG ShutdownThreadCount;
@@ -826,29 +902,29 @@ static KTIMER ShutdownGuardTimer;
 static KDPC ShutdownGuardDpc;
 static volatile LONG ShutdownGuardFired;
 
-static void NTAPI ShutdownGuardRoutine(PKDPC, PVOID, PVOID, PVOID) {
+static void NTAPI ShutdownGuardRoutine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
     if (InterlockedExchange(&ShutdownGuardFired, 1))
         return;
     for (ULONG i = 0; i < ShutdownThreadCount; i++)
         KeResumeThread(ShutdownThreads[i]);
-    diagnostics::H720Hang.SuspendFired++;
+    H720Hang.SuspendFired++;
 }
 
-void SuspendTitleThreadsForShutdown() {
-    if (!diagnostics::H720Hang.SuspendOn || KeGetCurrentIrql() != PASSIVE_LEVEL) // the 50 ms wait needs PASSIVE_LEVEL
+void SuspendTitleThreadsForShutdown(void) {
+    if (!H720Hang.SuspendOn || KeGetCurrentIrql() != PASSIVE_LEVEL) // the 50 ms wait needs PASSIVE_LEVEL
         return;
     ShutdownGuardFired = 0;
     ShutdownThreadCount = ListTitleThreads(ShutdownThreads, 64);
     for (ULONG i = 0; i < ShutdownThreadCount; i++)
         KeSuspendThread(ShutdownThreads[i]);
     KeInitializeTimerEx(&ShutdownGuardTimer, NotificationTimer);
-    KeInitializeDpc(&ShutdownGuardDpc, ShutdownGuardRoutine, nullptr);
-    core::SleepMilliseconds(50); // each takes the suspend at its next safe point
-    diagnostics::H720Hang.SuspendRuns++;
-    diagnostics::H720Hang.SuspendCount = ShutdownThreadCount;
+    KeInitializeDpc(&ShutdownGuardDpc, ShutdownGuardRoutine, NULL);
+    SleepMilliseconds(50); // each takes the suspend at its next safe point
+    H720Hang.SuspendRuns++;
+    H720Hang.SuspendCount = ShutdownThreadCount;
 }
 
-void ArmShutdownGuard() {
+void ArmShutdownGuard(void) {
     if (!ShutdownThreadCount)
         return;
     LARGE_INTEGER due;
@@ -856,7 +932,7 @@ void ArmShutdownGuard() {
     KeSetTimer(&ShutdownGuardTimer, due, &ShutdownGuardDpc);
 }
 
-void DisarmShutdownGuard() {
+void DisarmShutdownGuard(void) {
     if (ShutdownThreadCount)
         KeCancelTimer(&ShutdownGuardTimer);
 }
@@ -867,7 +943,7 @@ NTSTATUS PauseTitle(BOOLEAN Pause) {
         return (NTSTATUS)0xC0000184; // STATUS_INVALID_DEVICE_STATE
     // The display stays as it is while paused (a screenshot): a mode change under way finishes first, and one asked for waits until the title resumes.
     if (Pause) {
-        hardware::video::LockDisplay(hardware::video::DISPLAY_PICTURE);
+        LockDisplay(DISPLAY_PICTURE);
         SuspendTitleThreads();
         return STATUS_SUCCESS;
     }
@@ -875,34 +951,34 @@ NTSTATUS PauseTitle(BOOLEAN Pause) {
     ULONG count = ListTitleThreads(threads, 64);
     for (ULONG i = 0; i < count; i++)
         KeResumeThread(threads[i]);
-    hardware::video::UnlockDisplay(hardware::video::DISPLAY_PICTURE);
+    UnlockDisplay(DISPLAY_PICTURE);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS SwitchTitle(const char *Path) {
-    ULONG length = Path ? strlen(Path) : 0;
+    ULONG length = Path ? (ULONG)strlen(Path) : 0;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return (NTSTATUS)0xC0000184; // STATUS_INVALID_DEVICE_STATE
     if (length >= 360) // the title loader reads 360 characters of the launch path
         return STATUS_INVALID_PARAMETER;
-    if (Path && !io::PathExists(Path))
+    if (Path && !PathExists(Path))
         return STATUS_OBJECT_NAME_NOT_FOUND;
-    if (InterlockedExchange(&hardware::chipset::ConsoleStopping, 1))
+    if (InterlockedExchange(&ConsoleStopping, 1))
         return (NTSTATUS)0x80000011; // STATUS_DEVICE_BUSY
     // The page must survive the quick reboot whoever allocated it: a title that made its own (an XODK title started without one) does not persist it.
-    auto page = (LAUNCH_DATA_PAGE *)LaunchDataPage;
+    LAUNCH_DATA_PAGE *page = (LAUNCH_DATA_PAGE *)LaunchDataPage;
     if (!page)
         page = (LAUNCH_DATA_PAGE *)AllocateLaunchDataPage();
     if (page)
         MmPersistContiguousMemory(page, 0x1000, TRUE);
     if (!page) {
-        hardware::chipset::ConsoleStopping = 0;
+        ConsoleStopping = 0;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     SuspendTitleThreads();
     memset(page, 0, 0x1000);
     page->LaunchDataType = 0xFFFFFFFF; // the dashboard: no launch data (the page is freed, spec/stock/05 §2)
-    if (Path) { // "\Device\...\folder;name.xbe"
+    if (Path) {                        // "\Device\...\folder;name.xbe"
         page->LaunchDataType = 0;
         memcpy(page->LaunchPath, Path, length + 1);
         for (ULONG i = length; i-- > 0;) {
@@ -926,9 +1002,9 @@ NTSTATUS SwitchTitle(const char *Path) {
 
 // §1: bit 0 the clock was never set (CMOS signature, see NtSetSystemTime) or is outside [2001, 2101); bits 1/2 the user settings are unreadable or lack a
 // language (+0x08) / time zone (+0x30).
-static ULONG CheckFirstBoot() {
+static ULONG CheckFirstBoot(void) {
     ULONG reason = 0;
-    if (hardware::chipset::CmosSignatureValid()) {
+    if (CmosSignatureValid()) {
         LARGE_INTEGER now;
         KeQuerySystemTime(&now);
         if (now.QuadPart < 0x1C07385C89DC000LL /* 2001-01-01 */ || now.QuadPart >= 0x2309034F02AC000LL /* 2101-01-01 */)
@@ -947,14 +1023,16 @@ static ULONG CheckFirstBoot() {
     return reason;
 }
 
-bool ServeFileManager() { return false; }
+bool ServeFileManager(void) {
+    return false;
+}
 
 // Boot flag 0x40 (the tray was opened during boot, spec/stock/05 §3): wait while the tray is closing or settling, then the disc if one is in, otherwise the
 // dashboard. Deviation (spec/oxos_internal/08 §2): no wait without a DVD drive (its tray state stays 0, so the reference's wait would never end), and at most
 // 30 s with one.
-static void WaitForTray() {
+static void WaitForTray(void) {
     ULONG state = 0;
-    for (ULONG waited = 0; !hardware::ide::DvdAbsentReason && waited < 30000; waited += 250) {
+    for (ULONG waited = 0; !DvdAbsentReason && waited < 30000; waited += 250) {
         if (!NT_SUCCESS(HalReadSMBusValue(0x20, 0x03, FALSE, &state))) {
             state = 0x10;
             break;
@@ -962,11 +1040,11 @@ static void WaitForTray() {
         state &= 0x70;
         if (state != 0x50 && state != 0)
             break;
-        core::SleepMilliseconds(250);
+        SleepMilliseconds(250);
     }
     if (state == 0x60) {
-        if (hardware::ide::DvdDeviceObject)
-            IoDismountVolume(hardware::ide::DvdDeviceObject);
+        if (DvdDeviceObject)
+            IoDismountVolume(DvdDeviceObject);
         LaunchTitle(0);
     } else {
         TitleLaunched = 2;
@@ -974,12 +1052,12 @@ static void WaitForTray() {
     }
 }
 
-void LaunchAtColdBoot() {
+void LaunchAtColdBoot(void) {
     char game[256];
     TakeHandOverGame(game);
-    if (hardware::chipset::BootFlags & 0x20)
-        core::FatalErrorHalt(21);
-    filesystems::ReadCachePartitions();
+    if (BootFlags & 0x20)
+        FatalErrorHalt(21);
+    ReadCachePartitions();
     if (game[0]) {
         ULONG folder = HandOverGameFolder(game);
         NTSTATUS status = LoadFromFolder(game, folder, true);
@@ -988,73 +1066,81 @@ void LaunchAtColdBoot() {
             TitleLaunched = 3;
             return;
         }
-        core::FatalErrorHalt(21);
+        FatalErrorHalt(21);
     }
     if (!HasNetbootTitle() && !IsDashboardOnDisk()) {
         XK_SERIAL("launch: no dashboard on the disk\n");
-        core::FatalErrorHalt(13);
+        FatalErrorHalt(13);
     }
     ULONG reason = CheckFirstBoot();
-    if ((hardware::chipset::BootFlags & 4) || (ConsoleGameRegion & 0x80000000))
-        return LaunchTitle(0);
+    if ((BootFlags & 4) || (ConsoleGameRegion & 0x80000000)) {
+        LaunchTitle(0);
+        return;
+    }
     LaunchReason = reason;
-    if (LaunchReason)
-        return LaunchTitle(LaunchReason);
+    if (LaunchReason) {
+        LaunchTitle(LaunchReason);
+        return;
+    }
     if (LaunchNetbootTitle()) {
         TitleLaunched = 1;
         return;
     }
     TitleLaunched = 2;
-    if (hardware::chipset::BootFlags & 0x80)
-        return LaunchDashboardWithReason(5, 0);
-    if (hardware::chipset::BootFlags & 0x40)
-        return WaitForTray();
+    if (BootFlags & 0x80) {
+        LaunchDashboardWithReason(5, 0);
+        return;
+    }
+    if (BootFlags & 0x40) {
+        WaitForTray();
+        return;
+    }
     BootVideoPlace = BOOT_VIDEO_NONE;
-    if (hardware::chipset::BootFlags & 0x08)
-        return LaunchDashboard();
+    if (BootFlags & 0x08) {
+        LaunchDashboard();
+        return;
+    }
     LaunchTitle(0);
 }
 
 #pragma code_seg()
 #pragma const_seg()
 
-static void NTAPI TitleThread(PVOID, PVOID) {
-    diagnostics::BootStep(diagnostics::STEP_TITLE_THREAD);
-    storage::RestoreVirtualDiscMounts();
-    diagnostics::BootStep(diagnostics::STEP_MODULES);
+static void NTAPI TitleThread(PVOID StartContext1, PVOID StartContext2) {
+    BootStep(STEP_TITLE_THREAD);
+    RestoreVirtualDiscMounts();
+    BootStep(STEP_MODULES);
     if (KiQuickRebootFlag) {
         MoveLaunchDataPageLow();
-        diagnostics::BootStep(diagnostics::STEP_EXTENSIONS);
+        BootStep(STEP_EXTENSIONS);
         if (!IsDashboardOnDisk()) {
             XK_SERIAL("launch: no dashboard on the disk: restarting\n");
             HalReturnToFirmware(1);
         }
-        diagnostics::BootStep(diagnostics::STEP_LAUNCH);
+        BootStep(STEP_LAUNCH);
         LaunchAfterQuickReboot();
     } else {
-        diagnostics::BootStep(diagnostics::STEP_LAUNCH);
+        BootStep(STEP_LAUNCH);
         LaunchAtColdBoot();
     }
-    diagnostics::BootStep(diagnostics::STEP_LAUNCHED);
-    filesystems::HDDFSRememberTitleFolder();
+    BootStep(STEP_LAUNCHED);
+    HDDFSRememberTitleFolder();
     PrepareToEnterTitle();
-    hardware::chipset::SetBootLed(0x0F); // solid green: the title (dashboard or game) is starting
-    diagnostics::BootMarksDone();
+    SetBootLed(0x0F); // solid green: the title (dashboard or game) is starting
+    BootMarksDone();
 #if XK_DEBUG_SERIAL
-    memory::CountUnmovablePagesForTitle(AvGetSavedDataAddress());
-    core::TitleMainThread = KeGetCurrentThread();
+    CountUnmovablePagesForTitle(AvGetSavedDataAddress());
+    TitleMainThread = KeGetCurrentThread();
 #endif
 #if H720_PROBE1 && H720_WATCHDOG
-    diagnostics::WdArmForTitle(); // default-ON before title entry: closes early-boot blind window (#763)
+    WdArmForTitle(); // default-ON before title entry: closes early-boot blind window (#763)
 #endif
     CallTitleEntry(); // exactly `call [0x00010128]`
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-void StartTitleLauncher() {
+void StartTitleLauncher(void) {
     HANDLE h;
-    if (NT_SUCCESS(PsCreateSystemThreadEx(&h, 0, 0x3000, 0, nullptr, nullptr, nullptr, FALSE, FALSE, TitleThread)))
+    if (NT_SUCCESS(PsCreateSystemThreadEx(&h, 0, 0x3000, 0, NULL, NULL, NULL, FALSE, FALSE, TitleThread)))
         NtClose(h);
 }
-
-} // namespace xk::titles

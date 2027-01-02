@@ -1,14 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // exFAT directories: entry sets (a file entry, a stream entry and name entries, 32 bytes each, with a checksum) (spec/oxos_internal/07_exfat_driver.md), and
 // the walks over a folder's tree that count or empty it. An exFAT volume reaches its directory operations through EXFATFormat (at the end).
 #include <filesystems/hddfs/hddfs.h>
 #include <diagnostics/diagnostics.h>
 
-namespace xk::filesystems {
-
 #pragma code_seg(".xkf_exf$m")
 #pragma const_seg(".xkf_er")
 
-constexpr NTSTATUS STATUS_FILE_CORRUPT_ERROR_ = (NTSTATUS)0xC0000102;
+#define STATUS_FILE_CORRUPT_ERROR_ ((NTSTATUS)0xC0000102)
 
 // FATX timestamps count years from 2000, exFAT's from 1980; the other fields are the same.
 static ULONG EXFATToFATXTime(ULONG t) {
@@ -128,7 +127,7 @@ static bool EXFATEntryFromSet(HDDFS_VOLUME *v, const EXFAT_SET *s, HDDFS_ENTRY *
     OBJECT_STRING name = {(USHORT)nameLength, (USHORT)nameLength, Out->FileName};
     if (!HDDFSIsValidName(v, &name))
         return false;
-    bool isDir = attributes & FILE_ATTRIBUTE_DIRECTORY;
+    bool isDir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     Out->FileNameLength = (UCHAR)nameLength;
     Out->FileAttributes = (UCHAR)(attributes & 0x37);
     Out->FirstCluster = *(const ULONG *)(st + 20);
@@ -180,7 +179,7 @@ static void EXFATBuildSet(EXFAT_SET *Set, const CHAR *Name, ULONG NameLength, UC
 }
 
 NTSTATUS EXFATInitDirectory(HDDFS_VOLUME *v, ULONG *First) {
-    NTSTATUS status = HDDFSAllocateClusters(v, 0, 1, First);
+    NTSTATUS status = HDDFSAllocateClusters(v, 0, 1, First, false);
     if (NT_SUCCESS(status)) {
         status = EXFATZeroCluster(v, *First);
         if (!NT_SUCCESS(status)) {
@@ -215,7 +214,7 @@ static NTSTATUS EXFATGrowDirectory(HDDFS_VOLUME *v, HDDFS_FCB *dir) {
         ULONG count, last;
         status = HDDFSFileChain(v, dir, &count, &last);
         if (NT_SUCCESS(status))
-            status = HDDFSAllocateClusters(v, last, 1, &cluster);
+            status = HDDFSAllocateClusters(v, last, 1, &cluster, false);
         if (!NT_SUCCESS(status))
             return status;
         dir->EXFATAllocClusters = count + 1;
@@ -343,10 +342,10 @@ NTSTATUS EXFATFlushFcb(HDDFS_VOLUME *v, HDDFS_FCB *f) {
     if ((f->Flags & FCB_VOLUME) || f == &v->EXFATDisk->Root)
         return STATUS_SUCCESS;
     HDDFS_FCB *parent = EXFATParentOf(v, f);
-    bool isDir = f->Flags & FCB_DIRECTORY;
+    bool isDir = (f->Flags & FCB_DIRECTORY) != 0;
     EXFAT_SET set;
     EXFATBuildSet(&set, f->Name, f->NameLength, f->Attributes, f->CreationTime, f->LastWriteTime, f->LastAccessTime, f->FirstCluster,
-                  isDir ? f->EXFATDirLength : HDDFSFileSize64(f), f->EXFATFlags & EXFAT_NOFATCHAIN);
+                  isDir ? f->EXFATDirLength : HDDFSFileSize64(f), (f->EXFATFlags & EXFAT_NOFATCHAIN) != 0);
     NTSTATUS status = STATUS_SUCCESS;
     if (set.Count != f->EXFATEntries) { // the name needs another number of entries: move the set
         status = EXFATRemoveDirent(v, f);
@@ -397,7 +396,7 @@ bool EXFATIsCacheFolder(HDDFS_VOLUME *v) {
 }
 
 bool EXFATMayAllocate(HDDFS_VOLUME *v, ULONG Count) {
-    return !EXFATIsCacheFolder(v) || ((ULONGLONG)v->UsedClusters + Count) << v->ClusterShift <= 0x2EE00000;
+    return !EXFATIsCacheFolder(v) || ((ULONGLONG)v->UsedClusters + Count) << v->ClusterShift <= 0x2EE00000ULL;
 }
 
 // A directory's or file's allocation as a temporary FCB (from its entry set).
@@ -415,6 +414,7 @@ static void EXFATFcbFromSet(HDDFS_VOLUME *v, const EXFAT_SET *s, HDDFS_FCB *f) {
 }
 
 static NTSTATUS EXFATAllocationOf(HDDFS_VOLUME *v, HDDFS_FCB *f, ULONG *Clusters) {
+    (void)v;
     *Clusters = 0;
     if (!f->FirstCluster)
         return STATUS_SUCCESS;
@@ -481,9 +481,7 @@ NTSTATUS EXFATCountFolder(HDDFS_VOLUME *v) {
 
 // The directory operations of an exFAT volume (HDDFS_VOLUME::Format).
 const HDDFS_FORMAT EXFATFormat = {EXFATLookup, EXFATReadEntry, EXFATNextEntry, EXFATInitDirectory, EXFATRemoveDirent, EXFATCreateDirent, EXFATFlushFcb,
-                                   EXFATDeleteDirent, EXFATIsDirectoryEmpty};
+                                  EXFATDeleteDirent, EXFATIsDirectoryEmpty};
 
 #pragma code_seg()
 #pragma const_seg()
-
-} // namespace xk::filesystems
