@@ -24,13 +24,13 @@ _XkMemcpyFast:
     movl 16(%esp), %esi             // src
     movl 20(%esp), %ecx             // n
     movl %edi, %eax                 // return dst
-    cmpl $16, %ecx
+    cmpl $32, %ecx
     jb .Lmc_small
     cmpl $262144, %ecx
     jae .Lmc_large_check
 
 .Lmc_medium:
-    // Align dst to 8 bytes (0..7 bytes; n >= 16 guaranteed).
+    // Align dst to 8 bytes (0..7 bytes; n > 32 guaranteed).
     // Eliminates the 8x PIII unaligned-store cliff and engages Fast Strings when (dst & 7) == (src & 7).
     testl $7, %edi
     jz .Lmc_med_aligned
@@ -54,6 +54,20 @@ _XkMemcpyFast:
     ret
 
 .Lmc_small:
+    // Strictly-forward copy for 0..32 bytes (avoids PIII rep movsl startup penalty on 16..32 B copies).
+    testl $16, %ecx
+    jz .Lmc_s8
+    movl 0(%esi), %edx
+    movl %edx, 0(%edi)
+    movl 4(%esi), %edx
+    movl %edx, 4(%edi)
+    movl 8(%esi), %edx
+    movl %edx, 8(%edi)
+    movl 12(%esi), %edx
+    movl %edx, 12(%edi)
+    addl $16, %esi
+    addl $16, %edi
+.Lmc_s8:
     testl $8, %ecx
     jz .Lmc_s4
     movl 0(%esi), %edx
