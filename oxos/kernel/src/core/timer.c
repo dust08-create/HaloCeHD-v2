@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Kernel timers (spec/stock/06 §5). Inserted timers sit in one list sorted by due interrupt time; the clock interrupt queues an expiry DPC when the head is
 // due.
 #include <core/core.h>
@@ -5,35 +6,33 @@
 #include <arch/arch.h>
 #include <diagnostics/diagnostics.h>
 
-namespace xk::core {
-
 static LIST_ENTRY TimerListHead; // inserted timers, earliest due first
 static KDPC TimerExpireDpc;      // queued by the clock interrupt when the first timer is due
 
-static ULONGLONG ReadKernelTime(const volatile KSYSTEM_TIME &t) {
+static ULONGLONG ReadKernelTime(const volatile KSYSTEM_TIME *t) {
     for (;;) {
-        LONG high = t.High1Time;
-        ULONG low = t.LowPart;
-        if (high == t.High2Time)
-            return (ULONGLONG)(ULONG)high << 32 | low;
+        LONG high = t->High1Time;
+        ULONG low = t->LowPart;
+        if (high == t->High2Time)
+            return ((ULONGLONG)(ULONG)high << 32) | low;
     }
 }
 
 static void QueueTimerDpc(PKDPC dpc) {
-    ULONGLONG now = ReadKernelTime(KeSystemTime);
+    ULONGLONG now = ReadKernelTime(&KeSystemTime);
     KeInsertQueueDpc(dpc, (PVOID)(ULONG)now, (PVOID)(ULONG)(now >> 32));
 }
 
 // Insert relative to now (DueTime < 0) or at an absolute system time. Returns FALSE when already due.
 static bool InsertTimer(PKTIMER Timer, LONGLONG DueTime) {
-    ULONGLONG now = ReadKernelTime(KeInterruptTime);
+    ULONGLONG now = ReadKernelTime(&KeInterruptTime);
     ULONGLONG due;
     if (DueTime < 0) {
         Timer->Header.Absolute = FALSE;
         due = now + (ULONGLONG)(-DueTime);
     } else {
         Timer->Header.Absolute = TRUE;
-        LONGLONG delta = DueTime - (LONGLONG)ReadKernelTime(KeSystemTime);
+        LONGLONG delta = DueTime - (LONGLONG)ReadKernelTime(&KeSystemTime);
         if (delta <= 0)
             return false;
         due = now + (ULONGLONG)delta;
@@ -129,15 +128,15 @@ XBAPI BOOLEAN NTAPI KeCancelTimer(PKTIMER Timer) {
 }
 
 // Expiry DPC: signal every due timer, queue its DPC, re-arm periodic ones.
-static void NTAPI TimerExpiration(PKDPC, PVOID, PVOID, PVOID) {
+static void NTAPI TimerExpiration(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
     for (;;) {
-        cli();
+        cli(); /* cli-bounded: pops one due timer from TimerListHead then re-enables IF */
         if (IsListEmpty(&TimerListHead)) {
             sti();
             return;
         }
         PKTIMER timer = CONTAINING_RECORD(TimerListHead.Flink, KTIMER, TimerListEntry);
-        if (timer->DueTime > ReadKernelTime(KeInterruptTime)) {
+        if (timer->DueTime > ReadKernelTime(&KeInterruptTime)) {
             sti();
             return;
         }
@@ -159,18 +158,18 @@ static void NTAPI TimerExpiration(PKDPC, PVOID, PVOID, PVOID) {
 }
 
 // Clock interrupt (CLOCK_LEVEL, interrupts enabled but every device IRQ masked).
-void CheckTimers() {
+void CheckTimers(void) {
     if (IsListEmpty(&TimerListHead) || TimerExpireDpc.Inserted)
         return;
-    if (CONTAINING_RECORD(TimerListHead.Flink, KTIMER, TimerListEntry)->DueTime <= ReadKernelTime(KeInterruptTime))
-        KeInsertQueueDpc(&TimerExpireDpc, nullptr, nullptr);
+    if (CONTAINING_RECORD(TimerListHead.Flink, KTIMER, TimerListEntry)->DueTime <= ReadKernelTime(&KeInterruptTime))
+        KeInsertQueueDpc(&TimerExpireDpc, NULL, NULL);
 }
 
 #if XK_DEBUG_SERIAL
 // The hang dump: whether the expiry DPC is queued, and the inserted timers in due order with the time left (negative: overdue), so a hang where timeouts stop
 // firing shows whether the list, the DPC or the clock is stuck. A link that does not point back ends the walk.
-void DumpTimers() {
-    ULONGLONG now = ReadKernelTime(KeInterruptTime);
+void DumpTimers(void) {
+    ULONGLONG now = ReadKernelTime(&KeInterruptTime);
     XK_SERIAL("hang: timers: expiry DPC queued %u, interrupt time %lu ms\n", (unsigned)TimerExpireDpc.Inserted, (ULONG)(now / 10000));
     ULONG count = 0;
     for (PLIST_ENTRY e = TimerListHead.Flink; e != &TimerListHead && count < 24; e = e->Flink, count++) {
@@ -186,9 +185,7 @@ void DumpTimers() {
 }
 #endif
 
-void InitializeTimers() {
+void InitializeTimers(void) {
     InitializeListHead(&TimerListHead);
-    KeInitializeDpc(&TimerExpireDpc, TimerExpiration, nullptr);
+    KeInitializeDpc(&TimerExpireDpc, TimerExpiration, NULL);
 }
-
-} // namespace xk::core

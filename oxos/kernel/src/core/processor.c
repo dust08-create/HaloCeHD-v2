@@ -1,132 +1,142 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Processor bring-up: GDT, TSSs, IDT and the processor control region (spec/stock/01_boot.md §2). Selector layout matches the reference kernel:
 //   0x08 code, 0x10 data, 0x18 main TSS, 0x20 FS -> KPCR, 0x28 double-fault TSS, 0x30 NMI TSS.
 #include <core/core.h>
 #include <diagnostics/diagnostics.h>
 #include <arch/arch.h>
+#include <runtime/runtime.h>
 
-XBAPI KPCR KiPcr = {}; // the processor control region (FS:0): outside the namespace, the unit tests' assembly uses it
+XBAPI KPCR KiPcr = {0}; // the processor control region (FS:0): outside any namespace, the unit tests' assembly uses it
 
-namespace xk::core {
-
-namespace {
-
-struct [[gnu::packed]] SegmentDescriptor {
+typedef struct __attribute__((packed)) _SegmentDescriptor {
     USHORT LimitLow;
     USHORT BaseLow;
     UCHAR BaseMid;
     UCHAR Access;
     UCHAR LimitHighFlags; // limit[19:16] | flags << 4
     UCHAR BaseHigh;
-};
+} SegmentDescriptor;
 XK_SIZE(SegmentDescriptor, 8);
 
-struct [[gnu::packed]] GateDescriptor {
+typedef struct __attribute__((packed)) _GateDescriptor {
     USHORT OffsetLow;
     USHORT Selector;
     UCHAR Reserved;
     UCHAR Type;
     USHORT OffsetHigh;
-};
+} GateDescriptor;
 XK_SIZE(GateDescriptor, 8);
 
-struct [[gnu::packed]] DescriptorTableRegister {
+typedef struct __attribute__((packed)) _DescriptorTableRegister {
     USHORT Limit;
     ULONG Base;
-};
+} DescriptorTableRegister;
 
-struct KTSS {
+typedef struct _KTSS {
     ULONG Link, Esp0, Ss0, Esp1, Ss1, Esp2, Ss2, Cr3, Eip, EFlags;
     ULONG Eax, Ecx, Edx, Ebx, Esp, Ebp, Esi, Edi;
     ULONG Es, Cs, Ss, Ds, Fs, Gs, LdtSelector;
     USHORT Trap, IoMapBase;
-};
+} KTSS;
 XK_SIZE(KTSS, 0x68);
 
-constexpr USHORT KGDT_R0_CODE = 0x08, KGDT_R0_DATA = 0x10, KGDT_TSS = 0x18, KGDT_R0_PCR = 0x20, KGDT_DF_TSS = 0x28, KGDT_NMI_TSS = 0x30;
-constexpr ULONG GDT_ENTRIES = 7;
-constexpr ULONG IDT_ENTRIES = 64;
+#define KGDT_R0_CODE ((USHORT)0x08)
+#define KGDT_R0_DATA ((USHORT)0x10)
+#define KGDT_TSS ((USHORT)0x18)
+#define KGDT_R0_PCR ((USHORT)0x20)
+#define KGDT_DF_TSS ((USHORT)0x28)
+#define KGDT_NMI_TSS ((USHORT)0x30)
+#define GDT_ENTRIES 7U
+#define IDT_ENTRIES 64U
 
-alignas(8) SegmentDescriptor KiGdt[GDT_ENTRIES];
-alignas(8) GateDescriptor KiIdt[IDT_ENTRIES];
-KTSS KiTss, KiDoubleFaultTss, KiNmiTss;
+static _Alignas(8) SegmentDescriptor KiGdt[GDT_ENTRIES];
+static _Alignas(8) GateDescriptor KiIdt[IDT_ENTRIES];
+static KTSS KiTss, KiDoubleFaultTss, KiNmiTss;
 
 // Double-fault and NMI stacks: 4 KB under H720_WATCHDOG so full H7PK seal + SettleDisk never overflows into triple fault (#763).
 #if H720_PROBE1 && H720_WATCHDOG
-constexpr ULONG FAULT_STACK_SIZE = 0x1000;
+#define FAULT_STACK_SIZE 0x1000U
 #else
-constexpr ULONG FAULT_STACK_SIZE = 0x400;
+#define FAULT_STACK_SIZE 0x400U
 #endif
-alignas(16) UCHAR KiDoubleFaultStack[FAULT_STACK_SIZE];
-alignas(16) UCHAR KiNmiStack[FAULT_STACK_SIZE];
+static _Alignas(16) UCHAR KiDoubleFaultStack[FAULT_STACK_SIZE];
+static _Alignas(16) UCHAR KiNmiStack[FAULT_STACK_SIZE];
 
-SegmentDescriptor MakeSegment(ULONG base, ULONG limit, UCHAR access, UCHAR flags) {
-    return {(USHORT)(limit & 0xFFFF), (USHORT)(base & 0xFFFF), (UCHAR)(base >> 16), access, (UCHAR)(((limit >> 16) & 0x0F) | (flags << 4)),
-            (UCHAR)(base >> 24)};
+static SegmentDescriptor MakeSegment(ULONG base, ULONG limit, UCHAR access, UCHAR flags) {
+    SegmentDescriptor s = {
+        (USHORT)(limit & 0xFFFF),
+        (USHORT)(base & 0xFFFF),
+        (UCHAR)(base >> 16),
+        access,
+        (UCHAR)(((limit >> 16) & 0x0F) | (flags << 4)),
+        (UCHAR)(base >> 24),
+    };
+    return s;
 }
 
-GateDescriptor MakeInterruptGate(PVOID handler) {
+static GateDescriptor MakeInterruptGate(PVOID handler) {
     ULONG off = (ULONG)handler;
-    return {(USHORT)(off & 0xFFFF), KGDT_R0_CODE, 0, 0x8E, (USHORT)(off >> 16)};
+    GateDescriptor g = {(USHORT)(off & 0xFFFF), KGDT_R0_CODE, 0, 0x8E, (USHORT)(off >> 16)};
+    return g;
 }
 
-GateDescriptor MakeTaskGate(USHORT tssSelector) {
-    return {0, tssSelector, 0, 0x85, 0};
+static GateDescriptor MakeTaskGate(USHORT tssSelector) {
+    GateDescriptor g = {0, tssSelector, 0, 0x85, 0};
+    return g;
 }
 
-void InitFaultTss(KTSS &tss, void (*entry)(), UCHAR *stack) {
-    tss = {};
-    tss.Cr3 = read_cr3();
-    tss.Eip = (ULONG)entry;
-    tss.EFlags = 0x2;
-    tss.Esp = tss.Esp0 = (ULONG)(stack + FAULT_STACK_SIZE);
-    tss.Ss = tss.Ss0 = tss.Ds = tss.Es = KGDT_R0_DATA;
-    tss.Cs = KGDT_R0_CODE;
-    tss.Fs = KGDT_R0_PCR;
-    tss.IoMapBase = sizeof(KTSS);
+static void InitFaultTss(KTSS *tss, void (*entry)(void), UCHAR *stack) {
+    memset(tss, 0, sizeof(*tss));
+    tss->Cr3 = read_cr3();
+    tss->Eip = (ULONG)entry;
+    tss->EFlags = 0x2;
+    tss->Esp = tss->Esp0 = (ULONG)(stack + FAULT_STACK_SIZE);
+    tss->Ss = tss->Ss0 = tss->Ds = tss->Es = KGDT_R0_DATA;
+    tss->Cs = KGDT_R0_CODE;
+    tss->Fs = KGDT_R0_PCR;
+    tss->IoMapBase = sizeof(KTSS);
 }
-
-} // namespace
 
 KTHREAD IdleThreadObject; // the boot thread, which becomes the idle loop
 
 // The entry points the IDT and the fault TSSs point at (arch/entry.S, arch/interrupt_stubs.S).
-extern "C" void KiDoubleFaultTask();
-extern "C" void KiNmiTask();
-extern "C" void KiIgnoreInterrupt();
-extern "C" PVOID KiTrapStubs[32];
-extern "C" void KiTrap45();
-extern "C" PVOID KiIrqStubs[16];
+extern void KiDoubleFaultTask(void);
+extern void KiNmiTask(void);
+extern void KiIgnoreInterrupt(void);
+extern PVOID KiTrapStubs[32];
+extern void KiTrap45(void);
+extern PVOID KiIrqStubs[16];
 
 // --- Double-fault and NMI tasks
 
 // The double-fault and NMI tasks (entry.S): the task switch saved the interrupted state in KiTss; record where it was in CMOS (reported at the next boot), so a
 // fault cascade does not just stop the console without a trace. After the task's POST code (0xDF or 0xD2), the interrupted eip (4 bytes, low first) and esp
 // (bytes 1-3) go to port 0x80 too: a POST display or the Modxo's bus log then shows where it stopped on every build, not only a serial one.
-extern "C" void KiFaultTaskReport(ULONG Kind) {
-    diagnostics::SaveExceptionLastWords(Kind, KiTss.Eip);
+XBAPI void KiFaultTaskReport(ULONG Kind) {
+    SaveExceptionLastWords(Kind, KiTss.Eip);
     for (int i = 0; i < 4; i++)
         post((UCHAR)(KiTss.Eip >> (8 * i)));
     for (int i = 1; i < 4; i++)
         post((UCHAR)(KiTss.Esp >> (8 * i)));
 #if H720_PROBE1 && H720_WATCHDOG && !defined(XK_HOST_TEST)
-    if ((Kind == 8 || Kind == 2) && diagnostics::WdIsArmed()) {
-        diagnostics::WdFaultRegs r = {};
+    if ((Kind == 8 || Kind == 2) && WdIsArmed()) {
+        WdFaultRegs r = {0};
         r.Eax = KiTss.Eax; r.Ebx = KiTss.Ebx; r.Ecx = KiTss.Ecx; r.Edx = KiTss.Edx;
         r.Esi = KiTss.Esi; r.Edi = KiTss.Edi; r.Ebp = KiTss.Ebp; r.Esp = KiTss.Esp;
         r.Eip = KiTss.Eip; r.EFlags = KiTss.EFlags;
         r.Cs = (USHORT)KiTss.Cs; r.Ss = (USHORT)KiTss.Ss; r.Ds = (USHORT)KiTss.Ds;
         r.Es = (USHORT)KiTss.Es; r.Fs = (USHORT)KiTss.Fs; r.Gs = (USHORT)KiTss.Gs;
         r.Vector = Kind;
-        diagnostics::WdHandoffRegs(Kind == 8 ? WD_CAUSE_DF : WD_CAUSE_EXC, Kind, &r, read_cr2(), 0);
+        WdHandoffRegs(Kind == 8 ? WD_CAUSE_DF : WD_CAUSE_EXC, Kind, &r, read_cr2(), 0);
     }
 #endif
 }
 
 // --- Descriptor tables and the PCR
 
-static void InitializeGdt() {
-    constexpr UCHAR TSS_AVAILABLE = 0x89;
-    KiGdt[0] = {};
+static void InitializeGdt(void) {
+    const UCHAR TSS_AVAILABLE = 0x89;
+    memset(&KiGdt[0], 0, sizeof(KiGdt[0]));
 #if XK_TRACE_IMPORTS
     // 4 GB: the import-trace stubs run from pool (0xD0000000+).
     KiGdt[KGDT_R0_CODE / 8] = MakeSegment(0, 0xFFFFF, 0x9B, 0xC);
@@ -141,17 +151,17 @@ static void InitializeGdt() {
     KiGdt[KGDT_DF_TSS / 8] = MakeSegment((ULONG)&KiDoubleFaultTss, sizeof(KTSS), TSS_AVAILABLE, 0);
     KiGdt[KGDT_NMI_TSS / 8] = MakeSegment((ULONG)&KiNmiTss, sizeof(KTSS), TSS_AVAILABLE, 0);
 
-    KiTss = {};
+    memset(&KiTss, 0, sizeof(KiTss));
     KiTss.Ss0 = KGDT_R0_DATA;
     KiTss.Cr3 = read_cr3();
     KiTss.IoMapBase = sizeof(KTSS);
-    InitFaultTss(KiDoubleFaultTss, KiDoubleFaultTask, KiDoubleFaultStack);
-    InitFaultTss(KiNmiTss, KiNmiTask, KiNmiStack);
+    InitFaultTss(&KiDoubleFaultTss, KiDoubleFaultTask, KiDoubleFaultStack);
+    InitFaultTss(&KiNmiTss, KiNmiTask, KiNmiStack);
 
 #ifdef XK_HOST_TEST
     return; // host unit tests run in user mode: no segment reload (the TSS fields above are still filled)
 #endif
-    DescriptorTableRegister gdtr = {sizeof(KiGdt) - 1, (ULONG)KiGdt};
+    DescriptorTableRegister gdtr = {(USHORT)(sizeof(KiGdt) - 1), (ULONG)KiGdt};
     __asm__ volatile("lgdt %0\n\t"
                      "ljmp $0x08, $1f\n"
                      "1:\n\t"
@@ -170,7 +180,7 @@ static void InitializeGdt() {
                      : "eax", "memory");
 }
 
-static void KiInitializeIdt() {
+static void KiInitializeIdt(void) {
     for (ULONG v = 0; v < 32; v++)
         KiIdt[v] = MakeInterruptGate(KiTrapStubs[v]);
     KiIdt[2] = MakeTaskGate(KGDT_NMI_TSS);
@@ -181,12 +191,12 @@ static void KiInitializeIdt() {
         KiIdt[0x30 + irq] = MakeInterruptGate(KiIrqStubs[irq]);
     KiIdt[0x2D] = MakeInterruptGate((PVOID)KiTrap45); // debug service (spec/stock/14)
 
-    DescriptorTableRegister idtr = {sizeof(KiIdt) - 1, (ULONG)KiIdt};
+    DescriptorTableRegister idtr = {(USHORT)(sizeof(KiIdt) - 1), (ULONG)KiIdt};
     __asm__ volatile("lidt %0" ::"m"(idtr) : "memory");
 }
 
-static void InitializePcr() {
-    KiPcr = {};
+static void InitializePcr(void) {
+    memset(&KiPcr, 0, sizeof(KiPcr));
     KiPcr.NtTib.ExceptionList = (PVOID)0xFFFFFFFF;
     KiPcr.NtTib.StackBase = KiBootStack + KI_BOOT_STACK_SIZE - NPX_FRAME_LENGTH;
     KiPcr.NtTib.StackLimit = KiBootStack;
@@ -204,8 +214,8 @@ static void InitializePcr() {
 // write-combined, which is what PAGE_WRITECOMBINE (PTE_PWT) and the 0xF0000000 window rely on; the power-on table makes PWT write-through, i.e. cached: the CPU
 // then keeps stale copies of memory the GPU writes (fences, push-buffer state) and a title waits for it forever. Set here too so that any 2BL works; the change
 // follows Intel's procedure (caches off and flushed around the write, then a TLB flush).
-static void InitializePat() {
-    constexpr ULONGLONG RETAIL_PAT = 0x0007010600070106ULL;
+static void InitializePat(void) {
+    const ULONGLONG RETAIL_PAT = 0x0007010600070106ULL;
     ULONG a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
     if (!(d & (1u << 16)) || rdmsr(0x277) == RETAIL_PAT)
@@ -225,18 +235,20 @@ static void InitializePat() {
 // 50-52) match. Only at a cold boot: a quick reboot does not reset the processor, so the update stays loaded, and the table is boot-only memory
 // (spec/oxos_internal/18_boot_memory.md).
 #ifndef XK_HOST_TEST
-alignas(16) XK_BOOT_DATA static const ULONG KiMicrocode[][512] = {
+static _Alignas(16) XK_BOOT_DATA const ULONG KiMicrocode[][512] = {
 #include "ucode.inc"
 };
 #endif
 ULONG MicrocodeRevision; // after the load (MSR 0x8B high half); 0 = none reported
 
-static void LoadMicrocode() {
+static void LoadMicrocode(void) {
 #ifndef XK_HOST_TEST
     ULONG a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
     ULONG platform = (ULONG)(rdmsr(0x17) >> 50) & 7;
-    for (const auto &update : KiMicrocode) {
+    ULONG count = (ULONG)(sizeof(KiMicrocode) / sizeof(KiMicrocode[0]));
+    for (ULONG i = 0; i < count; i++) {
+        const ULONG *update = KiMicrocode[i];
         if (KiQuickRebootFlag) // loaded at the cold boot (the table's pages are free memory now)
             break;
         if (update[3] != a || !(update[6] & (1u << platform)))
@@ -252,16 +264,14 @@ static void LoadMicrocode() {
 
 // --- Bring-up (spec/stock/01 §2): microcode and PAT first, then the PCR before anything loads FS, the GDT, the IDT
 
-void InitializeProcessor() {
+void InitializeProcessor(void) {
     LoadMicrocode();
     InitializePat();
     // The PCR must be filled before FS is loaded with a descriptor pointing at it.
     InitializePcr();
-    post(post_code::Pcr);
+    post(POST_PCR);
     InitializeGdt();
-    post(post_code::Gdt);
+    post(POST_GDT);
     KiInitializeIdt();
-    post(post_code::Idt);
+    post(POST_IDT);
 }
-
-} // namespace xk::core

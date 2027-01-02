@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // IRQL, software interrupts and hardware interrupt dispatch (spec/stock/06 §1-3).
 //
 // Device interrupts are masked in the PIC as soon as IRQL reaches their level (eager masking), so a hardware interrupt never arrives at or below the current
@@ -10,13 +11,13 @@
 #include <io/io.h>
 #include <memory/memory.h>
 #include <hardware/usb/pad_reports.h>
-namespace xk::core {
 
-constexpr ULONG SWI_APC = 1u << APC_LEVEL, SWI_DISPATCH = 1u << DISPATCH_LEVEL;
+#define SWI_APC (1u << APC_LEVEL)
+#define SWI_DISPATCH (1u << DISPATCH_LEVEL)
 
 #if H720_WATCHDOG
-bool WatchdogTick(ULONG Eip, bool DeferredClock); // #763 / #1476 (core/clock.cpp)
-void WatchdogServicePending();                    // #763 slice 2: deferred DPC queue / ISR fallback after SendEoi + IRQL restore
+bool WatchdogTick(ULONG Eip, bool DeferredClock); // #763 / #1476 (core/clock.c)
+void WatchdogServicePending(void);                // #763 slice 2: deferred DPC queue / ISR fallback after SendEoi + IRQL restore
 static volatile bool InClockIsr;                  // #1476 Hole B: prevents ClockInterrupt re-entry when IRQ0 stays unmasked at CLOCK_LEVEL
 #endif
 
@@ -25,7 +26,7 @@ static PKINTERRUPT InterruptObjects[16];
 volatile ULONG IrqCounts[16]; // diagnostics: interrupts taken per IRQ line (the interrupt-storm detector; a debugger reads them)
 
 // Interrupts are disabled on entry and exit; enabled while a handler runs.
-void DeliverSoftwareInterrupts() {
+void DeliverSoftwareInterrupts(void) {
     for (;;) {
         KIRQL current = KiPcr.Irql;
         if ((PendingSoftwareInterrupts & SWI_DISPATCH) && current < DISPATCH_LEVEL) {
@@ -33,7 +34,7 @@ void DeliverSoftwareInterrupts() {
             KiPcr.Irql = DISPATCH_LEVEL;
             sti();
             DispatchInterrupt();
-            cli();
+            cli(); /* cli-bounded: caller KfLowerIrql/KiDispatchHardwareInterrupt restores IF */
             KiPcr.Irql = current;
             continue;
         }
@@ -42,7 +43,7 @@ void DeliverSoftwareInterrupts() {
             KiPcr.Irql = APC_LEVEL;
             sti();
             DeliverApc();
-            cli(); // cli-bounded: caller KfLowerIrql/KiInterruptDispatch restores IF
+            cli(); /* cli-bounded: caller KfLowerIrql/KiDispatchHardwareInterrupt restores IF */
             KiPcr.Irql = current;
             continue;
         }
@@ -50,7 +51,7 @@ void DeliverSoftwareInterrupts() {
     }
 }
 
-XBAPI KIRQL NTAPI KeGetCurrentIrql() {
+XBAPI KIRQL NTAPI KeGetCurrentIrql(void) {
     return KiPcr.Irql;
 }
 
@@ -63,7 +64,7 @@ XBAPI KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql) {
     if (NewIrql > DISPATCH_LEVEL) {
         ULONG flags = save_flags_cli();
         KiPcr.Irql = NewIrql;
-        hardware::chipset::SetIrqlMask(NewIrql); // cli-bounded: PIC mask outb leaf
+        SetIrqlMask(NewIrql); /* cli-bounded: PIC mask outb leaf */
         restore_flags(flags);
     } else {
         KiPcr.Irql = NewIrql;
@@ -76,17 +77,17 @@ XBAPI void FASTCALL KfLowerIrql(KIRQL NewIrql) {
     KIRQL old = KiPcr.Irql;
     KiPcr.Irql = NewIrql;
     if (old > DISPATCH_LEVEL)
-        hardware::chipset::SetIrqlMask(NewIrql); // cli-bounded: PIC mask outb leaf
+        SetIrqlMask(NewIrql); /* cli-bounded: PIC mask outb leaf */
     if (PendingSoftwareInterrupts)
-        DeliverSoftwareInterrupts(); // cli-bounded: stock OXOS SWI dispatch
+        DeliverSoftwareInterrupts(); /* cli-bounded: stock OXOS SWI dispatch */
     restore_flags(flags);
 }
 
-XBAPI KIRQL NTAPI KeRaiseIrqlToDpcLevel() {
+XBAPI KIRQL NTAPI KeRaiseIrqlToDpcLevel(void) {
     return KfRaiseIrql(DISPATCH_LEVEL);
 }
 
-XBAPI KIRQL NTAPI KeRaiseIrqlToSynchLevel() {
+XBAPI KIRQL NTAPI KeRaiseIrqlToSynchLevel(void) {
     return KfRaiseIrql(SYNCH_LEVEL);
 }
 
@@ -94,7 +95,7 @@ XBAPI void FASTCALL HalRequestSoftwareInterrupt(KIRQL RequestIrql) {
     ULONG flags = save_flags_cli();
     PendingSoftwareInterrupts |= 1u << RequestIrql;
     if (RequestIrql > KiPcr.Irql)
-        DeliverSoftwareInterrupts(); // cli-bounded: stock OXOS SWI dispatch
+        DeliverSoftwareInterrupts(); /* cli-bounded: stock OXOS SWI dispatch */
     restore_flags(flags);
 }
 
@@ -107,7 +108,7 @@ XBAPI void FASTCALL HalClearSoftwareInterrupt(KIRQL RequestIrql) {
 #if XK_DEBUG_SERIAL
 // Hang dump (serial builds): when the sampler finds a stall three times in a row (15 s, CheckForStall), every thread's state, what it waits on, and the
 // first return addresses into the title's image found on its stack, so a title that waits for ever names its call site and the object.
-static void DumpThreads() {
+static void DumpThreads(void) {
     PLIST_ENTRY head = &SystemProcess.ThreadListHead;
     ULONG count = 0;
     for (PLIST_ENTRY e = head->Flink; e != head && count < 64; e = e->Flink, count++) {
@@ -118,7 +119,7 @@ static void DumpThreads() {
         if (t->State == Waiting) {
             PKWAIT_BLOCK first = t->WaitBlockList, b = first;
             for (ULONG i = 0; b && i < 8; i++) {
-                auto object = (DISPATCHER_HEADER *)b->Object;
+                DISPATCHER_HEADER *object = (DISPATCHER_HEADER *)b->Object;
                 XK_SERIAL("hang:   waits on %p type %u signal %ld (wait type %d)\n", object, object ? (unsigned)object->Type : 0u,
                           object ? (long)object->SignalState : 0L, (int)b->WaitType);
                 b = b->NextWaitBlock;
@@ -138,12 +139,12 @@ static void DumpThreads() {
                       "%p) length %lx offset %lx:%08lx status %08lx\n", irp, (int)irp->CurrentLocation,
                       (unsigned)stack->MajorFunction, device, device ? (unsigned)device->DeviceType : 0u,
                       device && device->DriverObject ? (PVOID)device->DriverObject->MajorFunction[stack->MajorFunction]
-                                                     : nullptr,
-                      file, file ? file->DeviceObject : nullptr, file ? (PVOID)&file->Event : nullptr,
+                                                     : NULL,
+                      file, file ? file->DeviceObject : NULL, file ? (PVOID)&file->Event : NULL,
                       stack->Parameters.Read.Length, (ULONG)(stack->Parameters.Read.ByteOffset.QuadPart >> 32),
                       (ULONG)stack->Parameters.Read.ByteOffset.QuadPart, (ULONG)irp->IoStatus.Status);
         }
-        auto sp = (PULONG)t->KernelStack, top = (PULONG)t->StackBase;
+        PULONG sp = (PULONG)t->KernelStack, top = (PULONG)t->StackBase;
         if (sp < (PULONG)t->StackLimit || sp >= top)
             continue;
         ULONG found = 0;
@@ -154,7 +155,7 @@ static void DumpThreads() {
             ULONG r = *sp;
             if (r < 0x11000 || r >= 0x800000 || !MmIsAddressValid((PVOID)(r - 7)) || !MmIsAddressValid((PVOID)r))
                 continue;
-            auto c = (const UCHAR *)r;
+            const UCHAR *c = (const UCHAR *)r;
             bool call = c[-5] == 0xE8 || (c[-6] == 0xFF && c[-5] == 0x15);
             for (int size = 2; !call && size <= 7; size++)
                 call = c[-size] == 0xFF && ((c[-size + 1] >> 3) & 7) == 2;
@@ -181,7 +182,7 @@ PKTHREAD TitleMainThread;        // the thread that entered the running title (t
 
 // Context switches to the title's threads so far: those started in title code (below 0x80000000; an XODK title's entry thread starts its main thread
 // there and ends) and the thread that entered the title. DISPATCH_LEVEL, where the thread list does not change.
-static ULONG CountTitleThreadSwitches() {
+static ULONG CountTitleThreadSwitches(void) {
     ULONG switches = 0, count = 0;
     for (PLIST_ENTRY e = SystemProcess.ThreadListHead.Flink; e != &SystemProcess.ThreadListHead && count < 64; e = e->Flink, count++) {
         PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
@@ -194,48 +195,50 @@ static ULONG CountTitleThreadSwitches() {
 // A stall: nothing to run at the sample (Idle), and none of the title's threads has run since the last one; three in a row (15 s) wake the dump thread,
 // and twelve once more. Idle alone was not enough: a title that sleeps until the next frame is idle at most samples, and got a dump every 15 s while it
 // held 60 frames a second. Kernel threads (an extension's run loop) do not count: they run on while a title waits for ever.
-static void NTAPI CheckForStall(PKDPC, PVOID, PVOID Idle, PVOID) {
+static void NTAPI CheckForStall(PKDPC Dpc, PVOID DeferredContext, PVOID Idle, PVOID SystemArgument2) {
     static ULONG stalledSamples, titleSwitches;
     ULONG switches = CountTitleThreadSwitches();
     bool stalled = Idle && switches == titleSwitches;
     titleSwitches = switches;
     stalledSamples = stalled ? stalledSamples + 1 : 0;
     if (stalledSamples == 3 || stalledSamples == 12)
-        core::SignalEvent(&HangDumpEvent);
+        SignalEvent(&HangDumpEvent);
 }
 
-static void NTAPI RunHangDumps(PVOID) {
+static void NTAPI RunHangDumps(PVOID Context) {
     for (;;) {
-        core::WaitForObject(&HangDumpEvent);
+        WaitForObject(&HangDumpEvent);
         KIRQL old = KfRaiseIrql(DISPATCH_LEVEL);
-        diagnostics::StartLogCapture(HangDumpText, sizeof(HangDumpText));
+        StartLogCapture(HangDumpText, sizeof(HangDumpText));
         DumpThreads();
-        ULONG length = diagnostics::StopLogCapture();
+        ULONG length = StopLogCapture();
         KfLowerIrql(old);
-        diagnostics::PrintLogText(HangDumpText, length);
+        PrintLogText(HangDumpText, length);
     }
 }
 
-void StartHangDumps() {
-    KeInitializeDpc(&HangCheckDpc, CheckForStall, nullptr);
+void StartHangDumps(void) {
+    KeInitializeDpc(&HangCheckDpc, CheckForStall, NULL);
     KeInitializeEvent(&HangDumpEvent, SynchronizationEvent, FALSE);
-    HangDumpThreadReady = CreateSystemThread(RunHangDumps, nullptr, 0, 1) != nullptr;
+    HangDumpThreadReady = CreateSystemThread(RunHangDumps, NULL, 0, 1) != NULL;
 }
 #endif
+
 // Called from the IRQ entry stubs with interrupts disabled.
-extern "C" void KiDispatchHardwareInterrupt(ULONG irq) {
-    if (hardware::chipset::IsSpuriousIrq(irq)) return;
+XBAPI void KiDispatchHardwareInterrupt(ULONG irq) {
+    if (IsSpuriousIrq(irq))
+        return;
     KIRQL old = KiPcr.Irql;
-    // The start-up watchdog (diagnostics/boot_marks.cpp) gets the interrupted eip: in the IRQ stub's frame, past this function's frame and the registers the stub saved.
+    // The start-up watchdog (diagnostics/boot_marks.c) gets the interrupted eip: in the IRQ stub's frame, past this function's frame and the registers the stub saved.
     ULONG interruptedEip = (irq == 0) ? ((PULONG)__builtin_frame_address(0) + 3)[9] : 0u;
     if (irq == 0)
-        diagnostics::BootMarkWatchdog(interruptedEip, old, KiPcr.PrcbData.CurrentThread == &IdleThreadObject);
+        BootMarkWatchdog(interruptedEip, old, KiPcr.PrcbData.CurrentThread == &IdleThreadObject);
 #if H720_WATCHDOG
     if (irq == 0) {
         bool deferredClock = (old >= CLOCK_LEVEL) || InClockIsr;
         bool needRecover = WatchdogTick(interruptedEip, deferredClock); // #763 / #1476: 8-EIP ring and heartbeat staleness even at IRQL >= CLOCK_LEVEL
         if (deferredClock) {
-            hardware::chipset::SendEoi(0);
+            SendEoi(0);
             if (needRecover)
                 WatchdogServicePending();
             return;
@@ -248,7 +251,7 @@ extern "C" void KiDispatchHardwareInterrupt(ULONG irq) {
         XK_SERIAL("sample: eip %08lx irql %u thread %p\n", interruptedEip, (unsigned)KiPcr.Irql, KiPcr.PrcbData.CurrentThread);
         bool idle = KiPcr.PrcbData.CurrentThread == &IdleThreadObject;
         if (HangDumpThreadReady) {
-            KeInsertQueueDpc(&HangCheckDpc, (PVOID)(ULONG)idle, nullptr);
+            KeInsertQueueDpc(&HangCheckDpc, (PVOID)(ULONG)idle, NULL);
         } else {
             static ULONG idleSamples; // before the first title: idle at three samples in a row is the stall
             idleSamples = idle ? idleSamples + 1 : 0;
@@ -257,10 +260,10 @@ extern "C" void KiDispatchHardwareInterrupt(ULONG irq) {
         }
     }
 #endif
-    KIRQL level = hardware::chipset::GetIrqLevel(irq);
+    KIRQL level = GetIrqLevel(irq);
     KiPcr.Irql = level;
-    hardware::chipset::SetIrqlMask(level);
-    hardware::chipset::SendEoi(irq);
+    SetIrqlMask(level);
+    SendEoi(irq);
     KiPcr.PrcbData.InterruptCount++;
     if (irq < 16)
         IrqCounts[irq] = IrqCounts[irq] + 1;
@@ -276,7 +279,7 @@ extern "C" void KiDispatchHardwareInterrupt(ULONG irq) {
             XK_SERIAL("*** interrupt storm on IRQ %lu (%lu taken in all): masked\n", irq, IrqCounts[irq]);
             HalDisableSystemInterrupt(irq);
             KiPcr.Irql = old;
-            hardware::chipset::SetIrqlMask(old);
+            SetIrqlMask(old);
             return;
         }
     }
@@ -291,30 +294,33 @@ extern "C" void KiDispatchHardwareInterrupt(ULONG irq) {
         ClockInterrupt(old);
 #if !H720_PROBE1 // the probe kernel reads no pad report (D-arch-281)
         if (KeTickCount % 100 == 0)
-            hardware::usb::CheckPadLastResort(); // spec/oxos_internal/48 §5
+            CheckPadLastResort(); // spec/oxos_internal/48 §5
 #endif
-    } else if (PKINTERRUPT obj = InterruptObjects[irq]) {
-        obj->ServiceCount++;
+    } else {
+        PKINTERRUPT obj = InterruptObjects[irq];
+        if (obj) {
+            obj->ServiceCount++;
 #if !H720_PROBE1
-        if (irq == 1 || irq == 9) // the USB host controllers: the pads' reports, before the title's routine takes the done list
-            hardware::usb::ReadPadReports(irq);
+            if (irq == 1 || irq == 9) // the USB host controllers: the pads' reports, before the title's routine takes the done list
+                ReadPadReports(irq);
 #endif
-        CallTitleRoutine((PVOID)obj->ServiceRoutine, obj, obj->ServiceContext);
+            XK_CALL_TITLE_2(obj->ServiceRoutine, obj, obj->ServiceContext);
+        }
     }
-    cli(); // cli-bounded: IRQ trap-exit cli; entry.S restores EFlags.IF via iretd
+    cli(); /* cli-bounded: IRQ trap-exit cli; entry.S restores EFlags.IF via iretd */
 #if H720_WATCHDOG
     if (irq == 0)
         InClockIsr = false;
 #endif
 
     KiPcr.Irql = old;
-    hardware::chipset::SetIrqlMask(old); // cli-bounded: PIC mask outb leaf
+    SetIrqlMask(old); /* cli-bounded: PIC mask outb leaf */
 #if H720_WATCHDOG
     if (irq == 0)
-        WatchdogServicePending(); // cli-bounded: bounded watchdog poll
+        WatchdogServicePending(); /* cli-bounded: bounded watchdog poll */
 #endif
     if (PendingSoftwareInterrupts)
-        DeliverSoftwareInterrupts(); // cli-bounded: stock OXOS SWI dispatch
+        DeliverSoftwareInterrupts(); /* cli-bounded: stock OXOS SWI dispatch */
 }
 
 // --- Interrupt objects (spec/stock/06 §3). The IDT keeps fixed per-IRQ stubs that look up the
@@ -329,8 +335,8 @@ XBAPI void NTAPI KeInitializeInterrupt(PKINTERRUPT Interrupt, PKSERVICE_ROUTINE 
     Interrupt->ShareVector = ShareVector;
     Interrupt->Mode = (UCHAR)InterruptMode;
     Interrupt->Connected = FALSE;
-    for (ULONG &w : Interrupt->DispatchCode)
-        w = 0xCCCCCCCC; // int3: never executed
+    for (ULONG i = 0; i < 22; i++)
+        Interrupt->DispatchCode[i] = 0xCCCCCCCC; // int3: never executed
 }
 
 XBAPI BOOLEAN NTAPI KeConnectInterrupt(PKINTERRUPT Interrupt) {
@@ -340,7 +346,7 @@ XBAPI BOOLEAN NTAPI KeConnectInterrupt(PKINTERRUPT Interrupt) {
     if (!Interrupt->Connected && level > 0 && level < 16 && !InterruptObjects[level]) {
         InterruptObjects[level] = Interrupt;
         Interrupt->Connected = TRUE;
-        hardware::chipset::SetIrqLevel(level, (KIRQL)Interrupt->Irql);
+        SetIrqLevel(level, (KIRQL)Interrupt->Irql);
         HalEnableSystemInterrupt(level, (KINTERRUPT_MODE)Interrupt->Mode);
         connected = TRUE;
     }
@@ -354,12 +360,10 @@ XBAPI BOOLEAN NTAPI KeDisconnectInterrupt(PKINTERRUPT Interrupt) {
     if (wasConnected) {
         ULONG level = Interrupt->BusInterruptLevel;
         HalDisableSystemInterrupt(level);
-        InterruptObjects[level] = nullptr;
-        hardware::chipset::ResetIrqLevel(level);
+        InterruptObjects[level] = NULL;
+        ResetIrqLevel(level);
         Interrupt->Connected = FALSE;
     }
     KfLowerIrql(old);
     return wasConnected;
 }
-
-} // namespace xk::core

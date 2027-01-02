@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Lazy FPU/SSE context switching (spec/stock/07): each thread's FXSAVE area is the 0x210 bytes below its StackBase. CR0.TS is set whenever the running thread
 // doesn't own the FPU, so its first FPU/SSE instruction raises #NM and the state is swapped here. Kernel C code is built without x87/SSE.
 #include <core/core.h>
@@ -5,13 +6,12 @@
 #include <arch/arch.h>
 #include <memory/memory.h>
 
-namespace xk::core {
-
 #define Prcb (KiPcr.PrcbData)
 
-constexpr ULONG CR0_EM = 1u << 2, CR0_TS = 1u << 3;
+#define CR0_EM (1u << 2)
+#define CR0_TS (1u << 3)
 
-static inline ULONG ReadCr0() {
+static inline ULONG ReadCr0(void) {
     ULONG v;
     __asm__ volatile("mov %%cr0, %0" : "=r"(v));
     return v;
@@ -45,18 +45,19 @@ void NpxPrepareSwitch(PKTHREAD next) {
 // A terminating thread gives up the FPU so its save area can be reused.
 void NpxRelease(PKTHREAD t) {
     if (Prcb.NpxThread == t) {
-        Prcb.NpxThread = nullptr;
+        Prcb.NpxThread = NULL;
         WriteCr0(ReadCr0() | CR0_TS);
     }
 }
 
 // #NM handler (interrupt gate: interrupts disabled).
-extern "C" void KiNpxNotAvailable() {
+XBAPI void KiNpxNotAvailable(void) {
     WriteCr0(ReadCr0() & ~(CR0_TS | CR0_EM));
     PKTHREAD current = Prcb.CurrentThread;
     if (current->NpxState == NPX_STATE_LOADED)
         return;
-    if (PKTHREAD owner = Prcb.NpxThread) {
+    PKTHREAD owner = Prcb.NpxThread;
+    if (owner) {
         __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])NpxArea(owner)));
         owner->NpxState = NPX_STATE_NOT_LOADED;
     }
@@ -65,26 +66,26 @@ extern "C" void KiNpxNotAvailable() {
     Prcb.NpxThread = current;
 }
 
-void InitializeNpx() {
+void InitializeNpx(void) {
     WriteCr0(ReadCr0() | CR0_TS);
 }
 
 // Kernel code that wants the FPU (DPCs, drivers) brackets it with these; the FPU state is kept in an FXSAVE buffer from pool.
 XBAPI NTSTATUS NTAPI KeSaveFloatingPointState(KFLOATING_SAVE_ *FloatSave) {
-    auto buf = (UCHAR *)ExAllocatePoolWithTag(NPX_FRAME_LENGTH + 16, ' XPN');
+    UCHAR *buf = (UCHAR *)ExAllocatePoolWithTag(NPX_FRAME_LENGTH + 16, ' XPN');
     if (!buf)
         return (NTSTATUS)0xC000009A;
     FloatSave->Buffer = buf;
     FloatSave->Thread = KeGetCurrentThread();
     FloatSave->Flags = 1;
-    auto area = (UCHAR *)(((ULONG)buf + 15) & ~15u);
+    UCHAR *area = (UCHAR *)(((ULONG)buf + 15) & ~15u);
     ULONG flags = save_flags_cli();
     WriteCr0(ReadCr0() & ~CR0_TS);
     PKTHREAD current = Prcb.CurrentThread;
     if (Prcb.NpxThread && Prcb.NpxThread != current) { // put the owner's state back where it belongs
         __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])NpxArea(Prcb.NpxThread)));
         Prcb.NpxThread->NpxState = NPX_STATE_NOT_LOADED;
-        Prcb.NpxThread = nullptr;
+        Prcb.NpxThread = NULL;
     }
     if (Prcb.NpxThread == current) {
         __asm__ volatile("fxsave %0" : "=m"(*(UCHAR(*)[512])area));
@@ -103,10 +104,10 @@ XBAPI NTSTATUS NTAPI KeSaveFloatingPointState(KFLOATING_SAVE_ *FloatSave) {
 }
 
 XBAPI NTSTATUS NTAPI KeRestoreFloatingPointState(KFLOATING_SAVE_ *FloatSave) {
-    auto buf = (UCHAR *)FloatSave->Buffer;
+    UCHAR *buf = (UCHAR *)FloatSave->Buffer;
     if (!buf)
         return STATUS_SUCCESS;
-    auto area = (UCHAR *)(((ULONG)buf + 15) & ~15u);
+    UCHAR *area = (UCHAR *)(((ULONG)buf + 15) & ~15u);
     ULONG flags = save_flags_cli();
     WriteCr0(ReadCr0() & ~CR0_TS);
     PKTHREAD current = Prcb.CurrentThread;
@@ -115,8 +116,6 @@ XBAPI NTSTATUS NTAPI KeRestoreFloatingPointState(KFLOATING_SAVE_ *FloatSave) {
     Prcb.NpxThread = current;
     restore_flags(flags);
     ExFreePool(buf);
-    FloatSave->Buffer = nullptr;
+    FloatSave->Buffer = NULL;
     return STATUS_SUCCESS;
 }
-
-} // namespace xk::core

@@ -1,8 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Event objects (spec/stock/06 §6, waits in spec/stock/07).
 #include <core/core.h>
 #include <core/scheduler.h>
-
-namespace xk::core {
 
 XBAPI void NTAPI KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State) {
     // Bytes 1 (Absolute) and 3 (Inserted) are deliberately left as they are, like the reference.
@@ -59,7 +58,7 @@ XBAPI void NTAPI KeSetEventBoostPriority(PKEVENT Event, PKTHREAD *Thread) {
     if (IsListEmpty(&Event->Header.WaitListHead)) {
         Event->Header.SignalState = 1;
     } else {
-        auto wb = CONTAINING_RECORD(Event->Header.WaitListHead.Flink, KWAIT_BLOCK, WaitListEntry);
+        PKWAIT_BLOCK wb = CONTAINING_RECORD(Event->Header.WaitListHead.Flink, KWAIT_BLOCK, WaitListEntry);
         PKTHREAD t = wb->Thread;
         if (Thread)
             *Thread = t;
@@ -68,5 +67,3 @@ XBAPI void NTAPI KeSetEventBoostPriority(PKEVENT Event, PKTHREAD *Thread) {
     }
     KiUnlockDispatcherDatabase(old);
 }
-
-} // namespace xk::core

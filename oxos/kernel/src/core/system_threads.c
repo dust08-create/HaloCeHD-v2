@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Process structure: system threads as objects (spec/stock/07 "Thread creation", spec/stock/10 §5).
 #include <core/core.h>
 #include <arch/arch.h>
@@ -6,23 +7,21 @@
 #include <diagnostics/diagnostics.h>
 #include <objects/objects.h>
 
-namespace xk::core {
-
 static void NTAPI DeleteThread(PVOID Object) {
-    auto t = (ETHREAD *)Object;
+    ETHREAD *t = (ETHREAD *)Object;
     if (t->Tcb.StackBase) // never ran / not reaped
         MmDeleteKernelStack(t->Tcb.StackBase, t->Tcb.StackLimit);
 }
 
-XBAPI OBJECT_TYPE PsThreadObjectType = {ExAllocatePoolWithTag, ExFreePool, nullptr, DeleteThread, nullptr, (PVOID)0, 'erhT'};
+XBAPI OBJECT_TYPE PsThreadObjectType = {ExAllocatePoolWithTag, ExFreePool, NULL, DeleteThread, NULL, (PVOID)0, 'erhT'};
 
 static PCREATE_THREAD_NOTIFY_ROUTINE CreateThreadNotifyRoutines[8]; // registered by titles, at most 8
 static volatile LONG SystemThreadCount;                             // system threads created and not yet deleted
 
 XBAPI NTSTATUS NTAPI PsSetCreateThreadNotifyRoutine(PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine) {
-    for (auto &slot : CreateThreadNotifyRoutines) {
-        if (!slot) {
-            slot = NotifyRoutine;
+    for (ULONG i = 0; i < 8; i++) {
+        if (!CreateThreadNotifyRoutines[i]) {
+            CreateThreadNotifyRoutines[i] = NotifyRoutine;
             return STATUS_SUCCESS;
         }
     }
@@ -30,9 +29,10 @@ XBAPI NTSTATUS NTAPI PsSetCreateThreadNotifyRoutine(PCREATE_THREAD_NOTIFY_ROUTIN
 }
 
 static void NotifyThreadCreation(ETHREAD *t, BOOLEAN create) {
-    for (auto routine : CreateThreadNotifyRoutines) {
+    for (ULONG i = 0; i < 8; i++) {
+        PCREATE_THREAD_NOTIFY_ROUTINE routine = CreateThreadNotifyRoutines[i];
         if (routine)
-            CallTitleRoutine((PVOID)routine, t, t->UniqueThread, create);
+            XK_CALL_TITLE_3(routine, t, t->UniqueThread, create);
     }
 }
 
@@ -41,7 +41,7 @@ XBAPI NTSTATUS NTAPI PsCreateSystemThreadEx(PHANDLE ThreadHandle, ULONG ThreadEx
                                             PKSYSTEM_ROUTINE SystemRoutine) {
     ETHREAD *t;
     ULONG size = sizeof(ETHREAD) + ThreadExtensionSize;
-    NTSTATUS status = ObCreateObject(&PsThreadObjectType, nullptr, size, (PVOID *)&t);
+    NTSTATUS status = ObCreateObject(&PsThreadObjectType, NULL, size, (PVOID *)&t);
     if (!NT_SUCCESS(status))
         return status;
     memset(t, 0, size);
@@ -63,7 +63,7 @@ XBAPI NTSTATUS NTAPI PsCreateSystemThreadEx(PHANDLE ThreadHandle, ULONG ThreadEx
     // References: one for UniqueThread's handle, one for the caller's handle, one released when the thread's stack is reaped after termination.
     ObfReferenceObject(t);
     ObfReferenceObject(t);
-    status = ObInsertObject(t, nullptr, 0, &t->UniqueThread);
+    status = ObInsertObject(t, NULL, 0, &t->UniqueThread);
     if (NT_SUCCESS(status)) {
         NotifyThreadCreation(t, TRUE);
         status = ObOpenObjectByPointer(t, &PsThreadObjectType, ThreadHandle);
@@ -78,7 +78,7 @@ XBAPI NTSTATUS NTAPI PsCreateSystemThreadEx(PHANDLE ThreadHandle, ULONG ThreadEx
     KeQuerySystemTime(&t->CreateTime);
     __atomic_add_fetch(&SystemThreadCount, 1, __ATOMIC_SEQ_CST);
     KIRQL old = KeRaiseIrqlToDpcLevel();
-    ReadyThread(&t->Tcb);
+    ReadyThread(&t->Tcb, false);
     KiUnlockDispatcherDatabase(old);
     ObfDereferenceObject(t);
     return status;
@@ -97,7 +97,7 @@ XBAPI NTSTATUS NTAPI PsCreateSystemThread(PHANDLE ThreadHandle, PHANDLE ThreadId
 }
 
 XBAPI void NTAPI PsTerminateSystemThread(NTSTATUS ExitStatus) {
-    auto t = (ETHREAD *)KeGetCurrentThread();
+    ETHREAD *t = (ETHREAD *)KeGetCurrentThread();
     t->Tcb.HasTerminated = TRUE;
     KfLowerIrql(PASSIVE_LEVEL);
     if (t->UniqueThread)
@@ -108,7 +108,7 @@ XBAPI void NTAPI PsTerminateSystemThread(NTSTATUS ExitStatus) {
     KeQuerySystemTime(&t->ExitTime);
     if (t->UniqueThread) {
         HANDLE h = t->UniqueThread;
-        t->UniqueThread = nullptr;
+        t->UniqueThread = NULL;
         NtClose(h);
     }
     __atomic_sub_fetch(&SystemThreadCount, 1, __ATOMIC_SEQ_CST);
@@ -118,16 +118,14 @@ XBAPI void NTAPI PsTerminateSystemThread(NTSTATUS ExitStatus) {
 XBAPI NTSTATUS NTAPI PsQueryStatistics(PS_STATISTICS *ProcessStatistics) {
     if (ProcessStatistics->Length != sizeof(PS_STATISTICS))
         return (NTSTATUS)0xC000000D;
-    ProcessStatistics->ThreadCount = SystemThreadCount;
-    ProcessStatistics->HandleCount = ObpObjectHandleTable.HandleCount;
+    ProcessStatistics->ThreadCount = (ULONG)SystemThreadCount;
+    ProcessStatistics->HandleCount = (ULONG)ObpObjectHandleTable.HandleCount;
     return STATUS_SUCCESS;
 }
 
 // --- Thread control through handles
 
-// PPS_APC_ROUTINE: see objects.h
-
-static void NTAPI FreeApc(PKAPC Apc, PKNORMAL_ROUTINE *, PVOID *, PVOID *, PVOID *) {
+static void NTAPI FreeApc(PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext, PVOID *SystemArgument1, PVOID *SystemArgument2) {
     ExFreePool(Apc);
 }
 
@@ -136,11 +134,11 @@ XBAPI NTSTATUS NTAPI NtQueueApcThread(HANDLE ThreadHandle, PPS_APC_ROUTINE ApcRo
     NTSTATUS status = ObReferenceObjectByHandle(ThreadHandle, &PsThreadObjectType, (PVOID *)&t);
     if (!NT_SUCCESS(status))
         return status;
-    auto apc = (PKAPC)ExAllocatePoolWithTag(sizeof(KAPC), 'pasP');
+    PKAPC apc = (PKAPC)ExAllocatePoolWithTag(sizeof(KAPC), 'pasP');
     if (!apc) {
         status = (NTSTATUS)0xC000009A;
     } else {
-        KeInitializeApc(apc, t, FreeApc, nullptr, (PKNORMAL_ROUTINE)ApcRoutine, UserMode, ApcArgument1);
+        KeInitializeApc(apc, t, FreeApc, NULL, (PKNORMAL_ROUTINE)ApcRoutine, UserMode, ApcArgument1);
         if (!KeInsertQueueApc(apc, ApcArgument2, ApcArgument3, 0)) {
             ExFreePool(apc);
             status = (NTSTATUS)0xC0000001; // STATUS_UNSUCCESSFUL
@@ -178,8 +176,8 @@ XBAPI NTSTATUS NTAPI NtResumeThread(HANDLE ThreadHandle, PULONG PreviousSuspendC
 // exits).
 PKTHREAD CreateSystemThread(void(NTAPI *StartRoutine)(PVOID), PVOID Context, ULONG StackSize, LONG Priority) {
     HANDLE h;
-    if (!NT_SUCCESS(PsCreateSystemThreadEx(&h, 0, StackSize, 0, nullptr, (PVOID)StartRoutine, Context, TRUE, FALSE, SystemThreadStartup)))
-        return nullptr;
+    if (!NT_SUCCESS(PsCreateSystemThreadEx(&h, 0, StackSize, 0, NULL, (PVOID)StartRoutine, Context, TRUE, FALSE, SystemThreadStartup)))
+        return NULL;
     PKTHREAD t;
     ObReferenceObjectByHandle(h, &PsThreadObjectType, (PVOID *)&t);
     NtClose(h);
@@ -190,5 +188,3 @@ PKTHREAD CreateSystemThread(void(NTAPI *StartRoutine)(PVOID), PVOID Context, ULO
     KeResumeThread(t);
     return t;
 }
-
-} // namespace xk::core

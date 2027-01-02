@@ -1,23 +1,26 @@
-// Title virtual memory: Nt{Allocate,Free,Query,Protect}VirtualMemory and MmQueryStatistics (spec/stock/09 §6). One address space (0x00010000-0x7FFDFFFF);
-// reservations are VADs kept in an address-sorted list.
+// SPDX-License-Identifier: GPL-2.0-only
+// Title virtual memory: Nt{Allocate,Free,Query,Protect}VirtualMemory, MmQueryStatistics, and compacted XBE image commit (spec/stock/09 §6).
+// One address space (0x00010000-0x7FFDFFFF); reservations are VADs kept in an address-sorted list.
 #include <memory/memory.h>
 #include <arch/arch.h>
 #include <diagnostics/diagnostics.h>
 #include <core/core.h>
 #include <runtime/runtime.h>
 
-namespace xk::memory {
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#define STATUS_NO_MEMORY ((NTSTATUS)0xC0000017)
+#define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018)
+#define STATUS_UNABLE_TO_FREE_VM ((NTSTATUS)0xC000001A)
+#define STATUS_INVALID_PAGE_PROTECTION ((NTSTATUS)0xC0000045)
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009A)
+#define STATUS_FREE_VM_NOT_AT_BASE ((NTSTATUS)0xC000009F)
+#define STATUS_MEMORY_NOT_ALLOCATED ((NTSTATUS)0xC00000A0)
 
-constexpr NTSTATUS STATUS_INVALID_PARAMETER = (NTSTATUS)0xC000000D, STATUS_NO_MEMORY = (NTSTATUS)0xC0000017,
-                   STATUS_CONFLICTING_ADDRESSES = (NTSTATUS)0xC0000018, STATUS_UNABLE_TO_FREE_VM = (NTSTATUS)0xC000001A,
-                   STATUS_INVALID_PAGE_PROTECTION = (NTSTATUS)0xC0000045, STATUS_INSUFFICIENT_RESOURCES = (NTSTATUS)0xC000009A,
-                   STATUS_FREE_VM_NOT_AT_BASE = (NTSTATUS)0xC000009F, STATUS_MEMORY_NOT_ALLOCATED = (NTSTATUS)0xC00000A0;
-
-struct MMVAD {
+typedef struct _MMVAD {
     ULONG StartVpn, EndVpn; // inclusive page numbers
     ULONG AllocationProtect;
     LIST_ENTRY Links;
-};
+} MMVAD;
 
 static LIST_ENTRY VadList;                    // the title's reserved regions, in address order
 static RTL_CRITICAL_SECTION AddressSpaceLock; // the reference's type (MmGlobalData->AddressSpaceLock)
@@ -27,27 +30,27 @@ volatile ULONG CommitFailures; // diagnostics (tests): commits refused for lack 
 // --- Page tables, the address-space lock, protections
 
 // Committed PTEs of a title page table, kept in bits 17-27 of the page table's page database entry (unused for that usage): no resident table for it.
-static ULONG &PageTableEntry(ULONG va) {
-    return ((ULONG *)0x83FF0000)[*PdeAddress(va) >> PAGE_SHIFT];
+static inline ULONG *PageTableEntryPtr(ULONG va) {
+    return &((ULONG *)0x83FF0000)[*PdeAddress(va) >> PAGE_SHIFT];
 }
 
 static ULONG PageTableUse(ULONG va) {
-    return (PageTableEntry(va) >> 17) & 0x7FF;
+    return (*PageTableEntryPtr(va) >> 17) & 0x7FF;
 }
 
 static void AdjustPageTableUse(ULONG va, LONG delta) {
-    PageTableEntry(va) += (ULONG)delta << 17;
+    *PageTableEntryPtr(va) += (ULONG)delta << 17;
 }
 
-static void Lock() {
+static void Lock(void) {
     RtlEnterCriticalSection(&AddressSpaceLock);
 }
 
-static void Unlock() {
+static void Unlock(void) {
     RtlLeaveCriticalSection(&AddressSpaceLock);
 }
 
-void InitializeVirtualMemory() {
+void InitializeVirtualMemory(void) {
     InitializeListHead(&VadList);
     RtlInitializeCriticalSection(&AddressSpaceLock);
 }
@@ -94,19 +97,19 @@ static ULONG PteToVmProtect(ULONG pte) {
 // The VAD that holds page vpn, or null.
 static MMVAD *FindVad(ULONG vpn) {
     for (PLIST_ENTRY e = VadList.Flink; e != &VadList; e = e->Flink) {
-        auto v = CONTAINING_RECORD(e, MMVAD, Links);
+        MMVAD *v = CONTAINING_RECORD(e, MMVAD, Links);
         if (vpn < v->StartVpn)
-            return nullptr;
+            return NULL;
         if (vpn <= v->EndVpn)
             return v;
     }
-    return nullptr;
+    return NULL;
 }
 
 // No reservation overlaps pages startVpn-endVpn.
 static bool RangeFree(ULONG startVpn, ULONG endVpn) {
     for (PLIST_ENTRY e = VadList.Flink; e != &VadList; e = e->Flink) {
-        auto v = CONTAINING_RECORD(e, MMVAD, Links);
+        MMVAD *v = CONTAINING_RECORD(e, MMVAD, Links);
         if (v->StartVpn <= endVpn && startVpn <= v->EndVpn)
             return false;
     }
@@ -151,12 +154,22 @@ static bool EnsureUserPageTable(ULONG va) {
     ULONG *pde = PdeAddress(va);
     if (*pde & PTE_PRESENT)
         return true;
-    ULONG pfn = AllocatePage(MmVirtualPageTableUsage, pde); // zeroed: all PTEs not present
+    ULONG pfn = AllocatePage(MmVirtualPageTableUsage, pde, true); // zeroed: all PTEs not present
     if (!pfn)
         return false;
     *pde = (pfn << PAGE_SHIFT) | PTE_PRESENT | PTE_WRITE | 0x04 /*US*/ | PTE_ACCESSED | PTE_DIRTY;
     InvalidatePage((ULONG)PteAddress(va) & ~(PAGE_SIZE - 1));
     return true;
+}
+
+static void FreeEmptyUserPageTable(ULONG va) {
+    if (PageTableUse(va) == 0) {
+        ULONG *pde = PdeAddress(va);
+        ULONG ptPfn = *pde >> PAGE_SHIFT;
+        *pde = 0;
+        InvalidatePage((ULONG)PteAddress(va) & ~(PAGE_SIZE - 1));
+        FreePage(ptPfn);
+    }
 }
 
 static void DecommitRange(ULONG start, ULONG end) { // [start, end] page-aligned VAs, inclusive end page
@@ -174,12 +187,7 @@ static void DecommitRange(ULONG start, ULONG end) { // [start, end] page-aligned
         InvalidatePage(va);
         FreePage(pfn);
         AdjustPageTableUse(va, -1);
-        if (PageTableUse(va) == 0) {
-            ULONG ptPfn = *pde >> PAGE_SHIFT;
-            *pde = 0;
-            InvalidatePage((ULONG)PteAddress(va) & ~(PAGE_SIZE - 1));
-            FreePage(ptPfn);
-        }
+        FreeEmptyUserPageTable(va);
     }
 }
 
@@ -196,10 +204,145 @@ NTSTATUS CommitImageMemory(PVOID *BaseAddress, PSIZE_T RegionSize) {
     return AllocateVirtualMemory(BaseAddress, 0, RegionSize, MEM_COMMIT, PAGE_READWRITE, MmImageUsage);
 }
 
+// Game-agnostic compacted XBE page loader (zero-fragmentation dead-section reclamation):
+// - When DeadPageBitmap == NULL, falls back identically to CommitImageMemory.
+// - When DeadPageBitmap != NULL, walks every 4 KB page of [BaseAddress, BaseAddress + Size):
+//     * Live pages (bitmap bit == 0, or page index >= BitmapPages): allocated as movable MmImageUsage physical pages via the page database and mapped at their
+//       fixed virtual address — zero physical pages allocated for dead VAs, zero physical holes/fragmentation.
+//     * Dead pages (bitmap bit == 1): PTE left unmapped (0, P=0), trapping any accidental call/read into deleted stock code with hardware #PF.
+// - Partial allocation failure rolls back every page/page-table newly allocated by this call with zero leaks; NtFreeVirtualMemory(MEM_RELEASE) frees cleanly.
+XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, const UCHAR *DeadPageBitmap, ULONG BitmapPages) {
+    if (!DeadPageBitmap) {
+        PVOID base = BaseAddress;
+        SIZE_T size = Size;
+        return CommitImageMemory(&base, &size);
+    }
+
+    ULONG base = (ULONG)BaseAddress, size = Size;
+    if (base > MM_HIGHEST_USER_ADDRESS || size == 0 || size > MM_HIGHEST_USER_ADDRESS + 1 - base)
+        return STATUS_INVALID_PARAMETER;
+
+    ULONG start = base & ~(PAGE_SIZE - 1);
+    ULONG end = (base + size - 1) | (PAGE_SIZE - 1);
+    ULONG lastPage = end & ~(PAGE_SIZE - 1);
+    const ULONG pteBits = PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
+    const ULONG tempOwnedBit = PTE_END_OF_ALLOCATION; // transient AVL bit while AddressSpaceLock is held; cleared before unlock
+
+    Lock();
+    MMVAD *vad = FindVad(start >> PAGE_SHIFT);
+    if (!vad || (end >> PAGE_SHIFT) > vad->EndVpn) {
+        Unlock();
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+
+    // Count exact physical pages required: only live uncommitted pages plus distinct new user page tables.
+    ULONG needed = 0;
+    ULONG lastNewPde = 0xFFFFFFFFu;
+    for (ULONG va = start; ; va += PAGE_SIZE) {
+        ULONG idx = (va - start) >> PAGE_SHIFT;
+        bool dead = idx < BitmapPages && ((DeadPageBitmap[idx >> 3] & (1u << (idx & 7u))) != 0);
+        if (!dead) {
+            ULONG pdeIdx = va >> 22;
+            ULONG *pde = PdeAddress(va);
+            if (!(*pde & PTE_PRESENT)) {
+                if (pdeIdx != lastNewPde) {
+                    needed++;
+                    lastNewPde = pdeIdx;
+                }
+                needed++;
+            } else if (!*PteAddress(va)) {
+                needed++;
+            }
+        }
+        if (va == lastPage)
+            break;
+    }
+    if (needed > AvailablePages) {
+        CommitFailures = CommitFailures + 1;
+        Unlock();
+        return STATUS_NO_MEMORY;
+    }
+
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG failedAt = 0;
+    bool anyNew = false;
+    for (ULONG va = start; ; va += PAGE_SIZE) {
+        ULONG idx = (va - start) >> PAGE_SHIFT;
+        bool dead = idx < BitmapPages && ((DeadPageBitmap[idx >> 3] & (1u << (idx & 7u))) != 0);
+        if (!dead) {
+            if (!EnsureUserPageTable(va)) {
+                status = STATUS_NO_MEMORY;
+                failedAt = va;
+                break;
+            }
+            ULONG *pte = PteAddress(va);
+            if (*pte) {
+                if ((*pte & PTE_PRESENT) && ((*pte ^ pteBits) & (PTE_PCD | PTE_PWT)))
+                    FlushCaches();
+                *pte = (*pte & ~0xFFFu) | pteBits;
+                InvalidatePage(va);
+            } else {
+                ULONG pfn = AllocatePage(MmImageUsage, pte, true);
+                if (!pfn) {
+                    KIRQL old = KeRaiseIrqlToDpcLevel();
+                    FreeEmptyUserPageTable(va);
+                    KfLowerIrql(old);
+                    status = STATUS_NO_MEMORY;
+                    failedAt = va;
+                    break;
+                }
+                *pte = (pfn << PAGE_SHIFT) | pteBits | tempOwnedBit;
+                InvalidatePage(va);
+                AdjustPageTableUse(va, 1);
+                anyNew = true;
+            }
+        }
+        if (va == lastPage)
+            break;
+    }
+
+    if (!NT_SUCCESS(status)) {
+        if (anyNew) {
+            KIRQL old = KeRaiseIrqlToDpcLevel();
+            for (ULONG va = start; va < failedAt; va += PAGE_SIZE) {
+                ULONG *pde = PdeAddress(va);
+                if (!(*pde & PTE_PRESENT)) {
+                    va = (va | 0x3FFFFF) & ~(PAGE_SIZE - 1);
+                    continue;
+                }
+                ULONG *pte = PteAddress(va);
+                if (*pte & tempOwnedBit) {
+                    ULONG pfn = *pte >> PAGE_SHIFT;
+                    *pte = 0;
+                    InvalidatePage(va);
+                    FreePage(pfn);
+                    AdjustPageTableUse(va, -1);
+                    FreeEmptyUserPageTable(va);
+                }
+            }
+            KfLowerIrql(old);
+        }
+    } else if (anyNew) {
+        for (ULONG va = start; va <= lastPage; va += PAGE_SIZE) {
+            ULONG *pde = PdeAddress(va);
+            if (!(*pde & PTE_PRESENT)) {
+                va = (va | 0x3FFFFF) & ~(PAGE_SIZE - 1);
+                continue;
+            }
+            ULONG *pte = PteAddress(va);
+            if (*pte & tempOwnedBit)
+                *pte &= ~tempOwnedBit;
+        }
+    }
+
+    Unlock();
+    return status;
+}
+
 static NTSTATUS AllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect, ULONG Usage) {
-    constexpr ULONG ALLOCATION_TYPES = MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_NOZERO | 0x400000;
-    if (ZeroBits > 21 || (AllocationType & ~ALLOCATION_TYPES) || !(AllocationType & (MEM_COMMIT | MEM_RESERVE | MEM_RESET)) || ((AllocationType & MEM_RESET) &&
-        AllocationType != MEM_RESET))
+    const ULONG ALLOCATION_TYPES = MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_NOZERO | 0x400000;
+    if (ZeroBits > 21 || (AllocationType & ~ALLOCATION_TYPES) || !(AllocationType & (MEM_COMMIT | MEM_RESERVE | MEM_RESET)) ||
+        ((AllocationType & MEM_RESET) && AllocationType != MEM_RESET))
         return STATUS_INVALID_PARAMETER;
     ULONG pteBits;
     if (!VmProtectToPte(Protect, &pteBits))
@@ -212,7 +355,7 @@ static NTSTATUS AllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits, PSIZE_
     Lock();
     XK_MARK("mark: mm: allocate VM, lock taken");
     NTSTATUS status = STATUS_SUCCESS;
-    MMVAD *newVad = nullptr;
+    MMVAD *newVad = NULL;
     if (base == 0 || (AllocationType & MEM_RESERVE)) {
         ULONG highest = ZeroBits ? (0xFFFFFFFFu >> ZeroBits) : MM_HIGHEST_USER_ADDRESS;
         if (highest > MM_HIGHEST_USER_ADDRESS) {
@@ -222,7 +365,7 @@ static NTSTATUS AllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits, PSIZE_
         ULONG start, end;
         if (base == 0) {
             size = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-            start = FindFreeRange(size, highest, AllocationType & MEM_TOP_DOWN);
+            start = FindFreeRange(size, highest, (AllocationType & MEM_TOP_DOWN) != 0);
             if (!start) {
                 Unlock();
                 return STATUS_NO_MEMORY;
@@ -369,7 +512,7 @@ XBAPI NTSTATUS NTAPI NtFreeVirtualMemory(PVOID *BaseAddress, PSIZE_T RegionSize,
             } else if (e == vad->EndVpn) {
                 vad->EndVpn = s - 1;
             } else { // split
-                auto tail = (MMVAD *)ExAllocatePoolWithTag(sizeof(MMVAD), 'SdaV');
+                MMVAD *tail = (MMVAD *)ExAllocatePoolWithTag(sizeof(MMVAD), 'SdaV');
                 if (!tail) {
                     Unlock();
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -408,7 +551,7 @@ XBAPI NTSTATUS NTAPI NtQueryVirtualMemory(PVOID BaseAddress, PMEMORY_BASIC_INFOR
             }
         }
         Info->BaseAddress = (PVOID)va;
-        Info->AllocationBase = nullptr;
+        Info->AllocationBase = NULL;
         Info->AllocationProtect = 0;
         Info->RegionSize = next - va;
         Info->State = MEM_FREE;
@@ -457,7 +600,7 @@ XBAPI NTSTATUS NTAPI NtProtectVirtualMemory(PVOID *BaseAddress, PSIZE_T RegionSi
     if (NT_SUCCESS(status)) {
         *OldProtect = PteToVmProtect(QueryPte(start));
         KIRQL old = KeRaiseIrqlToDpcLevel();
-        bool typeChange = (QueryPte(start) ^ pteBits) & (PTE_PCD | PTE_PWT);
+        bool typeChange = ((QueryPte(start) ^ pteBits) & (PTE_PCD | PTE_PWT)) != 0;
         if (typeChange || (NewProtect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)))
             FlushCaches(); // before the new memory type (see MmSetAddressProtect)
         for (ULONG va = start; va <= end; va += PAGE_SIZE) {
@@ -493,12 +636,9 @@ XBAPI NTSTATUS NTAPI MmQueryStatistics(PMM_STATISTICS Statistics) {
 
 // Exported pointer table (ordinal 102), read by debug tools (spec/stock/09 §9). The first five entries point at structures in the reference's formats; our VADs
 // are a list, not the reference's address-node tree, so the three VAD entries point at an empty tree.
-struct MM_GLOBAL_DATA {
+typedef struct _MM_GLOBAL_DATA {
     PVOID RetailPfnRegion, SystemPteRange, AvailablePages, AllocatedPagesByUsage, AddressSpaceLock, VadRoot, VadHint, VadFreeHint;
-};
+} MM_GLOBAL_DATA;
 static PVOID NoVadTree;
-extern "C" MM_GLOBAL_DATA MmGlobalData;
 XBAPI MM_GLOBAL_DATA MmGlobalData = {&RetailPfnRegion, &SystemPteRange, &AvailablePages, AllocatedPagesByUsage, &AddressSpaceLock, &NoVadTree, &NoVadTree,
-                               &NoVadTree};
-
-} // namespace xk::memory
+                                     &NoVadTree};

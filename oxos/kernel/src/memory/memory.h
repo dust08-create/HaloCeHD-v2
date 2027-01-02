@@ -260,8 +260,12 @@ XBAPI NTSTATUS NTAPI NtQueryVirtualMemory(PVOID BaseAddress, PMEMORY_BASIC_INFOR
 XBAPI NTSTATUS NTAPI NtProtectVirtualMemory(PVOID *BaseAddress, PSIZE_T RegionSize, ULONG NewProtect, PULONG OldProtect);
 XBAPI NTSTATUS NTAPI MmQueryStatistics(PMM_STATISTICS Statistics);
 
+// Game-agnostic compacted XBE page loader (zero-fragmentation dead-section reclamation; memory/virtual.c).
+XBAPI NTSTATUS xk_mm_commit_image_compacted(PVOID BaseAddress, SIZE_T Size, const UCHAR *DeadPageBitmap, ULONG BitmapPages);
+
 #ifdef __cplusplus
 namespace xk::memory {
+using ::xk_mm_commit_image_compacted;
 extern "C" {
 #endif
 

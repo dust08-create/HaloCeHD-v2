@@ -1,9 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Queue objects (I/O completion back-end; NT semantics, spec/stock/08) and device queues.
 #include <core/core.h>
 #include <core/scheduler.h>
 #include <arch/arch.h>
-
-namespace xk::core {
 
 #define Prcb (KiPcr.PrcbData)
 
@@ -63,7 +62,7 @@ void ActivateWaiterQueue(PKQUEUE Queue) {
 
 XBAPI PLIST_ENTRY NTAPI KeRundownQueue(PKQUEUE Queue) {
     KIRQL old = KeRaiseIrqlToDpcLevel();
-    PLIST_ENTRY first = nullptr;
+    PLIST_ENTRY first = NULL;
     if (!IsListEmpty(&Queue->EntryListHead)) {
         first = Queue->EntryListHead.Flink;
         RemoveEntryList(&Queue->EntryListHead); // hand the entries back as a headless ring
@@ -72,7 +71,7 @@ XBAPI PLIST_ENTRY NTAPI KeRundownQueue(PKQUEUE Queue) {
     }
     while (!IsListEmpty(&Queue->ThreadListHead)) {
         PKTHREAD t = CONTAINING_RECORD(RemoveHeadList(&Queue->ThreadListHead), KTHREAD, QueueListEntry);
-        t->Queue = nullptr;
+        t->Queue = NULL;
     }
     KiUnlockDispatcherDatabase(old);
     return first;
@@ -130,7 +129,7 @@ XBAPI BOOLEAN NTAPI KeInsertByKeyDeviceQueue(PKDEVICE_QUEUE DeviceQueue, PKDEVIC
 
 XBAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveDeviceQueue(PKDEVICE_QUEUE DeviceQueue) {
     ULONG flags = save_flags_cli();
-    PKDEVICE_QUEUE_ENTRY entry = nullptr;
+    PKDEVICE_QUEUE_ENTRY entry = NULL;
     if (IsListEmpty(&DeviceQueue->DeviceListHead)) {
         DeviceQueue->Busy = FALSE;
     } else {
@@ -144,7 +143,7 @@ XBAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveDeviceQueue(PKDEVICE_QUEUE DeviceQueue)
 // First entry with SortKey >= key (wrapping to the head), as NT does for elevator scheduling.
 XBAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveByKeyDeviceQueue(PKDEVICE_QUEUE DeviceQueue, ULONG SortKey) {
     ULONG flags = save_flags_cli();
-    PKDEVICE_QUEUE_ENTRY entry = nullptr;
+    PKDEVICE_QUEUE_ENTRY entry = NULL;
     if (IsListEmpty(&DeviceQueue->DeviceListHead)) {
         DeviceQueue->Busy = FALSE;
     } else {
@@ -185,9 +184,7 @@ XBAPI BOOLEAN NTAPI KeRemoveEntryDeviceQueue(PKDEVICE_QUEUE DeviceQueue, PKDEVIC
 
 XBAPI BOOLEAN NTAPI KeSynchronizeExecution(PKINTERRUPT Interrupt, PKSYNCHRONIZE_ROUTINE SynchronizeRoutine, PVOID SynchronizeContext) {
     KIRQL old = KfRaiseIrql((KIRQL)Interrupt->Irql);
-    auto result = CallTitleRoutine<BOOLEAN>((PVOID)SynchronizeRoutine, SynchronizeContext);
+    BOOLEAN result = (BOOLEAN)XK_CALL_TITLE_1(SynchronizeRoutine, SynchronizeContext);
     KfLowerIrql(old);
     return result;
 }
-
-} // namespace xk::core

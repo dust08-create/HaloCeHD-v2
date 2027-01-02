@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Memory manager initialisation, the page database and the system PTE range (spec/stock/09 §1-3, §7).
 #include <memory/memory.h>
 #include <diagnostics/diagnostics.h>
@@ -6,14 +7,11 @@
 #include <runtime/runtime.h>
 #include <hardware/chipset/chipset.h>
 #include <titles/titles.h>
-#include <core/core.h>
 #include <filesystems/filesystems.h>
 #include <memory/xkf_reclaim.h>
 
-namespace xk::memory {
-
-constexpr ULONG MM_LOW_RESERVED_PFN = 0xF;          // the page directory; page 0 is reserved too
-static ULONG *const PteArray = (ULONG *)0x83FF0000; // PTEs for 0x80000000-0x83FFFFFF = the page database
+#define MM_LOW_RESERVED_PFN ((ULONG)0xF) // the page directory; page 0 is reserved too
+#define PteArray ((ULONG *)0x83FF0000)   // PTEs for 0x80000000-0x83FFFFFF = the page database
 
 // The PTE bits for a PAGE_* protection (read-only or read/write, optionally uncached or write-combined); false for any other combination.
 bool ProtectToPte(ULONG protect, ULONG *pteBits) {
@@ -39,8 +37,9 @@ bool ProtectToPte(ULONG protect, ULONG *pteBits) {
 // Free: low word = next, high word = previous page of the same colour, packed as (pfn >> 5) * 2 (MM_PACKED_NULL ends the list). Busy: bit 16, lock count in the
 // low word (steps of 2, so bit 0 stays clear), bits 18-27 = index of the PTE that maps the page within its page table (a page table: its PDE index), bits 28-31
 // = usage.
-constexpr USHORT MM_PACKED_NULL = 0xFFFE;
-constexpr ULONG MM_PFN_BUSY = 0x10000;
+#define MM_PACKED_NULL ((USHORT)0xFFFE)
+#define MM_PFN_BUSY ((ULONG)0x10000)
+
 static inline USHORT PackPfnLink(ULONG pfn) {
     return (USHORT)((pfn >> 4) & 0xFFFE);
 }
@@ -49,13 +48,8 @@ static inline ULONG UnpackPfnLink(USHORT packed, ULONG color) {
     return ((ULONG)packed << 4) | color;
 }
 
-static inline USHORT &PfnFlink(ULONG pfn) {
-    return ((USHORT *)&PteArray[pfn])[0];
-}
-
-static inline USHORT &PfnBlink(ULONG pfn) {
-    return ((USHORT *)&PteArray[pfn])[1];
-}
+#define PfnFlink(pfn) (((USHORT *)&PteArray[(pfn)])[0])
+#define PfnBlink(pfn) (((USHORT *)&PteArray[(pfn)])[1])
 
 static inline ULONG MiBusyUsage(ULONG e) {
     return e >> 28;
@@ -75,7 +69,7 @@ static bool UpperContiguousAllowed;
 static ULONG NextColor; // single pages take the colours in turn
 // Set as a title's image loads (QueueKeptPagesLast), cleared at every boot: the free pages below the stock kernel's image end are reused last.
 static bool KeptPagesLast;
-constexpr ULONG MM_KEPT_LAST_PFN = OXOS_KEPT_MEMORY_HIGHEST >> PAGE_SHIFT; // the last page below 0x61000
+#define MM_KEPT_LAST_PFN ((ULONG)(OXOS_KEPT_MEMORY_HIGHEST >> PAGE_SHIFT)) // the last page below 0x61000
 
 // Page counts: free, all, and in use for each MMPFN_USAGE; the last page of RAM.
 ULONG AvailablePages, NumberOfPhysicalPages;
@@ -84,15 +78,15 @@ ULONG HighestPhysicalPage = MM_LOW_PAGES - 1;
 
 // A page's region, by its half of the RAM (as the reference: a table indexed by PFN >> 14).
 static MMPFNREGION *const PfnRegions[2] = {&RetailPfnRegion, &UpperPfnRegion};
-static inline MMPFNREGION &RegionOf(ULONG pfn) {
-    return *PfnRegions[pfn / MM_LOW_PAGES];
+static inline MMPFNREGION *RegionOf(ULONG pfn) {
+    return PfnRegions[pfn / MM_LOW_PAGES];
 }
 
 // A free page joins (+1) or leaves (-1) its region's count, and AvailablePages when the page counts as available.
-[[gnu::noinline]] static void CountFreePage(ULONG pfn, LONG change) {
-    RegionOf(pfn).AvailablePages += change;
+static __attribute__((noinline)) void CountFreePage(ULONG pfn, LONG change) {
+    RegionOf(pfn)->AvailablePages += (ULONG)change;
     if (pfn < MM_LOW_PAGES || UpperMemoryAllowed)
-        AvailablePages += change;
+        AvailablePages += (ULONG)change;
 }
 
 // Callers hold DISPATCH_LEVEL for all of these.
@@ -100,35 +94,35 @@ static void InsertFreePage(ULONG pfn, bool atHead) {
     if (KeptPagesLast && pfn <= MM_KEPT_LAST_PFN)
         atHead = false;
     ULONG color = pfn & (MM_COLORS - 1);
-    MMPFNFREE &list = RegionOf(pfn).FreePagesByColor[color];
+    MMPFNFREE *list = &RegionOf(pfn)->FreePagesByColor[color];
     USHORT me = PackPfnLink(pfn);
-    if (list.PackedPfnFlink == MM_PACKED_NULL) {
+    if (list->PackedPfnFlink == MM_PACKED_NULL) {
         PfnFlink(pfn) = PfnBlink(pfn) = MM_PACKED_NULL;
-        list.PackedPfnFlink = list.PackedPfnBlink = me;
+        list->PackedPfnFlink = list->PackedPfnBlink = me;
     } else if (atHead) {
-        PfnFlink(pfn) = list.PackedPfnFlink;
+        PfnFlink(pfn) = list->PackedPfnFlink;
         PfnBlink(pfn) = MM_PACKED_NULL;
-        PfnBlink(UnpackPfnLink(list.PackedPfnFlink, color)) = me;
-        list.PackedPfnFlink = me;
+        PfnBlink(UnpackPfnLink(list->PackedPfnFlink, color)) = me;
+        list->PackedPfnFlink = me;
     } else {
         PfnFlink(pfn) = MM_PACKED_NULL;
-        PfnBlink(pfn) = list.PackedPfnBlink;
-        PfnFlink(UnpackPfnLink(list.PackedPfnBlink, color)) = me;
-        list.PackedPfnBlink = me;
+        PfnBlink(pfn) = list->PackedPfnBlink;
+        PfnFlink(UnpackPfnLink(list->PackedPfnBlink, color)) = me;
+        list->PackedPfnBlink = me;
     }
     CountFreePage(pfn, 1);
 }
 
 static void UnlinkFreePage(ULONG pfn) {
     ULONG color = pfn & (MM_COLORS - 1);
-    MMPFNFREE &list = RegionOf(pfn).FreePagesByColor[color];
+    MMPFNFREE *list = &RegionOf(pfn)->FreePagesByColor[color];
     USHORT next = PfnFlink(pfn), prev = PfnBlink(pfn);
     if (prev == MM_PACKED_NULL)
-        list.PackedPfnFlink = next;
+        list->PackedPfnFlink = next;
     else
         PfnFlink(UnpackPfnLink(prev, color)) = next;
     if (next == MM_PACKED_NULL)
-        list.PackedPfnBlink = prev;
+        list->PackedPfnBlink = prev;
     else
         PfnBlink(UnpackPfnLink(next, color)) = prev;
     CountFreePage(pfn, -1);
@@ -137,16 +131,16 @@ static void UnlinkFreePage(ULONG pfn) {
 // The head of the next non-empty colour list, as the reference: colours in turn, so consecutive pages differ in colour, and each list in insertion order
 // (boot-time pages ascending, freed system pages first). The low 64 MB first; upper pages once it is empty (callers checked AvailablePages, which counts them
 // only when allowed).
-static ULONG RemoveAnyPage() {
-    MMPFNREGION &region = RetailPfnRegion.AvailablePages ? RetailPfnRegion : UpperPfnRegion;
+static ULONG RemoveAnyPage(void) {
+    MMPFNREGION *region = RetailPfnRegion.AvailablePages ? &RetailPfnRegion : &UpperPfnRegion;
     ULONG color = NextColor;
-    for (ULONG tried = 0; region.FreePagesByColor[color].PackedPfnFlink == MM_PACKED_NULL; tried++) {
+    for (ULONG tried = 0; region->FreePagesByColor[color].PackedPfnFlink == MM_PACKED_NULL; tried++) {
         if (tried == MM_COLORS) { // callers checked AvailablePages: the count and the lists disagree
-            KeBugCheckEx(0x4E /*PFN_LIST_CORRUPT*/, 0x99, AvailablePages, region.AvailablePages, (ULONG)__builtin_return_address(0));
+            KeBugCheckEx(0x4E /*PFN_LIST_CORRUPT*/, 0x99, AvailablePages, region->AvailablePages, (ULONG)__builtin_return_address(0));
         }
         color = (color + 1) & (MM_COLORS - 1);
     }
-    ULONG pfn = UnpackPfnLink(region.FreePagesByColor[color].PackedPfnFlink, color);
+    ULONG pfn = UnpackPfnLink(region->FreePagesByColor[color].PackedPfnFlink, color);
     UnlinkFreePage(pfn);
     NextColor = (color + 1) & (MM_COLORS - 1);
     return pfn;
@@ -155,11 +149,11 @@ static ULONG RemoveAnyPage() {
 // A free page above the stock kernel's image end, for a page that can live anywhere (one a title's contiguous request may move: stacks, pool, the file
 // cache, system memory): the pages below 0x61000 stay for what must lie there (contiguous memory the hardware reads while a title runs, a toast's picture;
 // spec/oxos_internal/34 §8.2). Any page when none is free above.
-static ULONG RemovePageAboveKept() {
-    MMPFNREGION &region = RetailPfnRegion.AvailablePages ? RetailPfnRegion : UpperPfnRegion;
+static ULONG RemovePageAboveKept(void) {
+    MMPFNREGION *region = RetailPfnRegion.AvailablePages ? &RetailPfnRegion : &UpperPfnRegion;
     for (ULONG tried = 0; tried < MM_COLORS; tried++) {
         ULONG color = (NextColor + tried) & (MM_COLORS - 1);
-        for (USHORT link = region.FreePagesByColor[color].PackedPfnFlink; link != MM_PACKED_NULL;) {
+        for (USHORT link = region->FreePagesByColor[color].PackedPfnFlink; link != MM_PACKED_NULL;) {
             ULONG pfn = UnpackPfnLink(link, color);
             if (pfn > MM_KEPT_LAST_PFN) {
                 UnlinkFreePage(pfn);
@@ -173,7 +167,7 @@ static ULONG RemovePageAboveKept() {
 }
 
 static ULONG BusyEntry(ULONG usage, ULONG *ownerPte) {
-    return usage << 28 | (((ULONG)ownerPte & 0xFFC) << 16) | MM_PFN_BUSY;
+    return (usage << 28) | (((ULONG)ownerPte & 0xFFC) << 16) | MM_PFN_BUSY;
 }
 
 ULONG AllocatePage(ULONG usage, ULONG *ownerPte, bool zero) {
@@ -192,7 +186,7 @@ ULONG AllocatePage(ULONG usage, ULONG *ownerPte, bool zero) {
         memset((PVOID)alias, 0, PAGE_SIZE);
         XK_MARK("mark: mm: page zeroed");
     }
-    PteArray[pfn] = BusyEntry(usage, usage == MmVirtualPageTableUsage ? nullptr : ownerPte);
+    PteArray[pfn] = BusyEntry(usage, usage == MmVirtualPageTableUsage ? NULL : ownerPte);
     InvalidatePage(alias);
     AllocatedPagesByUsage[usage]++;
     KfLowerIrql(old);
@@ -210,7 +204,7 @@ void FreePage(ULONG pfn) {
 // The free pages below 0x61000 go to the tails of their lists, and stay there while the title runs: a title's pages come from above them, as on the stock
 // kernel, whose image lies there, and the kernel's few contiguous pages for the title's time (a toast's picture, spec/oxos_internal/34 §8.2) find them free.
 // Before this the kernel's own pages took them first, out of the way of titles' fixed-range claims (from 0x61000).
-void QueueKeptPagesLast() {
+void QueueKeptPagesLast(void) {
     KIRQL old = KeRaiseIrqlToDpcLevel();
     KeptPagesLast = true;
     for (ULONG pfn = 0; pfn <= MM_KEPT_LAST_PFN && pfn <= HighestPhysicalPage; pfn++) {
@@ -231,7 +225,7 @@ void LogKeptPages(const char *When) {
     ULONG free = 0, run = 0, longest = 0;
     for (ULONG pfn = 0; pfn <= MM_KEPT_LAST_PFN && pfn <= HighestPhysicalPage; pfn++) {
         bool isFree = !(PteArray[pfn] & (PTE_PRESENT | MM_PFN_BUSY));
-        free += isFree;
+        free += isFree ? 1u : 0u;
         run = isFree ? run + 1 : 0;
         longest = run > longest ? run : longest;
     }
@@ -251,14 +245,15 @@ void FreeContiguousPage(ULONG pfn) {
 // --- Boot-only pages (spec/oxos_internal/18_boot_memory.md): the image's last pages, holding its discardable sections
 // (boot-only code and data, and the tables of every video encoder). FreeBootPages frees them before the first title starts; a quick reboot re-enters this image
 // with them still free (InitMemoryManager counts them as free memory, re-adopting any persisted allocation there).
-constexpr ULONG IMAGE_SCN_MEM_DISCARDABLE = 0x02000000;
+#define IMAGE_SCN_MEM_DISCARDABLE ((ULONG)0x02000000)
 static ULONG BootFirstPfn, BootEndPfn;
 static ULONG TailFirstPfn, TailEndPfn; // trailing kernel_modules pages after .xkf_* (freed with boot pages)
 XK_PERSIST static ULONG BootPagesFreed[2]; // bit n: page BootFirstPfn + n has been freed
 XK_PERSIST static ULONG TailPagesFreed;
+
 static bool BootPageFreed(ULONG pfn) {
     ULONG n = pfn - BootFirstPfn;
-    if (pfn >= BootFirstPfn && n < 64 && (BootPagesFreed[n / 32] >> (n % 32) & 1))
+    if (pfn >= BootFirstPfn && n < 64 && ((BootPagesFreed[n / 32] >> (n % 32)) & 1))
         return true;
     return TailPagesFreed && pfn >= TailFirstPfn && pfn < TailEndPfn;
 }
@@ -286,14 +281,14 @@ ULONG FreeBootPages(ULONG_PTR KeepStart, ULONG_PTR KeepEnd) {
     return freed;
 }
 
-bool BootPagesPresent() {
+bool BootPagesPresent(void) {
     return !(BootPagesFreed[0] | BootPagesFreed[1]);
 }
 
 // --- Conditional boot-reclaim sections (.xkf_exfat, .xkf_vdvd, .xkf_dvd) (#1413).
-extern "C" UCHAR xkf_exfat_start[], xkf_exfat_end[];
-extern "C" UCHAR xkf_vdvd_start[], xkf_vdvd_end[];
-extern "C" UCHAR xkf_dvd_start[], xkf_dvd_end[];
+extern UCHAR xkf_exfat_start[], xkf_exfat_end[];
+extern UCHAR xkf_vdvd_start[], xkf_vdvd_end[];
+extern UCHAR xkf_dvd_start[], xkf_dvd_end[];
 
 XK_PERSIST volatile UCHAR XkfHasExfat;
 XK_PERSIST volatile UCHAR XkfHasVdvd;
@@ -369,37 +364,40 @@ ULONG ReclaimUnusedXkfPages(bool IsExfatDisk, bool IsVdvdMounted, bool IsDvdBoot
 
 volatile ULONG Relocations; // diagnostics (tests): pages moved
 
+static inline bool FrameMatches(ULONG pte, ULONG pfn) {
+    return (pte >> PAGE_SHIFT) == pfn;
+}
+
 static ULONG *FindOwnerPte(ULONG pfn, ULONG e) {
     ULONG *pd = (ULONG *)0xC0300000, index = BusyIndex(e);
-    auto frame = [&](ULONG pte) { return pte >> PAGE_SHIFT == pfn; };
     switch (MiBusyUsage(e)) {
     case MmVirtualPageTableUsage:
         for (ULONG i = 0; i < 0x200; i++) {
-            if ((pd[i] & PTE_PRESENT) && frame(pd[i]))
+            if ((pd[i] & PTE_PRESENT) && FrameMatches(pd[i], pfn))
                 return &pd[i];
         }
-        return nullptr;
+        return NULL;
     case MmSystemPageTableUsage:
         return &pd[index];
     case MmFsCacheUsage: { // bits 17-27 = cache element
-        ULONG *pte = filesystems::CachePte((e >> 17) & 0x7FF);
-        return pte && frame(*pte) ? pte : nullptr;
+        ULONG *pte = CachePte((e >> 17) & 0x7FF);
+        return pte && FrameMatches(*pte, pfn) ? pte : NULL;
     }
     case MmVirtualMemoryUsage:
     case MmImageUsage:
         for (ULONG i = 0; i < 0x200; i++) {
             ULONG *pte = (ULONG *)(0xC0000000 + (i << PAGE_SHIFT)) + index;
-            if ((pd[i] & PTE_PRESENT) && *pte && frame(*pte)) // committed no-access pages are not present
+            if ((pd[i] & PTE_PRESENT) && *pte && FrameMatches(*pte, pfn)) // committed no-access pages are not present
                 return pte;
         }
-        return nullptr;
+        return NULL;
     default: // system memory: the system PTE window, or the code window
-        for (ULONG i = MM_CODE_WINDOW_PDE; i < MM_SYSTEM_PTE_END >> 22; i = i == MM_CODE_WINDOW_PDE ? MM_SYSTEM_PTE_BASE >> 22 : i + 1) {
+        for (ULONG i = MM_CODE_WINDOW_PDE; i < (MM_SYSTEM_PTE_END >> 22); i = i == MM_CODE_WINDOW_PDE ? (MM_SYSTEM_PTE_BASE >> 22) : i + 1) {
             ULONG *pte = (ULONG *)(0xC0000000 + (i << PAGE_SHIFT)) + index;
-            if ((pd[i] & PTE_PRESENT) && (*pte & PTE_PRESENT) && frame(*pte))
+            if ((pd[i] & PTE_PRESENT) && (*pte & PTE_PRESENT) && FrameMatches(*pte, pfn))
                 return pte;
         }
-        return nullptr;
+        return NULL;
     }
 }
 
@@ -473,21 +471,21 @@ bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG ali
     }
     if (found) {
         for (ULONG i = 0; i < count; i++) {
-            ULONG pfn = start + i;
+            ULONG pfn = (ULONG)start + i;
             if (!(PteArray[pfn] & MM_PFN_BUSY)) {
                 UnlinkFreePage(pfn);
                 PteArray[pfn] = MM_PFN_BUSY | 2; // held (locked) until mapped below
             }
         }
         for (ULONG i = 0; i < count && found; i++) {
-            ULONG pfn = start + i;
+            ULONG pfn = (ULONG)start + i;
             if (PteArray[pfn] != (MM_PFN_BUSY | 2))
                 found = RelocatePage(pfn);
         }
         if (found && (pteBits & (PTE_PCD | PTE_PWT)))
             FlushCaches(); // the run (and pages just moved out of it) leaves the caches before its new memory type
         for (ULONG i = 0; i < count; i++) {
-            ULONG pfn = start + i;
+            ULONG pfn = (ULONG)start + i;
             if (found) {
                 PteArray[pfn] = (pfn << PAGE_SHIFT) | pteBits | (i == count - 1 ? PTE_END_OF_ALLOCATION : 0);
                 AllocatedPagesByUsage[MmContiguousUsage]++;
@@ -496,7 +494,7 @@ bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG ali
             }
             InvalidatePage(MM_SYSTEM_PHYSICAL_MAP | (pfn << PAGE_SHIFT));
         }
-        *firstPfn = start;
+        *firstPfn = (ULONG)start;
     }
     KfLowerIrql(old);
     return found;
@@ -507,13 +505,18 @@ bool AllocateContiguousPages(ULONG count, ULONG lowPfn, ULONG highPfn, ULONG ali
 // bit 1 when the run is one PTE long; otherwise the second PTE holds the length << 2. Page tables are added at the end of the committed part as needed and
 // never freed.
 
-constexpr ULONG MM_PTE_LIST_END = 0xFFFFFFFC;
+#define MM_PTE_LIST_END ((ULONG)0xFFFFFFFC)
 volatile ULONG PteDoubleFrees; // diagnostics: releases that overlapped free system PTEs (refused)
 volatile ULONG PteListDamaged; // diagnostics: the system PTE free list failed its checks
-// Filled in at build time, from constants only: the kernel never runs static constructors (tools/check_kernel_layout.py refuses them), and with a function
-// call here LLVM 21's -Og build (DEBUG=1) made one of it, so the range stayed empty and the first pool page failed (bug check 0x5E).
-MMPTERANGE SystemPteRange = {MM_PTE_LIST_END, (ULONG *)PteAddressOf(MM_SYSTEM_PTE_BASE), (ULONG *)PteAddressOf(MM_SYSTEM_PTE_BASE),
-                             (ULONG *)PteAddressOf(MM_SYSTEM_PTE_END), &AvailablePages, AllocatePage};
+// Filled in at build time, from constants only: the kernel never runs static constructors (tools/check_kernel_layout.py refuses them).
+MMPTERANGE SystemPteRange = {
+    MM_PTE_LIST_END,
+    (ULONG *)PTE_ADDRESS_OF(MM_SYSTEM_PTE_BASE),
+    (ULONG *)PTE_ADDRESS_OF(MM_SYSTEM_PTE_BASE),
+    (ULONG *)PTE_ADDRESS_OF(MM_SYSTEM_PTE_END),
+    &AvailablePages,
+    AllocatePage,
+};
 
 static inline ULONG RunLength(ULONG *run) {
     return (run[0] & 2) ? 1 : run[1] >> 2;
@@ -533,10 +536,10 @@ static inline void SetLink(ULONG *link, ULONG *to) {
     *link = (ULONG)to | (*link & 3);
 }
 
-static void InsertPteRun(ULONG *start, ULONG count, PVOID caller = nullptr, PVOID caller2 = nullptr) {
+static void InsertPteRun(ULONG *start, ULONG count, PVOID caller, PVOID caller2) {
     // Find the neighbours first: a range that overlaps a free run is being freed twice. Inserting it would make the list overlap itself (a search that loops,
     // or slots handed out twice and their live PTEs zeroed): refuse it.
-    ULONG *link = &SystemPteRange.Head, *prev = nullptr;
+    ULONG *link = &SystemPteRange.Head, *prev = NULL;
     while ((*link & ~3u) != MM_PTE_LIST_END && RunNext(*link) < start) {
         prev = RunNext(*link);
         link = prev;
@@ -570,27 +573,27 @@ static void PteListDamage(ULONG *link, ULONG *cand, ULONG *last) {
     PteListDamaged = n + 1;
     if (n >= 4)
         return;
-    [[maybe_unused]] ULONG linkPa = MmGetPhysicalAddress(link);
+    __attribute__((unused)) ULONG linkPa = MmGetPhysicalAddress(link);
     XK_SERIAL("*** mm: system PTE list damaged: link at %p (pa %08lx) = %08lx -> run %p; previous run %p (len %lu)\n", link, linkPa, *link, cand, last,
               last ? RunLength(last) : 0);
-    [[maybe_unused]] auto w = (const ULONG *)((ULONG)link & ~0x1Fu);
+    __attribute__((unused)) const ULONG *w = (const ULONG *)((ULONG)link & ~0x1Fu);
     XK_SERIAL("    around it: %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
 }
 
 PVOID ReserveSystemPtes(ULONG count) {
     KIRQL old = KeRaiseIrqlToDpcLevel();
-    MMPTERANGE &r = SystemPteRange;
+    MMPTERANGE *r = &SystemPteRange;
     for (;;) {
-        ULONG *link = &r.Head, *last = nullptr;
+        ULONG *link = &r->Head, *last = NULL;
         while ((*link & ~3u) != MM_PTE_LIST_END) { // first fit, lowest address first
             // A damaged list (a stray write into these page tables) must not be followed: each run lies inside the committed PTEs, after the previous one, with
             // a sane length.
             ULONG *cand = RunNext(*link);
-            if (cand < r.FirstCommittedPte || cand >= r.LastCommittedPte || (last && cand <= last) || RunLength(cand) == 0 ||
-                cand + RunLength(cand) > r.LastCommittedPte) {
+            if (cand < r->FirstCommittedPte || cand >= r->LastCommittedPte || (last && cand <= last) || RunLength(cand) == 0 ||
+                cand + RunLength(cand) > r->LastCommittedPte) {
                 PteListDamage(link, cand, last);
                 KfLowerIrql(old);
-                return nullptr;
+                return NULL;
             }
             ULONG *run = RunNext(*link), length = RunLength(run), next = run[0] & ~3u;
             if (length >= count) {
@@ -609,22 +612,22 @@ PVOID ReserveSystemPtes(ULONG count) {
         }
         // Commit page tables at the end; a free run ending there counts towards the request.
         ULONG needed = count;
-        if (last && last + RunLength(last) == r.LastCommittedPte)
+        if (last && last + RunLength(last) == r->LastCommittedPte)
             needed -= RunLength(last);
         ULONG ptes = (needed + 0x3FF) & ~0x3FFu, tables = ptes >> 10;
-        if ((ULONG)(r.LastPte - r.LastCommittedPte) < ptes || tables > *r.AvailablePages) {
+        if ((ULONG)(r->LastPte - r->LastCommittedPte) < ptes || tables > *r->AvailablePages) {
             KfLowerIrql(old);
-            return nullptr;
+            return NULL;
         }
-        ULONG *first = r.LastCommittedPte;
+        ULONG *first = r->LastCommittedPte;
         for (ULONG i = 0; i < tables; i++) {
-            ULONG *pde = (ULONG *)(((ULONG)r.LastCommittedPte >> 10 & 0x3FFFFC) + 0xC0000000);
-            ULONG pfn = r.AllocatePageTable(MmSystemPageTableUsage, pde, true);
+            ULONG *pde = (ULONG *)((((ULONG)r->LastCommittedPte >> 10) & 0x3FFFFC) + 0xC0000000);
+            ULONG pfn = r->AllocatePageTable(MmSystemPageTableUsage, pde, true);
             *pde = (pfn << PAGE_SHIFT) | PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
-            InvalidatePage((ULONG)r.LastCommittedPte);
-            r.LastCommittedPte += 0x400;
+            InvalidatePage((ULONG)r->LastCommittedPte);
+            r->LastCommittedPte += 0x400;
         }
-        InsertPteRun(first, ptes);
+        InsertPteRun(first, ptes, NULL, NULL);
     }
 }
 
@@ -634,8 +637,8 @@ void ReleaseSystemPtes(PVOID va, ULONG count) {
     for (ULONG i = 0; i < count; i++)
         InvalidatePage((ULONG)va + (i << PAGE_SHIFT));
     // The caller's caller through the frame-pointer chain (kernel built with frame pointers).
-    auto frame = (ULONG *)__builtin_frame_address(0);
-    PVOID caller2 = frame && frame[0] >= 0x80000000 ? (PVOID)((ULONG *)frame[0])[1] : nullptr;
+    ULONG *frame = (ULONG *)__builtin_frame_address(0);
+    PVOID caller2 = frame && frame[0] >= 0x80000000 ? (PVOID)((ULONG *)frame[0])[1] : NULL;
     InsertPteRun(first, count, __builtin_return_address(0), caller2);
     KfLowerIrql(old);
 }
@@ -648,7 +651,7 @@ volatile ULONG GpuSizeBefore, GpuSizeAfter; // diagnostics: PFB 0x10020C before 
 // unclear (used as 64 MB).
 XK_PERSIST volatile ULONG RamProbe;
 
-static inline void ReloadCr3() {
+static inline void ReloadCr3(void) {
     ULONG cr3;
     __asm__ volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=r"(cr3)::"memory");
 }
@@ -658,7 +661,7 @@ static inline void ReloadCr3() {
 
 // How much RAM answers (cold boot, before the page directory switch: the 2BL's large pages map 0-256 MB at 0 and at 0x80000000): a marker written at 64 MB + x
 // either appears at x (only 64 MB, the address wraps) or not.
-static void ProbeRamSize() {
+static void ProbeRamSize(void) {
     // The boot code's memory test left the size in the host bridge's top of memory (0:0:0 0x84). 64 MB is taken as it is, as the retail kernel takes the size
     // from there: on a 64 MB console the marker below would leave the RAM (nothing wraps on a 1.6, the write goes out on the LPC bus to the modchip). Only a
     // 128 MB setting is checked, since an older 2BL could leave it on a 64 MB console.
@@ -668,7 +671,8 @@ static void ProbeRamSize() {
         return;
     }
     // Through the 2BL's 0x80000000 large pages (the same RAM as its identity mapping at 0).
-    auto low = (volatile ULONG *)0x80000FF0, high = (volatile ULONG *)(0x84000000 + 0x0FF0);
+    volatile ULONG *low = (volatile ULONG *)0x80000FF0;
+    volatile ULONG *high = (volatile ULONG *)(0x84000000 + 0x0FF0);
     ULONG saved = *low;
     *low = 0x13579BDF;
     *high = 0x2468ACE0;
@@ -681,9 +685,9 @@ static void ProbeRamSize() {
 // The 2BL's MTRRs make only the low 64 MB write-back (variable range 0: base 0, mask 0xFC000800, as the reference 2BL leaves it), so with 128 MB the upper half
 // would be uncached. Range 0 is widened to 128 MB at a cold boot with Intel's procedure: caches off and flushed, the MTRRs off while the mask is written, then
 // a TLB flush. A 2BL that already covers 128 MB (or sets the MTRRs some other way) is left as it is.
-static void CacheUpperMemory() {
-    constexpr ULONG MTRR_PHYSICAL_MASK_0 = 0x201, MTRR_DEFAULT_TYPE = 0x2FF, MTRR_ENABLE = 0x800, CR0_CD = 0x40000000;
-    constexpr ULONGLONG MASK_64_MB = 0xFFC000800ULL, MASK_128_MB = 0xFF8000800ULL;
+static void CacheUpperMemory(void) {
+    const ULONG MTRR_PHYSICAL_MASK_0 = 0x201, MTRR_DEFAULT_TYPE = 0x2FF, MTRR_ENABLE = 0x800, CR0_CD = 0x40000000;
+    const ULONGLONG MASK_64_MB = 0xFFC000800ULL, MASK_128_MB = 0xFF8000800ULL;
     if (rdmsr(MTRR_PHYSICAL_MASK_0) != MASK_64_MB)
         return;
     ULONG flags = save_flags_cli();
@@ -694,20 +698,20 @@ static void CacheUpperMemory() {
     wrmsr(MTRR_DEFAULT_TYPE, defaultType & ~(ULONGLONG)MTRR_ENABLE);
     wrmsr(MTRR_PHYSICAL_MASK_0, MASK_128_MB);
     __asm__ volatile("wbinvd" ::: "memory");
-    ReloadCr3(); // cli-bounded: single CR3 reload leaf
+    ReloadCr3(); /* cli-bounded: single CR3 reload leaf */
     wrmsr(MTRR_DEFAULT_TYPE, defaultType);
     __asm__ volatile("mov %0, %%cr0" ::"r"(cr0) : "memory");
     restore_flags(flags);
 }
 
 // Cold boot: the RAM size, and the GPU, host bridge and caches set up for it. Not inlined: it stays boot-only code.
-[[gnu::noinline]] static void SetUpRam() {
+static __attribute__((noinline)) void SetUpRam(void) {
     ProbeRamSize();
     // The GPU places its instance memory (channel contexts, hash table) at the top of the memory it believes it has (PFB 0x10020C); at 128 MB that is memory a
     // 64 MB console does not have, so a title's FIFO never starts. Our 2BL sizes the DRAM as the retail X-codes do (spec/stock/22 §6.3); on a retail 64 MB
     // console of four 128 Mbit chips that ends with 0x100200 0x03070003 and 0x100204 0x11448000 (bit 8 clear). Only an older 2BL that left 0x03070103 with
     // 0x11448000 on a 64 MB console needs this fallback: PFB 0x100200 bit 8 clear, as the retail probe and Cromwell leave it.
-    auto pfb = (volatile ULONG *)0xFD100200;
+    volatile ULONG *pfb = (volatile ULONG *)0xFD100200;
     GpuSizeBefore = pfb[3];
     if (RamProbe != 2 && pfb[1] != 0x11338000 && (pfb[0] & 0x100))
         pfb[0] = pfb[0] & ~0x100u;
@@ -730,7 +734,7 @@ static bool IsTraceRingPage(ULONG pfn) {
     return pfn >= (XK_TRACE_HIGH_PHYSICAL >> PAGE_SHIFT) && pfn < ((XK_TRACE_HIGH_PHYSICAL + XK_TRACE_HIGH_BYTES + PAGE_SIZE - 1) >> PAGE_SHIFT);
 }
 #else
-static bool IsTraceRingPage(ULONG) {
+static bool IsTraceRingPage(ULONG pfn) {
     return false; // the ring is ordinary contiguous memory in other builds
 }
 #endif
@@ -754,7 +758,7 @@ bool IsKernelOwnedPage(ULONG pfn) {
 }
 
 // Lets the running title use the upper 64 MB (spec/stock/09 §10).
-void AllowUpperMemory() {
+void AllowUpperMemory(void) {
     KIRQL old = KeRaiseIrqlToDpcLevel();
     if (!UpperMemoryAllowed) {
         UpperMemoryAllowed = true;
@@ -767,8 +771,14 @@ void AllowUpperContiguousMemory(bool Allowed) {
     UpperContiguousAllowed = Allowed;
 }
 
-ULONG HighestContiguousPfn() {
+ULONG HighestContiguousPfn(void) {
     return ContiguousHighestPfn(UpperMemoryAllowed && UpperContiguousAllowed, HighestPhysicalPage);
+}
+
+static bool IsAllocatablePage(ULONG pfn, ULONG imageEndPfn, ULONG pageTablesEndPfn) {
+    bool low = (pfn >= 1 && pfn < MM_LOW_RESERVED_PFN) || (pfn >= imageEndPfn && pfn <= MM_HIGHEST_CONTIGUOUS_PFN);
+    bool upper = pfn >= pageTablesEndPfn && !IsTraceRingPage(pfn);
+    return (low || upper || BootPageFreed(pfn) || XkfPageFreed(pfn)) && !IsNetbootTitlePage(pfn);
 }
 
 void InitMemoryManager(bool QuickReboot) {
@@ -779,7 +789,7 @@ void InitMemoryManager(bool QuickReboot) {
     HighestPhysicalPage = (RamProbe == 2 ? MM_MAX_PAGES : MM_LOW_PAGES) - 1;
     ULONG pageTablesEndPfn = MM_PAGE_TABLES_FIRST_PFN + ((HighestPhysicalPage + 1) >> 10);
     // Kernel image extent from our own PE header; .text (first section) becomes read-only.
-    auto image = (UCHAR *)0x80010000;
+    UCHAR *image = (UCHAR *)0x80010000;
     ULONG lfanew = *(ULONG *)(image + 0x3C);
     ULONG sizeOfImage = *(ULONG *)(image + lfanew + 24 + 56);
     USHORT optSize = *(USHORT *)(image + lfanew + 20);
@@ -789,7 +799,8 @@ void InitMemoryManager(bool QuickReboot) {
     ULONG textEndPfn = (0x10000 + (textEnd & ~(PAGE_SIZE - 1))) >> PAGE_SHIFT;
     // The boot-only pages (FreeBootPages): cover ONLY discardable sections (.xka/.xkb), never conditional .xkf_* sections that follow them.
     ULONG discardVa = sizeOfImage, discardEnd = 0, lastSecEnd = 0;
-    for (USHORT i = 0, n = *(USHORT *)(image + lfanew + 6); i < n; i++) {
+    USHORT numSections = *(USHORT *)(image + lfanew + 6);
+    for (USHORT i = 0; i < numSections; i++) {
         UCHAR *h = sections + 40 * i;
         ULONG va = *(ULONG *)(h + 12), end = va + *(ULONG *)(h + 8);
         if (end > lastSecEnd)
@@ -805,7 +816,7 @@ void InitMemoryManager(bool QuickReboot) {
 #if !H720_BESPOKE
     // Titles read the kernel image up to a fixed address: XBMC4Gamers searches 0x80010000-0x8003AF90 byte by byte for an instruction of the stock kernel, so a
     // freed page below its end is an access violation in the title (spec/oxos_internal/18 §3).
-    constexpr ULONG MI_TITLE_SCAN_END_PFN = 0x3B;
+    const ULONG MI_TITLE_SCAN_END_PFN = 0x3B;
     if (BootFirstPfn < MI_TITLE_SCAN_END_PFN)
         BootFirstPfn = MI_TITLE_SCAN_END_PFN;
 #endif
@@ -827,11 +838,6 @@ void InitMemoryManager(bool QuickReboot) {
     //    the GPU memory, and with 128 MB those above the page tables (but the second GPU instance memory) are allocatable; a quick reboot re-adopts persisted
     //    allocations (PTE bit 10) there.
     const ULONG rw = PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
-    auto allocatable = [&](ULONG pfn) {
-        bool low = (pfn >= 1 && pfn < MM_LOW_RESERVED_PFN) || (pfn >= imageEndPfn && pfn <= MM_HIGHEST_CONTIGUOUS_PFN);
-        bool upper = pfn >= pageTablesEndPfn && !IsTraceRingPage(pfn);
-        return (low || upper || BootPageFreed(pfn) || XkfPageFreed(pfn)) && !titles::IsNetbootTitlePage(pfn);
-    };
     //    On a quick reboot this array is also the live page table for 0x80000000 (the kernel re-enters on its own page directory), so each entry is written
     //    once with its final value: clearing the kernel's own entries first, even briefly, unmaps the code and stack running this loop as soon as a cached
     //    translation is evicted.
@@ -843,9 +849,9 @@ void InitMemoryManager(bool QuickReboot) {
             pte = (pfn << PAGE_SHIFT) | rw | PTE_PERSIST;
         } else if (IsGpuInstancePage(pfn)) {
             pte = (pfn << PAGE_SHIFT) | rw | PTE_PWT | PTE_PCD;
-        } else if (!allocatable(pfn)) {
+        } else if (!IsAllocatablePage(pfn, imageEndPfn, pageTablesEndPfn)) {
             // Held (contiguous usage): a netbooted title's files and the splash copy until used, the tracer's ring.
-            if (titles::IsNetbootTitlePage(pfn) || IsTraceRingPage(pfn))
+            if (IsNetbootTitlePage(pfn) || IsTraceRingPage(pfn))
                 pte = (pfn << PAGE_SHIFT) | rw;
             if (pfn < imageEndPfn) // the kernel image (.text read-only) and the reserved low pages
                 pte = ((pfn << PAGE_SHIFT) | rw | PTE_PERSIST) & ((pfn >= 0x10 && pfn < textEndPfn) ? ~PTE_WRITE : ~0u);
@@ -861,8 +867,10 @@ void InitMemoryManager(bool QuickReboot) {
     // 2. Free lists: every allocatable page, ascending, at the tails (the reference's order). The mapped pages count as contiguous memory. Each title starts
     //    without the upper 64 MB (AllowUpperMemory).
     for (ULONG c = 0; c < MM_COLORS; c++) {
-        RetailPfnRegion.FreePagesByColor[c] = {MM_PACKED_NULL, MM_PACKED_NULL};
-        UpperPfnRegion.FreePagesByColor[c] = {MM_PACKED_NULL, MM_PACKED_NULL};
+        RetailPfnRegion.FreePagesByColor[c].PackedPfnFlink = MM_PACKED_NULL;
+        RetailPfnRegion.FreePagesByColor[c].PackedPfnBlink = MM_PACKED_NULL;
+        UpperPfnRegion.FreePagesByColor[c].PackedPfnFlink = MM_PACKED_NULL;
+        UpperPfnRegion.FreePagesByColor[c].PackedPfnBlink = MM_PACKED_NULL;
     }
     RetailPfnRegion.AvailablePages = UpperPfnRegion.AvailablePages = AvailablePages = 0;
     UpperMemoryAllowed = false;
@@ -905,5 +913,3 @@ void InitMemoryManager(bool QuickReboot) {
     InitPool();
     InitializeVirtualMemory();
 }
-
-} // namespace xk::memory

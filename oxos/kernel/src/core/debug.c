@@ -1,29 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Debugger services without a kernel debugger (spec/stock/13): DbgPrint and a title's OutputDebugString go to the kernel's debug log
-// (diagnostics/serial_log.cpp: the serial port and its in-memory copy in SERIAL=1 builds; nothing in a release kernel, as the stock kernel without a debugger).
+// (diagnostics/serial_log.c: the serial port and its in-memory copy in SERIAL=1 builds; nothing in a release kernel, as the stock kernel without a debugger).
 #include <core/core.h>
 #include <diagnostics/diagnostics.h>
 
-namespace xk::core {
-
 // Exported: there is no kernel debugger (titles and the XDK check these).
-XBAPI BOOLEAN KdDebuggerEnabled, KdDebuggerNotPresent;
 XBAPI BOOLEAN KdDebuggerEnabled = FALSE;
 XBAPI BOOLEAN KdDebuggerNotPresent = TRUE;
 
 #if H720_BESPOKE && !H720_WATCHDOG
-void PrintDebugString(const char *, ULONG) {}
+void PrintDebugString(const char *Text, ULONG Length) {}
 
-XBAPI ULONG __cdecl DbgPrint(const char *, ...) {
+XBAPI ULONG __cdecl DbgPrint(const char *Format, ...) {
     return STATUS_SUCCESS;
 }
 
-XBAPI ULONG NTAPI DbgPrompt(const char *, char *Response, ULONG MaximumResponseLength) {
+XBAPI ULONG NTAPI DbgPrompt(const char *Prompt, char *Response, ULONG MaximumResponseLength) {
     if (MaximumResponseLength)
         Response[0] = 0;
     return 0;
 }
 
-XBAPI void NTAPI DbgBreakPoint() {
+XBAPI void NTAPI DbgBreakPoint(void) {
     if (KdDebuggerEnabled)
         __asm__ volatile("int3");
 }
@@ -33,24 +31,24 @@ XBAPI void NTAPI DbgBreakPointWithStatus(ULONG Status) {
         __asm__ volatile("int3" ::"a"(Status));
 }
 
-XBAPI void NTAPI RtlAssert(PVOID, PVOID, ULONG, const char *) {
+XBAPI void NTAPI RtlAssert(PVOID FailedAssertion, PVOID FileName, ULONG LineNumber, const char *Message) {
     DbgBreakPoint();
 }
 
-XBAPI void NTAPI RtlRip(const char *, const char *, const char *) {
+XBAPI void NTAPI RtlRip(const char *ApiName, const char *Expression, const char *Message) {
     DbgBreakPoint();
 }
 #else
 // Debug service 1 (int 0x2D, print): the counted string a title's OutputDebugString / DbgPrint passes (spec/stock/14); copied as it is ("%.*s": no formatting,
 // no closing NUL needed).
 void PrintDebugString(const char *Text, ULONG Length) {
-    diagnostics::LogLine("%.*s", (int)Length, Text);
+    LogLine("%.*s", (int)Length, Text);
 }
 
 XBAPI ULONG __cdecl DbgPrint(const char *Format, ...) {
     __builtin_va_list args;
     __builtin_va_start(args, Format);
-    diagnostics::LogLineArgs(Format, args);
+    LogLineArgs(Format, args);
     __builtin_va_end(args);
     return STATUS_SUCCESS;
 }
@@ -62,7 +60,7 @@ XBAPI ULONG NTAPI DbgPrompt(const char *Prompt, char *Response, ULONG MaximumRes
     return 0; // nothing typed: there is no debugger
 }
 
-XBAPI void NTAPI DbgBreakPoint() {
+XBAPI void NTAPI DbgBreakPoint(void) {
     if (KdDebuggerEnabled)
         __asm__ volatile("int3");
 }
@@ -84,5 +82,3 @@ XBAPI void NTAPI RtlRip(const char *ApiName, const char *Expression, const char 
     DbgBreakPoint();
 }
 #endif
-
-} // namespace xk::core

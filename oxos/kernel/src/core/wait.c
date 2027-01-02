@@ -1,15 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Waits and synchronization objects (spec/stock/07 "Waits", spec/stock/08; NT semantics with the Xbox's in-kernel delivery of user APCs).
 #include <core/core.h>
 #include <core/scheduler.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
 
-namespace xk::core {
-
 #define Prcb (KiPcr.PrcbData)
 
-constexpr ULONG THREAD_WAIT_OBJECTS = 3, MAXIMUM_WAIT_OBJECTS = 64;
-constexpr ULONG STATUS_MUTANT_LIMIT_EXCEEDED = 0xC0000191, STATUS_SEMAPHORE_LIMIT_EXCEEDED = 0xC0000047, STATUS_MUTANT_NOT_OWNED = 0xC0000046;
+#define THREAD_WAIT_OBJECTS 3U
+#define MAXIMUM_WAIT_OBJECTS 64U
+#define STATUS_MUTANT_LIMIT_EXCEEDED ((ULONG)0xC0000191)
+#define STATUS_SEMAPHORE_LIMIT_EXCEEDED ((ULONG)0xC0000047)
+#define STATUS_MUTANT_NOT_OWNED ((ULONG)0xC0000046)
 
 static bool IsSignaledFor(DISPATCHER_HEADER *o, PKTHREAD t) {
     if (o->Type == MutantObject)
@@ -28,7 +30,7 @@ static void WaitSatisfy(DISPATCHER_HEADER *o, PKTHREAD t) {
         o->SignalState--;
         break;
     case MutantObject: {
-        auto m = (PKMUTANT)o;
+        PKMUTANT m = (PKMUTANT)o;
         if (o->SignalState == (LONG)0x80000000)
             KeBugCheckEx(0x1E, STATUS_MUTANT_LIMIT_EXCEEDED, (ULONG)o, 0, 0);
         if (--o->SignalState == 0) {
@@ -98,7 +100,7 @@ static bool WaitAllSatisfiable(PKWAIT_BLOCK first) {
 void WaitTest(DISPATCHER_HEADER *Object, LONG Increment) {
     PLIST_ENTRY e = Object->WaitListHead.Flink;
     while (Object->SignalState > 0 && e != &Object->WaitListHead) {
-        auto wb = CONTAINING_RECORD(e, KWAIT_BLOCK, WaitListEntry);
+        PKWAIT_BLOCK wb = CONTAINING_RECORD(e, KWAIT_BLOCK, WaitListEntry);
         PKTHREAD t = wb->Thread;
         e = e->Flink;
         if (wb->WaitType == WaitAny) {
@@ -120,28 +122,33 @@ void WaitTest(DISPATCHER_HEADER *Object, LONG Increment) {
 
 // Timeouts are tracked as an interrupt-time deadline so a wait interrupted by a kernel APC resumes with the remaining time (absolute system times are passed
 // through unchanged).
-struct KiTimeout {
+typedef struct _KiTimeout {
     bool present, absolute;
     LONGLONG value; // relative: deadline in interrupt time; absolute: system time
     LARGE_INTEGER current;
+} KiTimeout;
 
-    explicit KiTimeout(PLARGE_INTEGER t) : present(t != nullptr), absolute(false), value(0) {
-        if (!t)
-            return;
-        absolute = t->QuadPart > 0;
-        value = absolute ? t->QuadPart : (LONGLONG)KeQueryInterruptTime() - t->QuadPart;
+static void KiTimeoutInit(KiTimeout *self, PLARGE_INTEGER t) {
+    self->present = (t != NULL);
+    self->absolute = false;
+    self->value = 0;
+    self->current.QuadPart = 0;
+    if (!t)
+        return;
+    self->absolute = t->QuadPart > 0;
+    self->value = self->absolute ? t->QuadPart : (LONGLONG)KeQueryInterruptTime() - t->QuadPart;
+}
+
+// Remaining timeout in KeSetTimer form; quadpart 0 means "already expired / poll".
+static PLARGE_INTEGER KiTimeoutRemaining(KiTimeout *self) {
+    if (self->absolute) {
+        self->current.QuadPart = self->value;
+    } else {
+        LONGLONG left = self->value - (LONGLONG)KeQueryInterruptTime();
+        self->current.QuadPart = left > 0 ? -left : 0;
     }
-    // Remaining timeout in KeSetTimer form; quadpart 0 means "already expired / poll".
-    PLARGE_INTEGER Remaining() {
-        if (absolute) {
-            current.QuadPart = value;
-        } else {
-            LONGLONG left = value - (LONGLONG)KeQueryInterruptTime();
-            current.QuadPart = left > 0 ? -left : 0;
-        }
-        return &current;
-    }
-};
+    return &self->current;
+}
 
 // Raise to DISPATCH (unless the caller holds it via Wait=TRUE) and let pending kernel APCs run first.
 static void BeginWait(PKTHREAD t) {
@@ -204,7 +211,7 @@ static NTSTATUS BlockThread(PKTHREAD t, KWAIT_REASON reason, KPROCESSOR_MODE mod
 }
 
 // Leave the wait: unlock at WaitIrql, run user APCs if that is why we woke.
-static NTSTATUS FinishWait(PKTHREAD t, NTSTATUS status, bool unlocked = false) {
+static NTSTATUS FinishWait(PKTHREAD t, NTSTATUS status, bool unlocked) {
     if (!unlocked)
         KiUnlockDispatcherDatabase(t->WaitIrql);
     if (status == STATUS_USER_APC)
@@ -216,19 +223,21 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
     if (KiPcr.Irql == PASSIVE_LEVEL)
         WdCheckPassiveIf(0x12u);
     PKTHREAD t = Prcb.CurrentThread;
-    auto o = (DISPATCHER_HEADER *)Object;
-    KiTimeout timeout(Timeout);
+    DISPATCHER_HEADER *o = (DISPATCHER_HEADER *)Object;
+    KiTimeout timeout;
+    KiTimeoutInit(&timeout, Timeout);
     for (;;) {
         BeginWait(t);
         if (IsSignaledFor(o, t)) {
             WaitSatisfy(o, t);
-            return FinishWait(t, t->WaitStatus);
+            return FinishWait(t, t->WaitStatus, false);
         }
-        if (NTSTATUS s = CheckAlertable(t, WaitMode, Alertable))
-            return FinishWait(t, s);
-        PLARGE_INTEGER remaining = timeout.present ? timeout.Remaining() : nullptr;
+        NTSTATUS s = CheckAlertable(t, WaitMode, Alertable);
+        if (s)
+            return FinishWait(t, s, false);
+        PLARGE_INTEGER remaining = timeout.present ? KiTimeoutRemaining(&timeout) : NULL;
         if (remaining && remaining->QuadPart == 0)
-            return FinishWait(t, STATUS_TIMEOUT);
+            return FinishWait(t, STATUS_TIMEOUT, false);
         // The boot thread is the idle thread until start-up ends and may not block (SwapThread): it polls instead. Every other thread has a higher priority, so
         // the one holding the object (the splash thread's SMBus or EEPROM lock during the drive set-up) runs meanwhile, once the IRQL is down.
         if (t == Prcb.IdleThread && t->WaitIrql < DISPATCH_LEVEL) {
@@ -245,7 +254,7 @@ XBAPI NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason
         wb.NextWaitBlock = &wb;
         t->WaitBlockList = &wb;
         if (remaining && !ArmWaitTimer(t, remaining, &wb))
-            return FinishWait(t, STATUS_TIMEOUT);
+            return FinishWait(t, STATUS_TIMEOUT, false);
         InsertTailList(&o->WaitListHead, &wb.WaitListEntry);
         NTSTATUS status = BlockThread(t, WaitReason, WaitMode, Alertable);
         KfLowerIrql(t->WaitIrql);
@@ -268,15 +277,16 @@ XBAPI NTSTATUS NTAPI KeWaitForMultipleObjects(ULONG Count, PVOID Object[], WAIT_
     }
 
     PKTHREAD t = Prcb.CurrentThread;
-    KiTimeout timeout(Timeout);
+    KiTimeout timeout;
+    KiTimeoutInit(&timeout, Timeout);
     for (;;) {
         BeginWait(t);
         if (WaitType == WaitAny) {
             for (ULONG i = 0; i < Count; i++) {
-                auto o = (DISPATCHER_HEADER *)Object[i];
+                DISPATCHER_HEADER *o = (DISPATCHER_HEADER *)Object[i];
                 if (IsSignaledFor(o, t)) {
                     WaitSatisfy(o, t);
-                    return FinishWait(t, t->WaitStatus | (NTSTATUS)i);
+                    return FinishWait(t, t->WaitStatus | (NTSTATUS)i, false);
                 }
             }
         } else {
@@ -286,14 +296,15 @@ XBAPI NTSTATUS NTAPI KeWaitForMultipleObjects(ULONG Count, PVOID Object[], WAIT_
             if (all) {
                 for (ULONG i = 0; i < Count; i++)
                     WaitSatisfy((DISPATCHER_HEADER *)Object[i], t);
-                return FinishWait(t, t->WaitStatus);
+                return FinishWait(t, t->WaitStatus, false);
             }
         }
-        if (NTSTATUS s = CheckAlertable(t, WaitMode, Alertable))
-            return FinishWait(t, s);
-        PLARGE_INTEGER remaining = timeout.present ? timeout.Remaining() : nullptr;
+        NTSTATUS s = CheckAlertable(t, WaitMode, Alertable);
+        if (s)
+            return FinishWait(t, s, false);
+        PLARGE_INTEGER remaining = timeout.present ? KiTimeoutRemaining(&timeout) : NULL;
         if (remaining && remaining->QuadPart == 0)
-            return FinishWait(t, STATUS_TIMEOUT);
+            return FinishWait(t, STATUS_TIMEOUT, false);
 
         for (ULONG i = 0; i < Count; i++) {
             PKWAIT_BLOCK wb = &WaitBlockArray[i];
@@ -305,7 +316,7 @@ XBAPI NTSTATUS NTAPI KeWaitForMultipleObjects(ULONG Count, PVOID Object[], WAIT_
         }
         t->WaitBlockList = WaitBlockArray;
         if (remaining && !ArmWaitTimer(t, remaining, &WaitBlockArray[Count - 1]))
-            return FinishWait(t, STATUS_TIMEOUT);
+            return FinishWait(t, STATUS_TIMEOUT, false);
         for (ULONG i = 0; i < Count; i++)
             InsertTailList(&((DISPATCHER_HEADER *)Object[i])->WaitListHead, &WaitBlockArray[i].WaitListEntry);
         NTSTATUS status = BlockThread(t, WaitReason, WaitMode, Alertable);
@@ -318,14 +329,16 @@ XBAPI NTSTATUS NTAPI KeWaitForMultipleObjects(ULONG Count, PVOID Object[], WAIT_
 XBAPI NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval) {
     WdCheckPassiveIf(0x14u);
     PKTHREAD t = Prcb.CurrentThread;
-    KiTimeout timeout(Interval);
+    KiTimeout timeout;
+    KiTimeoutInit(&timeout, Interval);
     for (;;) {
         BeginWait(t);
-        if (NTSTATUS s = CheckAlertable(t, WaitMode, Alertable))
-            return FinishWait(t, s);
+        NTSTATUS s = CheckAlertable(t, WaitMode, Alertable);
+        if (s)
+            return FinishWait(t, s, false);
 
         t->Timer.Header.SignalState = 0;
-        if (!InsertTimerRelative(&t->Timer, timeout.Remaining()->QuadPart)) {
+        if (!InsertTimerRelative(&t->Timer, KiTimeoutRemaining(&timeout)->QuadPart)) {
             // Already elapsed: yield to a ready thread of equal or higher priority (spec/stock/07).
             if (t->Priority < 16 && t->Priority != t->BasePriority) {
                 t->PriorityDecrement = 0;
@@ -335,7 +348,7 @@ XBAPI NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Al
                 t->Preempted = FALSE;
                 t->Quantum = t->ApcState.Process->ThreadQuantum;
             }
-            return FinishWait(t, STATUS_SUCCESS);
+            return FinishWait(t, STATUS_SUCCESS, false);
         }
         InsertTailList(&t->Timer.Header.WaitListHead, &t->TimerWaitBlock.WaitListEntry);
         t->TimerWaitBlock.NextWaitBlock = &t->TimerWaitBlock;
@@ -348,7 +361,7 @@ XBAPI NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Al
 }
 
 NTSTATUS WaitForObject(PVOID Object) {
-    return KeWaitForSingleObject(Object, Executive, KernelMode, FALSE, nullptr);
+    return KeWaitForSingleObject(Object, Executive, KernelMode, FALSE, NULL);
 }
 
 void SignalEvent(PKEVENT Event) {
@@ -367,7 +380,8 @@ XBAPI PLIST_ENTRY NTAPI KeRemoveQueue(PKQUEUE Queue, KPROCESSOR_MODE WaitMode, P
     if (KiPcr.Irql == PASSIVE_LEVEL)
         WdCheckPassiveIf(0x15u);
     PKTHREAD t = Prcb.CurrentThread;
-    KiTimeout timeout(Timeout);
+    KiTimeout timeout;
+    KiTimeoutInit(&timeout, Timeout);
     bool first = true;
     for (;;) {
         BeginWait(t);
@@ -375,7 +389,8 @@ XBAPI PLIST_ENTRY NTAPI KeRemoveQueue(PKQUEUE Queue, KPROCESSOR_MODE WaitMode, P
             first = false;
             // Associate the thread with this queue (it occupies a concurrency slot while running).
             if (t->Queue != Queue) {
-                if (PKQUEUE oldQueue = t->Queue) {
+                PKQUEUE oldQueue = t->Queue;
+                if (oldQueue) {
                     RemoveEntryList(&t->QueueListEntry);
                     ActivateWaiterQueue(oldQueue);
                 }
@@ -392,14 +407,15 @@ XBAPI PLIST_ENTRY NTAPI KeRemoveQueue(PKQUEUE Queue, KPROCESSOR_MODE WaitMode, P
             KiUnlockDispatcherDatabase(t->WaitIrql);
             return entry;
         }
-        if (NTSTATUS s = CheckAlertable(t, WaitMode, FALSE)) {
+        NTSTATUS s = CheckAlertable(t, WaitMode, FALSE);
+        if (s) {
             Queue->CurrentCount++;
-            return (PLIST_ENTRY)FinishWait(t, s);
+            return (PLIST_ENTRY)FinishWait(t, s, false);
         }
-        PLARGE_INTEGER remaining = timeout.present ? timeout.Remaining() : nullptr;
+        PLARGE_INTEGER remaining = timeout.present ? KiTimeoutRemaining(&timeout) : NULL;
         if (remaining && remaining->QuadPart == 0) {
             Queue->CurrentCount++;
-            return (PLIST_ENTRY)FinishWait(t, STATUS_TIMEOUT);
+            return (PLIST_ENTRY)FinishWait(t, STATUS_TIMEOUT, false);
         }
         KWAIT_BLOCK wb;
         wb.Thread = t;
@@ -410,7 +426,7 @@ XBAPI PLIST_ENTRY NTAPI KeRemoveQueue(PKQUEUE Queue, KPROCESSOR_MODE WaitMode, P
         t->WaitBlockList = &wb;
         if (remaining && !ArmWaitTimer(t, remaining, &wb)) {
             Queue->CurrentCount++;
-            return (PLIST_ENTRY)FinishWait(t, STATUS_TIMEOUT);
+            return (PLIST_ENTRY)FinishWait(t, STATUS_TIMEOUT, false);
         }
         InsertTailList(&Queue->Header.WaitListHead, &wb.WaitListEntry);
         // UnwaitThread credits CurrentCount when the thread is released.
@@ -471,7 +487,7 @@ XBAPI void NTAPI KeInitializeMutant(PKMUTANT Mutant, BOOLEAN InitialOwner) {
         KfLowerIrql(old);
     } else {
         Mutant->Header.SignalState = 1;
-        Mutant->OwnerThread = nullptr;
+        Mutant->OwnerThread = NULL;
     }
 }
 
@@ -490,12 +506,10 @@ XBAPI LONG NTAPI KeReleaseMutant(PKMUTANT Mutant, LONG Increment, BOOLEAN Abando
     if (Mutant->Header.SignalState == 1) {
         if (previous <= 0)
             RemoveEntryList(&Mutant->MutantListEntry);
-        Mutant->OwnerThread = nullptr;
+        Mutant->OwnerThread = NULL;
         if (!IsListEmpty(&Mutant->Header.WaitListHead))
             WaitTest(&Mutant->Header, Increment);
     }
     FinishSignal(old, Wait);
     return previous;
 }
-
-} // namespace xk::core

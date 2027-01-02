@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Executive pool (spec/stock/09 §5), the reference's allocator (ExAllocatePoolWithTag 0x80012e11, ExFreePool 0x80012fc8, initialisation 0x80012dc2). Requests
 // above 0xFD8 bytes get whole pages; smaller ones get a block with an 8-byte header inside a pool page, sized in 32-byte units (header included), so
 // ExQueryPoolBlockSize is units * 32 - 8.
@@ -15,41 +16,40 @@
 #endif
 #include <runtime/runtime.h>
 
-namespace xk::memory {
-
-namespace {
-struct POOL_HEADER {
+typedef struct _POOL_HEADER {
     UCHAR PreviousSize; // units of the block in front in the same page; 0 at a page start
     UCHAR PoolIndex;    // POOL_IN_USE while handed out
     UCHAR PoolType;     // 1 = in use (or on a lookaside list), 0 = on a free list
     UCHAR BlockSize;    // units, header included
     ULONG PoolTag;
-};
-static_assert(sizeof(POOL_HEADER) == 8);
+} POOL_HEADER;
+XK_SIZE(POOL_HEADER, 8);
 
 // A free block: the header, then its free-list links.
-struct POOL_FREE_BLOCK {
+typedef struct _POOL_FREE_BLOCK {
     POOL_HEADER Header;
     LIST_ENTRY Links;
-};
+} POOL_FREE_BLOCK;
 
 // The reference's 0x18-byte lookaside descriptor (table at 0x80036328, indexed by units). The S-list header is 8-byte aligned, as one must be: the push/pop is
 // a locked cmpxchg8b, and a misaligned one is a split lock when it crosses a cache line (very slow on a console; a modern Linux host throttles the unit tests
 // to a crawl on it).
-struct POOL_LOOKASIDE {
+typedef struct _POOL_LOOKASIDE {
     SLIST_HEADER List;
     USHORT MaximumDepth;
     USHORT Spare;
     ULONG TotalAllocates;
     ULONG AllocateHits;
     ULONG Spare2;
-};
-static_assert(sizeof(POOL_LOOKASIDE) == 0x18 && alignof(POOL_LOOKASIDE) == 8);
+} POOL_LOOKASIDE;
+XK_STATIC_ASSERT(sizeof(POOL_LOOKASIDE) == 0x18 && _Alignof(POOL_LOOKASIDE) == 8, "POOL_LOOKASIDE");
 
-constexpr ULONG POOL_SMALL_LIMIT = 0xFD8, POOL_UNIT = 32, POOL_UNITS_PER_PAGE = PAGE_SIZE / POOL_UNIT;
-constexpr ULONG POOL_LOOKASIDE_UNITS = 8, POOL_LOOKASIDE_DEPTH = 2;
-constexpr UCHAR POOL_IN_USE = 0x80;
-} // namespace
+#define POOL_SMALL_LIMIT 0xFD8U
+#define POOL_UNIT 32U
+#define POOL_UNITS_PER_PAGE (0x1000U / POOL_UNIT)
+#define POOL_LOOKASIDE_UNITS 8U
+#define POOL_LOOKASIDE_DEPTH 2U
+#define POOL_IN_USE ((UCHAR)0x80)
 
 static LIST_ENTRY PoolListHeads[POOL_UNITS_PER_PAGE];          // [i]: free blocks of i + 1 units
 static POOL_LOOKASIDE PoolLookaside[POOL_LOOKASIDE_UNITS + 1]; // [units]: freed small blocks kept for reuse
@@ -73,16 +73,16 @@ static inline PLIST_ENTRY PoolLinksOf(POOL_HEADER *h) {
     return &((POOL_FREE_BLOCK *)h)->Links;
 }
 
-void InitPool() {
+void InitPool(void) {
     PoolAllocateCalls = PoolFreeCalls = 0;
     PoolPages = 0;
     PoolLargePages = 0;
-    for (auto &l : PoolListHeads)
-        InitializeListHead(&l);
-    for (auto &l : PoolLookaside) {
-        l.List = {};
-        l.MaximumDepth = POOL_LOOKASIDE_DEPTH;
-        l.TotalAllocates = l.AllocateHits = 0;
+    for (ULONG i = 0; i < POOL_UNITS_PER_PAGE; i++)
+        InitializeListHead(&PoolListHeads[i]);
+    for (ULONG i = 0; i <= POOL_LOOKASIDE_UNITS; i++) {
+        memset(&PoolLookaside[i].List, 0, sizeof(PoolLookaside[i].List));
+        PoolLookaside[i].MaximumDepth = POOL_LOOKASIDE_DEPTH;
+        PoolLookaside[i].TotalAllocates = PoolLookaside[i].AllocateHits = 0;
     }
 }
 
@@ -104,7 +104,7 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
             PoolLargePages = PoolLargePages + ((NumberOfBytes + PAGE_SIZE - 1) >> PAGE_SHIFT);
 #if H720_PROBE1 && H720_WATCHDOG
         else
-            diagnostics::WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
+            WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
 #endif
         KfLowerIrql(old);
         return p;
@@ -112,10 +112,11 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
 
     ULONG units = (NumberOfBytes + sizeof(POOL_HEADER) + POOL_UNIT - 1) / POOL_UNIT;
     if (units <= POOL_LOOKASIDE_UNITS) {
-        POOL_LOOKASIDE &l = PoolLookaside[units];
-        l.TotalAllocates++;
-        if (auto body = (ULONG *)InterlockedPopEntrySList(&l.List)) {
-            l.AllocateHits++;
+        POOL_LOOKASIDE *l = &PoolLookaside[units];
+        l->TotalAllocates++;
+        ULONG *body = (ULONG *)InterlockedPopEntrySList(&l->List);
+        if (body) {
+            l->AllocateHits++;
             POOL_HEADER *h = (POOL_HEADER *)body - 1;
             h->PoolType = 1;
             h->PoolIndex = POOL_IN_USE;
@@ -131,13 +132,13 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
     PLIST_ENTRY head = &PoolListHeads[units]; // blocks of units + 1 and more
     while (IsListEmpty(head)) {
         if (++head == &PoolListHeads[POOL_UNITS_PER_PAGE]) {
-            auto page = (POOL_HEADER *)AllocatePoolPages(PAGE_SIZE);
+            POOL_HEADER *page = (POOL_HEADER *)AllocatePoolPages(PAGE_SIZE);
             if (!page) {
 #if H720_PROBE1 && H720_WATCHDOG
-                diagnostics::WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
+                WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
 #endif
                 KfLowerIrql(old);
-                return nullptr;
+                return NULL;
             }
             PoolPages = PoolPages + 1;
             page->PreviousSize = 0;
@@ -156,20 +157,20 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
         POOL_HEADER *freeBlock, *after;
         if (found->PreviousSize == 0) {
             // At a page start: the allocation takes the front, the rest follows it.
-            freeBlock = PoolBlockAt(found, units);
+            freeBlock = PoolBlockAt(found, (LONG)units);
             freeBlock->BlockSize = (UCHAR)rest;
             freeBlock->PreviousSize = (UCHAR)units;
             freeBlock->PoolIndex = 0;
-            after = PoolBlockAt(freeBlock, rest);
+            after = PoolBlockAt(freeBlock, (LONG)rest);
             if (!IsPageAligned(after))
                 after->PreviousSize = (UCHAR)rest;
         } else {
             // Elsewhere the allocation takes the end and the free block stays where it was.
             freeBlock = found;
             freeBlock->BlockSize = (UCHAR)rest;
-            h = PoolBlockAt(found, rest);
+            h = PoolBlockAt(found, (LONG)rest);
             h->PreviousSize = (UCHAR)rest;
-            after = PoolBlockAt(h, units);
+            after = PoolBlockAt(h, (LONG)units);
             if (!IsPageAligned(after))
                 after->PreviousSize = (UCHAR)units;
         }
@@ -180,7 +181,7 @@ XBAPI PVOID NTAPI ExAllocatePoolWithTag(SIZE_T NumberOfBytes, ULONG Tag) {
     h->PoolType = 1;
     h->PoolIndex = POOL_IN_USE;
     h->PoolTag = Tag;
-    auto body = (ULONG *)(h + 1);
+    ULONG *body = (ULONG *)(h + 1);
     body[0] = body[1] = 0; // the free-list links
     __atomic_add_fetch(&PoolBlocks, 1, __ATOMIC_RELAXED);
     KfLowerIrql(old);
@@ -205,9 +206,9 @@ XBAPI void NTAPI ExFreePool(PVOID P) {
     h->PoolIndex = 0;
     __atomic_sub_fetch(&PoolBlocks, 1, __ATOMIC_RELAXED);
     if (h->BlockSize <= POOL_LOOKASIDE_UNITS) {
-        POOL_LOOKASIDE &l = PoolLookaside[h->BlockSize];
-        if (l.List.Depth < l.MaximumDepth) {
-            InterlockedPushEntrySList(&l.List, (PSINGLE_LIST_ENTRY)P); // stays PoolType 1: never merged while there
+        POOL_LOOKASIDE *l = &PoolLookaside[h->BlockSize];
+        if (l->List.Depth < l->MaximumDepth) {
+            InterlockedPushEntrySList(&l->List, (PSINGLE_LIST_ENTRY)P); // stays PoolType 1: never merged while there
             return;
         }
     }
@@ -253,5 +254,3 @@ XBAPI ULONG NTAPI ExQueryPoolBlockSize(PVOID PoolBlock) {
         return MmQueryAllocationSize(PoolBlock);
     return ((POOL_HEADER *)PoolBlock - 1)->BlockSize * POOL_UNIT - sizeof(POOL_HEADER);
 }
-
-} // namespace xk::memory

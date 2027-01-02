@@ -1,10 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Deferred procedure calls (spec/stock/06 §4).
 #include <core/core.h>
 #include <core/scheduler.h>
 #include <arch/arch.h>
 #include <hardware/chipset/chipset.h>
-
-namespace xk::core {
 
 #define Prcb (KiPcr.PrcbData)
 
@@ -43,15 +42,15 @@ XBAPI BOOLEAN NTAPI KeRemoveQueueDpc(PKDPC Dpc) {
     return wasInserted;
 }
 
-XBAPI BOOLEAN NTAPI KeIsExecutingDpc() {
+XBAPI BOOLEAN NTAPI KeIsExecutingDpc(void) {
     return (BOOLEAN)Prcb.DpcRoutineActive;
 }
 
 // Runs at DISPATCH_LEVEL with interrupts enabled.
-void RetireDpcList() {
+void RetireDpcList(void) {
     Prcb.DpcRoutineActive = TRUE;
     for (;;) {
-        cli();
+        cli(); /* cli-bounded: pops one DPC from DpcListHead then re-enables IF */
         if (IsListEmpty(&Prcb.DpcListHead)) {
             Prcb.DpcInterruptRequested = FALSE;
             Prcb.DpcRoutineActive = FALSE;
@@ -63,12 +62,10 @@ void RetireDpcList() {
         PKDEFERRED_ROUTINE routine = dpc->DeferredRoutine;
         PVOID ctx = dpc->DeferredContext, a1 = dpc->SystemArgument1, a2 = dpc->SystemArgument2;
         sti();
-        CallTitleRoutine((PVOID)routine, dpc, ctx, a1, a2);
+        XK_CALL_TITLE_4(routine, dpc, ctx, a1, a2);
     }
 }
 
-void InitializeDpcs() {
+void InitializeDpcs(void) {
     InitializeListHead(&Prcb.DpcListHead);
 }
-
-} // namespace xk::core

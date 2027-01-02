@@ -147,6 +147,82 @@ static inline PRIORITY_FLOOR *PriorityFloorTake(PRIORITY_FLOOR_SET<N> &S, const 
     return free;
 }
 #else
+typedef void (*PRIORITY_FLOOR_SET_FN)(void *Thread, signed char Priority);
+
+static inline void PriorityFloorRaiseC(PRIORITY_FLOOR *F, void *T, signed char *Prio, signed char *Base,
+                                       PRIORITY_FLOOR_SET_FN SetPriority) {
+    if (*Prio >= 16 || (*Prio >= F->Level && *Base >= F->Level))
+        return;
+    F->SavedPriority = *Prio;
+    F->SavedBase = *Base;
+    F->Raised = true;
+    if (*Base < F->Level)
+        *Base = F->Level;
+    if (*Prio < F->Level)
+        SetPriority(T, F->Level);
+}
+
+static inline void PriorityFloorEnterC(PRIORITY_FLOOR *F, void *T, signed char Level, signed char *Prio, signed char *Base,
+                                       PRIORITY_FLOOR_SET_FN SetPriority) {
+    if (F->Thread == T) {
+        F->Depth++;
+        return;
+    }
+    if (F->Thread) {
+        F->Busy++;
+        return;
+    }
+    F->Thread = T;
+    F->Depth = 1;
+    F->Raised = false;
+    F->Level = Level;
+    PriorityFloorRaiseC(F, T, Prio, Base, SetPriority);
+}
+
+static inline void PriorityFloorUnraiseC(PRIORITY_FLOOR *F, void *T, signed char *Base, signed char *Dec,
+                                         PRIORITY_FLOOR_SET_FN SetPriority) {
+    if (!F->Raised)
+        return;
+    F->Raised = false;
+    *Base = F->SavedBase;
+    *Dec = 0;
+    SetPriority(T, F->SavedPriority);
+}
+
+static inline void PriorityFloorLeaveC(PRIORITY_FLOOR *F, void *T, signed char *Base, signed char *Dec,
+                                       PRIORITY_FLOOR_SET_FN SetPriority) {
+    if (F->Thread != T)
+        return;
+    if (--F->Depth)
+        return;
+    PriorityFloorUnraiseC(F, T, Base, Dec, SetPriority);
+    F->Thread = (void *)0;
+}
+
+static inline void PriorityFloorSuspendC(PRIORITY_FLOOR *F, void *T, signed char *Base, signed char *Dec,
+                                         PRIORITY_FLOOR_SET_FN SetPriority) {
+    if (F->Thread == T)
+        PriorityFloorUnraiseC(F, T, Base, Dec, SetPriority);
+}
+
+static inline void PriorityFloorResumeC(PRIORITY_FLOOR *F, void *T, signed char *Prio, signed char *Base,
+                                        PRIORITY_FLOOR_SET_FN SetPriority) {
+    if (F->Thread == T && !F->Raised)
+        PriorityFloorRaiseC(F, T, Prio, Base, SetPriority);
+}
+
+static inline void PriorityFloorEndedC(PRIORITY_FLOOR *F, void *T) {
+    if (F->Thread == T) {
+        F->Thread = (void *)0;
+        F->Depth = 0;
+        F->Raised = false;
+    }
+}
+
+static inline signed char PriorityFloorRealBaseC(const PRIORITY_FLOOR *F, const void *T, signed char Base) {
+    return F->Thread == T && F->Raised ? F->SavedBase : Base;
+}
+
 static inline PRIORITY_FLOOR *PriorityFloorFindArr(PRIORITY_FLOOR *Slots, unsigned N, const void *T) {
     for (unsigned i = 0; i < N; i++) {
         if (Slots[i].Thread == T)

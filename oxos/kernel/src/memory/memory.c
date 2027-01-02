@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Exported memory-manager routines (spec/stock/09 §2-5).
 #include <memory/memory.h>
 #include <diagnostics/diagnostics.h>
@@ -5,9 +6,7 @@
 #include <core/core.h>
 #include <runtime/runtime.h>
 
-namespace xk::memory {
-
-static ULONG *const PteArray = (ULONG *)0x83FF0000;
+#define PteArray ((ULONG *)0x83FF0000)
 static ULONG GpuInstanceSize = 0x10000; // reserved below the page tables (reference initial value)
 
 static ULONG BytesToPages(ULONG bytes) {
@@ -20,7 +19,7 @@ XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG Lowest
                                                ULONG Protect) {
     ULONG pteBits;
     if (!NumberOfBytes || !ProtectToPte(Protect, &pteBits))
-        return nullptr;
+        return NULL;
     // The stock kernel's cap (page 0x3FDF) holds unless the XBE loader opted the running title in to the upper half of a 128 MB console.
     ULONG highPfn = HighestAcceptableAddress >> PAGE_SHIFT, topPfn = HighestContiguousPfn();
     if (highPfn > topPfn)
@@ -32,11 +31,11 @@ XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG Lowest
     if (!alignPages)
         alignPages = 1;
     ULONG pages = BytesToPages(NumberOfBytes), first;
-    if (!AllocateContiguousPages(pages, lowPfn, highPfn, alignPages, pteBits, &first)) {
+    if (!AllocateContiguousPages(pages, lowPfn, highPfn, alignPages, pteBits, &first, true)) {
 #if H720_PROBE1 && H720_WATCHDOG
-        diagnostics::WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
+        WdNoteOom((ULONG)__builtin_return_address(0), NumberOfBytes);
 #endif
-        return nullptr;
+        return NULL;
     }
     if (Protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
         FlushCaches();
@@ -46,11 +45,11 @@ XBAPI PVOID NTAPI MmAllocateContiguousMemoryEx(ULONG NumberOfBytes, ULONG Lowest
 PVOID AllocateKeptMemory(ULONG Bytes, ULONG Lowest, ULONG Highest, ULONG Protect, bool BeforeTitle) {
     ULONG pteBits, first, highPfn = Highest >> PAGE_SHIFT;
     if (!Bytes || !ProtectToPte(Protect, &pteBits))
-        return nullptr;
+        return NULL;
     if (highPfn > MM_HIGHEST_CONTIGUOUS_PFN)
         highPfn = MM_HIGHEST_CONTIGUOUS_PFN;
     if (!AllocateContiguousPages(BytesToPages(Bytes), Lowest >> PAGE_SHIFT, highPfn, 1, pteBits, &first, BeforeTitle))
-        return nullptr;
+        return NULL;
     if (Protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
         FlushCaches();
     return (PVOID)(MM_SYSTEM_PHYSICAL_MAP | (first << PAGE_SHIFT));
@@ -73,9 +72,9 @@ XBAPI void NTAPI MmFreeContiguousMemory(PVOID BaseAddress) {
         // entry, which unmaps the page it holds (#792, bug check 0x1E in InsertFreePage). Counted for the PC (H720Hang).
         if (IsKernelOwnedPage(pfn)) {
 #if !H720_BESPOKE || H720_WATCHDOG
-            diagnostics::H720Hang.FreeGuardHits++;
-            if (!diagnostics::H720Hang.FreeGuardInfo)
-                diagnostics::H720Hang.FreeGuardInfo = first | (pfn << 16);
+            H720Hang.FreeGuardHits++;
+            if (!H720Hang.FreeGuardInfo)
+                H720Hang.FreeGuardInfo = first | (pfn << 16);
 #endif
             break;
         }
@@ -89,7 +88,7 @@ XBAPI void NTAPI MmFreeContiguousMemory(PVOID BaseAddress) {
 volatile ULONG UnmovablePagesForTitle;
 
 void CountUnmovablePagesForTitle(PVOID Allowed) {
-    constexpr ULONG FIRST = 0x61; // the stock kernel's image end: titles claim fixed ranges from 0x61000
+    const ULONG FIRST = 0x61; // the stock kernel's image end: titles claim fixed ranges from 0x61000
     ULONG allowedFirst = Allowed ? (MmGetPhysicalAddress(Allowed) >> PAGE_SHIFT) : 0;
     ULONG allowedEnd = Allowed ? allowedFirst + (MmQueryAllocationSize(Allowed) >> PAGE_SHIFT) : 0;
     ULONG count = 0;
@@ -141,7 +140,7 @@ XBAPI BOOLEAN NTAPI MmIsAddressValid(PVOID VirtualAddress) {
     ULONG pde = *PdeAddress(va);
     if (!(pde & PTE_PRESENT))
         return FALSE;
-    return (pde & PTE_LARGE) || (*PteAddress(va) & PTE_PRESENT);
+    return (BOOLEAN)((pde & PTE_LARGE) || (*PteAddress(va) & PTE_PRESENT));
 }
 
 // --- System PTE range: system memory, kernel stacks, I/O mappings.
@@ -150,10 +149,10 @@ XBAPI BOOLEAN NTAPI MmIsAddressValid(PVOID VirtualAddress) {
 PVOID AllocateMappedPages(ULONG pages, ULONG pteBits, bool guardPage, ULONG usage) {
     ULONG slots = pages + (guardPage ? 1 : 0);
     if (pages > AvailablePages)
-        return nullptr;
-    auto base = (ULONG)ReserveSystemPtes(slots);
+        return NULL;
+    ULONG base = (ULONG)ReserveSystemPtes(slots);
     if (!base)
-        return nullptr;
+        return NULL;
     ULONG va = base + (guardPage ? PAGE_SIZE : 0);
     // Uncached / write-combined pages: no line of any free page may still sit in the caches when it is mapped with another memory type (a memory-type conflict
     // is a machine check on the P6), so flush before mapping, not after.
@@ -169,7 +168,7 @@ PVOID AllocateMappedPages(ULONG pages, ULONG pteBits, bool guardPage, ULONG usag
                 *PteAddress(b) = 0;
             }
             ReleaseSystemPtes((PVOID)base, slots);
-            return nullptr;
+            return NULL;
         }
         *PteAddress(a) = (pfn << PAGE_SHIFT) | pteBits | (i == pages - 1 ? PTE_END_OF_ALLOCATION : 0);
         InvalidatePage(a);
@@ -179,7 +178,7 @@ PVOID AllocateMappedPages(ULONG pages, ULONG pteBits, bool guardPage, ULONG usag
     return (PVOID)va;
 }
 
-ULONG FreeMappedPages(ULONG va, ULONG pages) {
+static ULONG FreeMappedPages(ULONG va, ULONG pages) {
     for (ULONG i = 0; i < pages; i++) {
         ULONG a = va + (i << PAGE_SHIFT);
         ULONG *pte = PteAddress(a);
@@ -194,14 +193,14 @@ ULONG FreeMappedPages(ULONG va, ULONG pages) {
 }
 
 PVOID AllocateCodePages(ULONG Bytes) {
-    constexpr ULONG RW = PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
+    const ULONG RW = PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
     ULONG *pde = PdeAddress(MM_CODE_WINDOW), *table = PteAddress(MM_CODE_WINDOW), pages = BytesToPages(Bytes);
     if (!pages || pages > AvailablePages)
-        return nullptr;
+        return NULL;
     if (!(*pde & PTE_PRESENT)) { // the window's page table, recorded as a system page table at its PDE (movable too)
-        ULONG pfn = AllocatePage(MmSystemPageTableUsage, pde);
+        ULONG pfn = AllocatePage(MmSystemPageTableUsage, pde, true);
         if (!pfn)
-            return nullptr;
+            return NULL;
         *pde = (pfn << PAGE_SHIFT) | RW;
         InvalidatePage((ULONG)table);
     }
@@ -212,12 +211,12 @@ PVOID AllocateCodePages(ULONG Bytes) {
             first = i;
     }
     if (run < pages)
-        return nullptr;
+        return NULL;
     for (ULONG i = 0; i < pages; i++) {
         ULONG pfn = AllocatePage(MmSystemMemoryUsage, &table[first + i], false);
         if (!pfn) {
             FreeMappedPages(MM_CODE_WINDOW + (first << PAGE_SHIFT), i);
-            return nullptr;
+            return NULL;
         }
         table[first + i] = (pfn << PAGE_SHIFT) | RW;
     }
@@ -231,7 +230,7 @@ void FreeCodePages(PVOID Base, ULONG Bytes) {
 XBAPI PVOID NTAPI MmAllocateSystemMemory(ULONG NumberOfBytes, ULONG Protect) {
     ULONG pteBits;
     if (!NumberOfBytes || !ProtectToPte(Protect, &pteBits))
-        return nullptr;
+        return NULL;
     return AllocateMappedPages(BytesToPages(NumberOfBytes), pteBits, false, MmSystemMemoryUsage);
 }
 
@@ -245,9 +244,9 @@ XBAPI ULONG NTAPI MmFreeSystemMemory(PVOID BaseAddress, ULONG NumberOfBytes) {
 // Returns the stack top; a not-present guard page sits below the stack.
 XBAPI PVOID NTAPI MmCreateKernelStack(ULONG NumberOfBytes, BOOLEAN DebuggerThread) {
     ULONG pages = BytesToPages(NumberOfBytes);
-    auto stack = (UCHAR *)AllocateMappedPages(pages, PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY, true, MmStackUsage);
+    UCHAR *stack = (UCHAR *)AllocateMappedPages(pages, PTE_PRESENT | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY, true, MmStackUsage);
     if (!stack)
-        return nullptr;
+        return NULL;
     return stack + (pages << PAGE_SHIFT);
 }
 
@@ -262,7 +261,7 @@ XBAPI void NTAPI MmDeleteKernelStack(PVOID KernelStackBase, PVOID KernelStackLim
 XBAPI PVOID NTAPI MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, ULONG NumberOfBytes, ULONG Protect) {
     ULONG pteBits;
     if (!ProtectToPte(Protect, &pteBits))
-        return nullptr;
+        return NULL;
     if (Protect == (PAGE_READWRITE | PAGE_NOCACHE) && PhysicalAddress >= 0xF8000000 && PhysicalAddress + NumberOfBytes < 0xFFC00000)
         return (PVOID)PhysicalAddress;
     if (Protect == (PAGE_READWRITE | PAGE_WRITECOMBINE) && PhysicalAddress >= 0xF0000000 && PhysicalAddress + NumberOfBytes < 0xF8000000) {
@@ -270,9 +269,9 @@ XBAPI PVOID NTAPI MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, ULONG NumberOfB
         return (PVOID)PhysicalAddress;
     }
     ULONG pages = BytesToPages((PhysicalAddress & 0xFFF) + NumberOfBytes);
-    auto va = (ULONG)ReserveSystemPtes(pages);
+    ULONG va = (ULONG)ReserveSystemPtes(pages);
     if (!va)
-        return nullptr;
+        return NULL;
     for (ULONG i = 0; i < pages; i++) {
         ULONG a = va + (i << PAGE_SHIFT);
         *PteAddress(a) = ((PhysicalAddress & ~0xFFFu) + (i << PAGE_SHIFT)) | pteBits;
@@ -306,7 +305,7 @@ static ULONG PteToProtect(ULONG pte) {
 // 0 for an address with nothing mapped: no page table, an empty PTE, or above 0x7FFF0000 when not present; PAGE_NOACCESS only for a page committed
 // with it (spec/stock/27 §4).
 XBAPI ULONG NTAPI MmQueryAddressProtect(PVOID VirtualAddress) {
-    constexpr ULONG LOWEST_SYSTEM_ADDRESS = 0x7FFF0000;  // from here up, a page that is not present answers 0 whatever its PTE holds
+    const ULONG LOWEST_SYSTEM_ADDRESS = 0x7FFF0000; // from here up, a page that is not present answers 0 whatever its PTE holds
     ULONG va = (ULONG)VirtualAddress;
     ULONG protect = 0;
     KIRQL old = KeRaiseIrqlToDpcLevel();
@@ -355,7 +354,7 @@ XBAPI void NTAPI MmLockUnlockPhysicalPage(PHYSICAL_ADDRESS PhysicalAddress, BOOL
     KIRQL old = KeRaiseIrqlToDpcLevel();
     ULONG pfn = PhysicalAddress >> PAGE_SHIFT;
     if (pfn <= HighestPhysicalPage && !(PteArray[pfn] & PTE_PRESENT))
-        ((USHORT *)&PteArray[pfn])[0] += UnlockPage ? -2 : 2;
+        ((USHORT *)&PteArray[pfn])[0] += (USHORT)(UnlockPage ? -2 : 2);
     KfLowerIrql(old);
 }
 
@@ -371,7 +370,7 @@ XBAPI void NTAPI MmLockUnlockBufferPages(PVOID BaseAddress, ULONG NumberOfBytes,
         ULONG *pte = PteAddress(a);
         ULONG pfn = *pte >> PAGE_SHIFT;
         if ((*pte & PTE_PRESENT) && pfn <= HighestPhysicalPage && !(PteArray[pfn] & PTE_PRESENT))
-            ((USHORT *)&PteArray[pfn])[0] += UnlockPages ? -2 : 2;
+            ((USHORT *)&PteArray[pfn])[0] += (USHORT)(UnlockPages ? -2 : 2);
     }
     KfLowerIrql(old);
 }
@@ -400,5 +399,3 @@ XBAPI PVOID NTAPI MmClaimGpuInstanceMemory(ULONG NumberOfBytes, ULONG *NumberOfP
     }
     return (PVOID)(MM_SYSTEM_PHYSICAL_MAP + ((HighestPhysicalPage + 1) << PAGE_SHIFT) - *NumberOfPaddingBytes);
 }
-
-} // namespace xk::memory

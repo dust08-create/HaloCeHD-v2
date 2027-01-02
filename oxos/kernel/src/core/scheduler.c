@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Scheduler (spec/stock/07 "Scheduling"). Uniprocessor: the dispatcher database is protected by running at DISPATCH_LEVEL; KiUnlockDispatcherDatabase performs
 // any pending switch when IRQL drops.
 #include <core/core.h>
@@ -7,17 +8,15 @@
 #include <memory/memory.h>
 #include <diagnostics/diagnostics.h>
 
-namespace xk::core {
-
 #define Prcb (KiPcr.PrcbData)
 
 // The context switch and the switch to another stack (arch/context_switch.S).
-extern "C" void FASTCALL KiSwapContext(PKTHREAD Old, PKTHREAD New);
-extern "C" void KiCallOnStack(void (*fn)(), PVOID stackTop);
+extern void FASTCALL KiSwapContext(PKTHREAD Old, PKTHREAD New);
+extern void KiCallOnStack(void (*fn)(void), PVOID stackTop);
 
 static LIST_ENTRY DispatcherReadyListHead[32]; // ready threads by priority
 static ULONG ReadySummary;                     // bit n: the priority-n list is not empty
-LIST_ENTRY WaitInListHead;                     // waiting threads (core/wait.cpp)
+LIST_ENTRY WaitInListHead;                     // waiting threads (core/wait.c)
 
 static void InsertReady(PKTHREAD t, bool atHead) {
     PLIST_ENTRY head = &DispatcherReadyListHead[(UCHAR)t->Priority];
@@ -38,8 +37,8 @@ static void RemoveReady(PKTHREAD t) {
 static PKTHREAD FindReadyThread(LONG MinPriority) {
     ULONG mask = ReadySummary & ~((1u << MinPriority) - 1);
     if (!mask)
-        return nullptr;
-    ULONG priority = 31 - __builtin_clz(mask);
+        return NULL;
+    ULONG priority = 31 - (ULONG)__builtin_clz(mask);
     PKTHREAD t = CONTAINING_RECORD(DispatcherReadyListHead[priority].Flink, KTHREAD, WaitListEntry);
     RemoveReady(t);
     return t;
@@ -85,12 +84,13 @@ void SetPriorityThread(PKTHREAD Thread, SCHAR Priority) {
     case Ready:
         RemoveReady(Thread);
         Thread->Priority = Priority;
-        ReadyThread(Thread);
+        ReadyThread(Thread, false);
         break;
     case Running:
         Thread->Priority = Priority;
         if (Priority < old && !Prcb.NextThread) {
-            if (PKTHREAD t = FindReadyThread(Priority + 1)) {
+            PKTHREAD t = FindReadyThread(Priority + 1);
+            if (t) {
                 t->State = Standby;
                 Prcb.NextThread = t;
             }
@@ -105,17 +105,18 @@ void SetPriorityThread(PKTHREAD Thread, SCHAR Priority) {
 // Make a ready thread of equal or higher priority the next thread (yield). TRUE if one exists.
 bool SelectYieldThread(PKTHREAD Current) {
     if (!Prcb.NextThread) {
-        if (PKTHREAD t = FindReadyThread(Current->Priority)) {
+        PKTHREAD t = FindReadyThread(Current->Priority);
+        if (t) {
             t->State = Standby;
             Prcb.NextThread = t;
         }
     }
-    return Prcb.NextThread != nullptr;
+    return Prcb.NextThread != NULL;
 }
 
 #if H720_WATCHDOG && !defined(XK_HOST_TEST)
-[[gnu::noinline]] static void WdBugCheckCliLeak(ULONG Tag, ULONG Flags) {
-    // Walk up to 32 dwords on the current thread stack for the first title return address (< 0x800000)
+static __attribute__((noinline)) void WdBugCheckCliLeak(ULONG Tag, ULONG Flags) {
+    // Walk up to 64 dwords on the current thread stack for the first title return address (< 0x800000)
     // so both CMOS last-words (P1) and H7CR.cr2 immediately identify the title caller that leaked IF=0 (#1476 Hole F).
     ULONG caller = (ULONG)__builtin_return_address(0);
     ULONG sp;
@@ -138,7 +139,7 @@ bool SelectYieldThread(PKTHREAD Current) {
 void WdCheckPassiveIf(ULONG Tag) {
     ULONG flags;
     __asm__ volatile("pushfl; popl %0" : "=r"(flags));
-    if (!(flags & 0x200u) && diagnostics::WdIsArmed())
+    if (!(flags & 0x200u) && WdIsArmed())
         WdBugCheckCliLeak(Tag, flags);
 }
 #endif
@@ -166,11 +167,11 @@ static void SwapToThread(PKTHREAD Old, PKTHREAD Next) {
 }
 
 // Block the current thread (its wait state is already set). Returns its WaitStatus when resumed; the caller then lowers IRQL to WaitIrql.
-LONG SwapThread() {
+LONG SwapThread(void) {
     PKTHREAD old = Prcb.CurrentThread;
     PKTHREAD next = Prcb.NextThread;
     if (next)
-        Prcb.NextThread = nullptr;
+        Prcb.NextThread = NULL;
     else if (!(next = FindReadyThread(0)))
         next = Prcb.IdleThread;
     // The idle thread (the boot thread during start-up) must never block: with nothing else to run it would "switch" to itself and return at once with the wait
@@ -187,10 +188,10 @@ XBAPI void FASTCALL KiUnlockDispatcherDatabase(KIRQL OldIrql) {
     if (Prcb.NextThread) {
         if (OldIrql < DISPATCH_LEVEL && !Prcb.DpcRoutineActive) {
             PKTHREAD old = Prcb.CurrentThread, next = Prcb.NextThread;
-            Prcb.NextThread = nullptr;
+            Prcb.NextThread = NULL;
             old->WaitIrql = OldIrql;
             if (old != Prcb.IdleThread)
-                ReadyThread(old);
+                ReadyThread(old, false);
             SwapToThread(old, next);
             KfLowerIrql(old->WaitIrql);
             return;
@@ -203,8 +204,8 @@ XBAPI void FASTCALL KiUnlockDispatcherDatabase(KIRQL OldIrql) {
 
 // NtYieldExecution (spec/stock/07): give the processor to any ready thread above the idle priority, lower ones included; STATUS_NO_YIELD_PERFORMED when there
 // is none.
-NTSTATUS YieldExecution() {
-    constexpr NTSTATUS STATUS_NO_YIELD_PERFORMED = 0x40000024;
+NTSTATUS YieldExecution(void) {
+    const NTSTATUS STATUS_NO_YIELD_PERFORMED = (NTSTATUS)0x40000024;
     WdCheckPassiveIf(0x10u);
     if (!ReadySummary)
         return STATUS_NO_YIELD_PERFORMED;
@@ -234,7 +235,7 @@ NTSTATUS YieldExecution() {
 }
 
 // Quantum expired (spec/stock/07 EndQuantum): refill, decay priority, pick a same-or-higher thread.
-static void EndQuantum() {
+static void EndQuantum(void) {
     PKTHREAD t = Prcb.CurrentThread;
     if (t == Prcb.IdleThread || t->Quantum > 0)
         return;
@@ -254,7 +255,8 @@ static void EndQuantum() {
     if (newPriority != priority) {
         SetPriorityThread(t, newPriority);
     } else if (!Prcb.NextThread) {
-        if (PKTHREAD r = FindReadyThread(priority)) {
+        PKTHREAD r = FindReadyThread(priority);
+        if (r) {
             r->State = Standby;
             Prcb.NextThread = r;
         }
@@ -263,7 +265,7 @@ static void EndQuantum() {
     }
 }
 
-static void RetireDpcListOnDpcStack() {
+static void RetireDpcListOnDpcStack(void) {
     PVOID exceptionList = KiPcr.NtTib.ExceptionList;
     KiPcr.NtTib.ExceptionList = (PVOID)0xFFFFFFFF;
     KiCallOnStack(RetireDpcList, Prcb.DpcStack);
@@ -271,7 +273,7 @@ static void RetireDpcListOnDpcStack() {
 }
 
 // DISPATCH_LEVEL software interrupt: drain DPCs on the DPC stack, then reschedule if needed.
-void DispatchInterrupt() {
+void DispatchInterrupt(void) {
     if (!IsListEmpty(&Prcb.DpcListHead)) {
         RetireDpcListOnDpcStack();
     } else {
@@ -290,9 +292,9 @@ void DispatchInterrupt() {
     if (!next)
         return;
     PKTHREAD old = Prcb.CurrentThread;
-    Prcb.NextThread = nullptr;
+    Prcb.NextThread = NULL;
     if (old != Prcb.IdleThread)
-        ReadyThread(old);
+        ReadyThread(old, false);
     SwapToThread(old, next);
 }
 
@@ -313,18 +315,19 @@ void UpdateRunTime(KIRQL interruptedIrql) {
 }
 
 // The idle thread runs at DISPATCH_LEVEL: it drains DPCs and switches to ready threads itself.
-void IdleLoop() {
+void IdleLoop(void) {
     PKTHREAD idle = Prcb.IdleThread;
     for (;;) {
-        cli();
+        cli(); /* cli-bounded: checks DPC/NextThread then immediately executes sti */
         if (!IsListEmpty(&Prcb.DpcListHead)) {
             HalClearSoftwareInterrupt(DISPATCH_LEVEL);
             sti();
             RetireDpcListOnDpcStack();
             continue;
         }
-        if (PKTHREAD next = Prcb.NextThread) {
-            Prcb.NextThread = nullptr;
+        PKTHREAD next = Prcb.NextThread;
+        if (next) {
+            Prcb.NextThread = NULL;
             sti();
             SwapToThread(idle, next);
             continue;
@@ -341,23 +344,21 @@ void IdleLoop() {
 
 // The boot thread becomes the idle thread (priority 0, idle process).
 void InitializeScheduler(PVOID bootStackTop, PVOID bootStackLimit) {
-    for (auto &head : DispatcherReadyListHead)
-        InitializeListHead(&head);
+    for (ULONG i = 0; i < 32; i++)
+        InitializeListHead(&DispatcherReadyListHead[i]);
     InitializeListHead(&WaitInListHead);
 
     InitializeProcesses();
 
     PKTHREAD idle = &IdleThreadObject;
-    InitializeThread(idle, bootStackTop, (UCHAR *)bootStackTop - (UCHAR *)bootStackLimit, 0, nullptr, nullptr, nullptr, &IdleProcess);
+    InitializeThread(idle, bootStackTop, (ULONG)((UCHAR *)bootStackTop - (UCHAR *)bootStackLimit), 0, NULL, NULL, NULL, &IdleProcess);
     InitializeNpxArea(idle);
     idle->Priority = idle->BasePriority = 0;
     idle->State = Running;
     idle->WaitIrql = DISPATCH_LEVEL;
     Prcb.CurrentThread = Prcb.IdleThread = idle;
-    Prcb.NpxThread = nullptr;
+    Prcb.NpxThread = NULL;
     InitializeNpx();
 
     Prcb.DpcStack = MmCreateKernelStack(0x3000, FALSE);
 }
-
-} // namespace xk::core

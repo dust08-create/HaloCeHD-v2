@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Bug checks: record the code (in memory, in CMOS for the next boot, and on the serial port) and halt. The reference also reports through the fatal-error path
 // (spec/stock/05 §6); OXOS's bug check does not.
 #include <core/core.h>
@@ -6,9 +7,7 @@
 #include <titles/titles.h>
 #include <hardware/chipset/chipset.h>
 
-XBAPI ULONG KiBugCheckData[5] = {}; // exported: code and the four parameters
-
-namespace xk::core {
+XBAPI ULONG KiBugCheckData[5] = {0}; // exported: code and the four parameters
 
 volatile ULONG LastBugCheckCode;           // the last bug check, for the boot tests and a debugger
 volatile bool BugCheckInProgress;
@@ -16,21 +15,21 @@ volatile ULONG BugCheckParameters[4];
 
 #ifdef XK_HOST_TEST
 // Host unit tests: a test can expect a bug check (the harness returns to it); any other one ends the run.
-extern "C" void HostBugCheck(ULONG Code, ULONG_PTR P1, ULONG_PTR P2, ULONG_PTR P3, ULONG_PTR P4);
+extern void HostBugCheck(ULONG Code, ULONG_PTR P1, ULONG_PTR P2, ULONG_PTR P3, ULONG_PTR P4);
 #endif
 
 XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, ULONG_PTR P3, ULONG_PTR P4) {
 #ifdef XK_HOST_TEST
     HostBugCheck(BugCheckCode, P1, P2, P3, P4);
 #endif
-    cli(); // cli-bounded: terminal KeBugCheckEx halts via WaitAfterBugCheck
+    cli(); /* cli-bounded: terminal KeBugCheckEx halts via infinite halt loop */
     BugCheckInProgress = true;
     // CMOS first (needs no log; reported at the next boot): a release build otherwise halts without a trace. An unhandled exception (0x1E) is always raised
     // from the dispatcher: record where it happened instead, the faulting instruction (P2) and, for an access violation, the address it touched (P4).
     if (BugCheckCode == 0x1E)
-        diagnostics::SaveBugCheckLastWords(BugCheckCode, P4, P2);
+        SaveBugCheckLastWords(BugCheckCode, P4, P2);
     else
-        diagnostics::SaveBugCheckLastWords(BugCheckCode, P1, (ULONG)__builtin_return_address(0));
+        SaveBugCheckLastWords(BugCheckCode, P1, (ULONG)__builtin_return_address(0));
     XK_SERIAL("*** bug check %#lx (%#lx, %#lx, %#lx, %#lx)\n", BugCheckCode, P1, P2, P3, P4);
 #if XK_TRACE_IMPORTS
     // Trace builds: the title's last kernel calls (ordinal, return value, caller, arguments), oldest first.
@@ -53,43 +52,43 @@ XBAPI void NTAPI KeBugCheckEx(ULONG BugCheckCode, ULONG_PTR P1, ULONG_PTR P2, UL
         KiBugCheckData[i + 1] = BugCheckParameters[i];
     post(0xBC);
 #if H720_PROBE1 && H720_WATCHDOG && !defined(XK_HOST_TEST)
-    if (diagnostics::WdIsArmed()) {
+    if (WdIsArmed()) {
         ULONG esp;
         __asm__ volatile("mov %%esp, %0" : "=r"(esp));
         if (BugCheckCode == 0x1E && LastExceptionHasFrame) {
-            diagnostics::WdFaultRegs r = {};
-            const auto &f = LastExceptionFrame;
-            r.Eax = f.Eax; r.Ebx = f.Ebx; r.Ecx = f.Ecx; r.Edx = f.Edx;
-            r.Esi = f.Esi; r.Edi = f.Edi; r.Ebp = f.Ebp;
+            WdFaultRegs r = {0};
+            const KTRAP_FRAME_XK *f = &LastExceptionFrame;
+            r.Eax = f->Eax; r.Ebx = f->Ebx; r.Ecx = f->Ecx; r.Edx = f->Edx;
+            r.Esi = f->Esi; r.Edi = f->Edi; r.Ebp = f->Ebp;
             r.Esp = LastExceptionEsp ? LastExceptionEsp : esp;
-            r.Eip = f.Eip; r.EFlags = f.EFlags;
-            r.Cs = (USHORT)f.SegCs; r.Ss = 0x10; r.Ds = 0x10; r.Es = 0x10; r.Fs = 0x20;
-            r.Vector = f.Vector; r.ErrCode = f.ErrorCode;
+            r.Eip = f->Eip; r.EFlags = f->EFlags;
+            r.Cs = (USHORT)f->SegCs; r.Ss = 0x10; r.Ds = 0x10; r.Es = 0x10; r.Fs = 0x20;
+            r.Vector = f->Vector; r.ErrCode = f->ErrorCode;
             LastExceptionHasFrame = 0;
-            diagnostics::WdHandoffRegs(WD_CAUSE_EXC, P1, &r, P4, P3);
+            WdHandoffRegs(WD_CAUSE_EXC, P1, &r, P4, P3);
         } else if (BugCheckCode == 0x1E) {
-            diagnostics::WdHandoff(WD_CAUSE_EXC, P1, P2, LastExceptionEsp ? LastExceptionEsp : esp, P4, P3);
+            WdHandoff(WD_CAUSE_EXC, P1, P2, LastExceptionEsp ? LastExceptionEsp : esp, P4, P3);
         } else {
-            diagnostics::WdHandoff(WD_CAUSE_BUGCHECK, BugCheckCode, (ULONG)__builtin_return_address(0), esp, P1, P2);
+            WdHandoff(WD_CAUSE_BUGCHECK, BugCheckCode, (ULONG)__builtin_return_address(0), esp, P1, P2);
         }
     }
 #endif
     HalWriteSMBusValue(0x20, 0x08, FALSE, 0xE1);
     HalWriteSMBusValue(0x20, 0x07, FALSE, 1);
     for (;;) {
-        cli(); // cli-bounded: terminal bugcheck halt
+        cli(); /* cli-bounded: terminal bugcheck halt */
         halt();
     }
 }
 
-void ShowBugCheckStatus(const char *, const char *) {}
+void ShowBugCheckStatus(const char *Line1, const char *Line2) {}
 
-[[noreturn]] void FatalErrorHalt(ULONG Code) {
+XK_NORETURN void FatalErrorHalt(ULONG Code) {
     LastBugCheckCode = Code;
     HalWriteSMBusValue(0x20, 0x08, FALSE, 0xE1);
     HalWriteSMBusValue(0x20, 0x07, FALSE, 1);
     for (;;) {
-        cli(); // cli-bounded: terminal fatal error halt
+        cli(); /* cli-bounded: terminal fatal error halt */
         halt();
     }
 }
@@ -99,8 +98,6 @@ XBAPI void NTAPI KeBugCheck(ULONG BugCheckCode) {
 }
 
 // A thread's system routine returned instead of terminating the thread (reference: bugcheck 0x0E).
-extern "C" void KiThreadReturned() {
+XBAPI void KiThreadReturned(void) {
     KeBugCheck(0x0E);
 }
-
-} // namespace xk::core

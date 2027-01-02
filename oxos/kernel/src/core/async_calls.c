@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Asynchronous procedure calls, alerts, suspend/resume (spec/stock/08).
 //
 // Kernel APCs (ApcListHead[KernelMode]) are delivered by the APC_LEVEL software interrupt. "User" APCs (ApcListHead[UserMode]) only run when an alertable
@@ -7,9 +8,19 @@
 #include <core/scheduler.h>
 #include <hardware/chipset/chipset.h>
 
-namespace xk::core {
-
 #define Prcb (KiPcr.PrcbData)
+
+static inline void CallKernelApcRoutine(PKKERNEL_ROUTINE Routine, PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext,
+                                        PVOID *SystemArgument1, PVOID *SystemArgument2) {
+    const ULONG args[5] = {
+        (ULONG)(ULONG_PTR)Apc,
+        (ULONG)(ULONG_PTR)NormalRoutine,
+        (ULONG)(ULONG_PTR)NormalContext,
+        (ULONG)(ULONG_PTR)SystemArgument1,
+        (ULONG)(ULONG_PTR)SystemArgument2,
+    };
+    KiCallTitleRoutine((PVOID)Routine, 5, args);
+}
 
 XBAPI void NTAPI KeInitializeApc(PKAPC Apc, PKTHREAD Thread, PKKERNEL_ROUTINE KernelRoutine, PKRUNDOWN_ROUTINE RundownRoutine, PKNORMAL_ROUTINE NormalRoutine,
                                  KPROCESSOR_MODE ApcMode, PVOID NormalContext) {
@@ -23,7 +34,7 @@ XBAPI void NTAPI KeInitializeApc(PKAPC Apc, PKTHREAD Thread, PKKERNEL_ROUTINE Ke
         Apc->NormalContext = NormalContext;
     } else { // special kernel APC
         Apc->ApcMode = KernelMode;
-        Apc->NormalContext = nullptr;
+        Apc->NormalContext = NULL;
     }
     Apc->Inserted = FALSE;
 }
@@ -79,30 +90,30 @@ static PKAPC DequeueApc(PLIST_ENTRY head) {
 }
 
 // APC_LEVEL software interrupt: deliver kernel-mode APCs of the current thread.
-void DeliverApc() {
+void DeliverApc(void) {
     PKTHREAD t = Prcb.CurrentThread;
     KIRQL old = KeRaiseIrqlToSynchLevel();
     t->ApcState.KernelApcPending = FALSE;
     PLIST_ENTRY head = &t->ApcState.ApcListHead[KernelMode];
     while (!IsListEmpty(head)) {
         PKAPC apc = CONTAINING_RECORD(head->Flink, KAPC, ApcListEntry);
-        auto kernelRoutine = (PKKERNEL_ROUTINE)apc->KernelRoutine;
-        auto normalRoutine = (PKNORMAL_ROUTINE)apc->NormalRoutine;
+        PKKERNEL_ROUTINE kernelRoutine = (PKKERNEL_ROUTINE)apc->KernelRoutine;
+        PKNORMAL_ROUTINE normalRoutine = (PKNORMAL_ROUTINE)apc->NormalRoutine;
         PVOID ctx = apc->NormalContext, a1 = apc->SystemArgument1, a2 = apc->SystemArgument2;
         if (!normalRoutine) { // special APC: kernel routine only, at APC_LEVEL
             DequeueApc(head);
             KfLowerIrql(old);
-            CallTitleRoutine((PVOID)kernelRoutine, apc, &normalRoutine, &ctx, &a1, &a2);
+            CallKernelApcRoutine(kernelRoutine, apc, &normalRoutine, &ctx, &a1, &a2);
         } else {
             if (t->ApcState.KernelApcInProgress || t->KernelApcDisable)
                 break;
             DequeueApc(head);
             KfLowerIrql(old);
-            CallTitleRoutine((PVOID)kernelRoutine, apc, &normalRoutine, &ctx, &a1, &a2);
+            CallKernelApcRoutine(kernelRoutine, apc, &normalRoutine, &ctx, &a1, &a2);
             if (normalRoutine) {
                 t->ApcState.KernelApcInProgress = TRUE;
                 KfLowerIrql(PASSIVE_LEVEL);
-                CallTitleRoutine((PVOID)normalRoutine, ctx, a1, a2);
+                XK_CALL_TITLE_3(normalRoutine, ctx, a1, a2);
                 KfRaiseIrql(APC_LEVEL);
             }
         }
@@ -113,30 +124,30 @@ void DeliverApc() {
 }
 
 // Run queued user-mode APCs after an alertable wait returned STATUS_USER_APC (PASSIVE_LEVEL).
-void ExecuteUserApcs() {
+void ExecuteUserApcs(void) {
     PKTHREAD t = Prcb.CurrentThread;
     KIRQL old = KeRaiseIrqlToSynchLevel();
     t->ApcState.UserApcPending = FALSE;
     PLIST_ENTRY head = &t->ApcState.ApcListHead[UserMode];
     while (!IsListEmpty(head)) {
         PKAPC apc = DequeueApc(head);
-        auto kernelRoutine = (PKKERNEL_ROUTINE)apc->KernelRoutine;
-        auto normalRoutine = (PKNORMAL_ROUTINE)apc->NormalRoutine;
+        PKKERNEL_ROUTINE kernelRoutine = (PKKERNEL_ROUTINE)apc->KernelRoutine;
+        PKNORMAL_ROUTINE normalRoutine = (PKNORMAL_ROUTINE)apc->NormalRoutine;
         PVOID ctx = apc->NormalContext, a1 = apc->SystemArgument1, a2 = apc->SystemArgument2;
         KfLowerIrql(old);
-        CallTitleRoutine((PVOID)kernelRoutine, apc, &normalRoutine, &ctx, &a1, &a2);
+        CallKernelApcRoutine(kernelRoutine, apc, &normalRoutine, &ctx, &a1, &a2);
         if (normalRoutine)
-            CallTitleRoutine((PVOID)normalRoutine, ctx, a1, a2);
+            XK_CALL_TITLE_3(normalRoutine, ctx, a1, a2);
         KeRaiseIrqlToSynchLevel();
     }
     KfLowerIrql(old);
 }
 
-XBAPI void NTAPI KeEnterCriticalRegion() {
+XBAPI void NTAPI KeEnterCriticalRegion(void) {
     Prcb.CurrentThread->KernelApcDisable--;
 }
 
-XBAPI void NTAPI KeLeaveCriticalRegion() {
+XBAPI void NTAPI KeLeaveCriticalRegion(void) {
     PKTHREAD t = Prcb.CurrentThread;
     if (++t->KernelApcDisable == 0 && !IsListEmpty(&t->ApcState.ApcListHead[KernelMode])) {
         t->ApcState.KernelApcPending = TRUE;
@@ -177,15 +188,15 @@ XBAPI BOOLEAN NTAPI KeAlertThread(PKTHREAD Thread, KPROCESSOR_MODE AlertMode) {
 
 // --- Suspend / resume: the suspend APC's normal routine waits on the thread's suspend semaphore.
 
-constexpr CHAR MAXIMUM_SUSPEND_COUNT = 0x7F;
+#define MAXIMUM_SUSPEND_COUNT ((CHAR)0x7F)
 
-void NTAPI SuspendNop(PKAPC, PKNORMAL_ROUTINE *, PVOID *, PVOID *, PVOID *) {
+void NTAPI SuspendNop(PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext, PVOID *SystemArgument1, PVOID *SystemArgument2) {
     // The suspend APC's kernel routine has nothing to do: its normal routine, SuspendThread, waits.
 }
 
-void NTAPI SuspendThread(PVOID, PVOID, PVOID) {
+void NTAPI SuspendThread(PVOID NormalContext, PVOID SystemArgument1, PVOID SystemArgument2) {
     PKTHREAD t = Prcb.CurrentThread;
-    KeWaitForSingleObject(&t->SuspendSemaphore, Suspended, KernelMode, FALSE, nullptr);
+    KeWaitForSingleObject(&t->SuspendSemaphore, Suspended, KernelMode, FALSE, NULL);
 }
 
 static void Resume(PKTHREAD Thread) {
@@ -225,5 +236,3 @@ XBAPI ULONG NTAPI KeAlertResumeThread(PKTHREAD Thread) {
     KiUnlockDispatcherDatabase(old);
     return (ULONG)previous;
 }
-
-} // namespace xk::core

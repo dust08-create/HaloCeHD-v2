@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Clock interrupt and time keeping. PIT channel 0 ticks every 1 ms (spec/stock/02 §3.5).
 #include <core/core.h>
 #include <core/scheduler.h>
@@ -7,33 +8,31 @@
 #include <core/system_time.h>
 #include <diagnostics/diagnostics.h>
 
-// Exported variables: outside the namespace, with the names titles import.
+// Exported variables: outside any namespace, with the names titles import.
 volatile ULONG KeTickCount;
 volatile KSYSTEM_TIME KeInterruptTime;
 volatile KSYSTEM_TIME KeSystemTime;
 
-namespace xk::core {
-
-constexpr ULONG CLOCK_INCREMENT = 10000; // 1 ms in 100 ns units
+#define CLOCK_INCREMENT ((ULONG)10000) // 1 ms in 100 ns units
 
 XBAPI ULONG KeTimeIncrement = CLOCK_INCREMENT;
 
 // --- The clock interrupt: interrupt time, system time and the tick count
 
 // KSYSTEM_TIME is read lock-free: High1Time == High2Time means a consistent snapshot.
-static void AdvanceSystemTime(volatile KSYSTEM_TIME &t, ULONG increment) {
-    ULONGLONG v = ((ULONGLONG)(ULONG)t.High1Time << 32 | t.LowPart) + increment;
-    t.High2Time = (LONG)(v >> 32);
-    t.LowPart = (ULONG)v;
-    t.High1Time = (LONG)(v >> 32);
+static void AdvanceSystemTime(volatile KSYSTEM_TIME *t, ULONG increment) {
+    ULONGLONG v = (((ULONGLONG)(ULONG)t->High1Time << 32) | t->LowPart) + increment;
+    t->High2Time = (LONG)(v >> 32);
+    t->LowPart = (ULONG)v;
+    t->High1Time = (LONG)(v >> 32);
 }
 
-static LONGLONG ReadSystemTime(const volatile KSYSTEM_TIME &t) {
+static LONGLONG ReadSystemTime(const volatile KSYSTEM_TIME *t) {
     for (;;) {
-        LONG high = t.High1Time;
-        ULONG low = t.LowPart;
-        if (high == t.High2Time)
-            return (LONGLONG)high << 32 | low;
+        LONG high = t->High1Time;
+        ULONG low = t->LowPart;
+        if (high == t->High2Time)
+            return ((LONGLONG)high << 32) | low;
     }
 }
 
@@ -42,8 +41,8 @@ static volatile bool TimeStarted; // InitializeSystemTime has set the time: unti
 
 // IRQ0 at CLOCK_LEVEL (see KiDispatchHardwareInterrupt).
 void ClockInterrupt(KIRQL interruptedIrql) {
-    AdvanceSystemTime(KeInterruptTime, CLOCK_INCREMENT);
-    AdvanceSystemTime(KeSystemTime, CLOCK_INCREMENT);
+    AdvanceSystemTime(&KeInterruptTime, CLOCK_INCREMENT);
+    AdvanceSystemTime(&KeSystemTime, CLOCK_INCREMENT);
     KeTickCount = KeTickCount + 1;
     if (!(KeTickCount & 63) && TimeStarted)
         SaveKeptTime(((ULONGLONG)(ULONG)KeSystemTime.High1Time << 32) | KeSystemTime.LowPart); // #805: for a quick restart's next start
@@ -78,26 +77,26 @@ static volatile bool WatchdogQueuePending, WatchdogIsrRecoverPending;
 static ULONG WatchdogLatchTick;
 static volatile ULONG WatchdogIrq0Ticks;
 
-ULONG WatchdogNowTicks() {
+ULONG WatchdogNowTicks(void) {
     return WatchdogIrq0Ticks;
 }
 
 static void WatchdogRecover(UCHAR How) {
-    auto &h = diagnostics::H720WdHb;
-    h.flags = (UCHAR)(h.flags | How);
+    wd_hb_t *h = &H720WdHb;
+    h->flags = (UCHAR)(h->flags | How);
     wd_u32 ring[8];
-    WdHbRingOrdered(&h, ring);
-    diagnostics::SaveBugCheckLastWords(WD_HB_BUGCHECK, h.hang_ms, ring[7]);
+    WdHbRingOrdered(h, ring);
+    SaveBugCheckLastWords(WD_HB_BUGCHECK, h->hang_ms, ring[7]);
 #if H720_PROBE1
     // Slice 1's L1 handoff: H7RB records the hang (cause WD_CAUSE_HANG, code H7WD, the newest EIP, the stale time in cr2, stage and path in extra), counts
     // the fail toward the recovery shell, and relaunches. H7HB keeps the whole ring.
-    if (diagnostics::WdIsArmed())
-        diagnostics::WdHandoff(WD_CAUSE_HANG, WD_HB_BUGCHECK, ring[7], 0, h.hang_ms, (ULONG)h.stage | (ULONG)How << 8);
+    if (WdIsArmed())
+        WdHandoff(WD_CAUSE_HANG, WD_HB_BUGCHECK, ring[7], 0, h->hang_ms, (ULONG)h->stage | ((ULONG)How << 8));
 #endif
-    KeBugCheckEx(WD_HB_BUGCHECK, h.hang_ms, ring[7], h.stage, How); // the screen and CMOS last words name the hang; H7HB keeps the ring
+    KeBugCheckEx(WD_HB_BUGCHECK, h->hang_ms, ring[7], h->stage, How); // the screen and CMOS last words name the hang; H7HB keeps the ring
 }
 
-static void NTAPI WatchdogRecoverDpc(PKDPC, PVOID, PVOID, PVOID) {
+static void NTAPI WatchdogRecoverDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
     WatchdogDpcRan = true;
     WatchdogRecover(WD_HB_F_DPC);
 }
@@ -105,9 +104,9 @@ static void NTAPI WatchdogRecoverDpc(PKDPC, PVOID, PVOID, PVOID) {
 bool WatchdogTick(ULONG Eip, bool DeferredClock) {
     ULONG now = WatchdogIrq0Ticks + 1;
     WatchdogIrq0Ticks = now;
-    auto &h = diagnostics::H720WdHb;
-    if (WdHbTick(&h, now, Eip, WatchdogThreadSuspended)) {
-        if (!(h.mode & WD_HB_MODE_RECOVER))
+    wd_hb_t *h = &H720WdHb;
+    if (WdHbTick(h, now, Eip, WatchdogThreadSuspended)) {
+        if (!(h->mode & WD_HB_MODE_RECOVER))
             return false; // record only (the default): the block stays latched for xbx peek and the game's next take
         WatchdogLatchTick = now;
         WatchdogDpcRan = false;
@@ -128,39 +127,39 @@ bool WatchdogTick(ULONG Eip, bool DeferredClock) {
 
 // Called from KiDispatchHardwareInterrupt after SendEoi, ClockInterrupt, and restoring KiPcr.Irql (interrupts disabled).
 // Safe to call KeInsertQueueDpc here because EOI is sent and KiPcr.Irql reflects the interrupted level (normal DPC epilogue).
-void WatchdogServicePending() {
+void WatchdogServicePending(void) {
     if (WatchdogIsrRecoverPending) {
         WatchdogIsrRecoverPending = false;
         WatchdogRecover(WD_HB_F_ISR); // the DPC could not run (the hang holds DISPATCH_LEVEL or above): the hard path
     }
     if (WatchdogQueuePending) {
         WatchdogQueuePending = false;
-        KeInitializeDpc(&WatchdogDpc, WatchdogRecoverDpc, nullptr);
-        WatchdogDpcQueued = KeInsertQueueDpc(&WatchdogDpc, nullptr, nullptr);
+        KeInitializeDpc(&WatchdogDpc, WatchdogRecoverDpc, NULL);
+        WatchdogDpcQueued = KeInsertQueueDpc(&WatchdogDpc, NULL, NULL);
         if (!WatchdogDpcQueued)
             WatchdogRecover(WD_HB_F_ISR);
     }
 }
 #endif
 
-XBAPI ULONGLONG NTAPI KeQueryInterruptTime() {
-    return ReadSystemTime(KeInterruptTime);
+XBAPI ULONGLONG NTAPI KeQueryInterruptTime(void) {
+    return (ULONGLONG)ReadSystemTime(&KeInterruptTime);
 }
 
 XBAPI void NTAPI KeQuerySystemTime(PLARGE_INTEGER CurrentTime) {
-    CurrentTime->QuadPart = ReadSystemTime(KeSystemTime);
+    CurrentTime->QuadPart = ReadSystemTime(&KeSystemTime);
 }
 
 // --- Performance counter and short delays: the MCPX ACPI PM timer, 32 bits at 3.375 MHz (27 MHz / 8), I/O 0x8008
 // (spec/stock/06 §7). Bits 63-31 of the counter are kept in software: the SCI reports every toggle of timer bit 31 (PM1 status bit 0), and a reader corrects
 // for a toggle not handled yet.
 
-constexpr USHORT ACPI_PM_TIMER = 0x8008;
-constexpr ULONG ACPI_PM_FREQUENCY = 3375000;
+#define ACPI_PM_TIMER ((USHORT)0x8008)
+#define ACPI_PM_FREQUENCY ((ULONG)3375000)
 
 static volatile ULONG KiPerfBaseLow, KiPerfHigh, PerfHigh2; // base (bit 31 + high part), written high2/low/high
 
-XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter() {
+XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(void) {
     ULONG high, low;
     do {
         high = KiPerfHigh;
@@ -175,16 +174,16 @@ XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter() {
 }
 
 // From the SCI handler: timer bit 31 toggled.
-void PerfCounterOverflow() {
+void PerfCounterOverflow(void) {
     ULONG now = inl(ACPI_PM_TIMER);
-    ULONGLONG base = ((ULONGLONG)KiPerfHigh << 32 | KiPerfBaseLow) + 0x80000000;
+    ULONGLONG base = (((ULONGLONG)KiPerfHigh << 32) | KiPerfBaseLow) + 0x80000000ULL;
     base += (now ^ (ULONG)base) & 0x80000000;
     PerfHigh2 = (ULONG)(base >> 32);
     KiPerfBaseLow = (ULONG)base;
     KiPerfHigh = (ULONG)(base >> 32);
 }
 
-XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceFrequency() {
+XBAPI LARGE_INTEGER NTAPI KeQueryPerformanceFrequency(void) {
     LARGE_INTEGER r;
     r.QuadPart = ACPI_PM_FREQUENCY;
     return r;
@@ -222,8 +221,8 @@ XBAPI void NTAPI KeStallExecutionProcessor(ULONG MicroSeconds) {
 #pragma code_seg(".xkb")
 
 // Once, early in the boot (interrupts are still off; an interrupt inside a run only makes it slower, and the fastest of three runs counts).
-void CalibrateStall() {
-    constexpr ULONG LOOPS = 1000000;
+void CalibrateStall(void) {
+    const ULONG LOOPS = 1000000;
     ULONG best = 0xFFFFFFFF, bestTsc = 0;
     for (int i = 0; i < 3; i++) {
         ULONG tscLow0, tscLow1, hi;
@@ -237,18 +236,18 @@ void CalibrateStall() {
             bestTsc = tscLow1 - tscLow0;
         }
     }
-    auto &st = hardware::ide::H720Stats;
-    st.StallCalTicks = best;
-    st.StallCalLoops = LOOPS;
+    H720_DISK_STATS *st = &H720Stats;
+    st->StallCalTicks = best;
+    st->StallCalLoops = LOOPS;
     if (best < 100 || best > 20000000) // not running, or absurd
         return;
     ULONG raw = (ULONG)((ULONGLONG)LOOPS * 3375 / best); // loops per us times 1000
     ULONG perUs = (ULONG)(((ULONGLONG)raw * 102 + 99999) / 100000); // 2 % margin, rounded up
-    st.StallRawX1000 = raw;
-    st.CpuKhz = (ULONG)((ULONGLONG)bestTsc * 3375 / best);
+    st->StallRawX1000 = raw;
+    st->CpuKhz = (ULONG)((ULONGLONG)bestTsc * 3375 / best);
     if (perUs >= 100 && perUs <= 20000)
         StallLoopsPerUs = perUs;
-    st.StallLoopsPerUs = StallLoopsPerUs;
+    st->StallLoopsPerUs = StallLoopsPerUs;
 }
 
 #pragma code_seg()
@@ -265,12 +264,12 @@ static void SetSystemTime(LONGLONG t) {
 // #805: the probe kernel starts its time from, in order, the time the last start kept (a quick restart), the host kernel's time from the hand-over record, the
 // clock chip, and the build's date (core/system_time.h); never 0. The chip is only read. The clock tick saves the time in the persisted section every 64 ms.
 LONGLONG HandedSystemTime;
-static constexpr ULONG KEPT_TIME_MAGIC = 0x544B3548; // "H5KT"
-struct KEPT_TIME {
+#define KEPT_TIME_MAGIC ((ULONG)0x544B3548) // "H5KT"
+typedef struct _KEPT_TIME {
     ULONG Magic;
     ULONG Pm;       // the PM timer when Time was saved
     ULONG TimeLow, TimeHigh;
-};
+} KEPT_TIME;
 XK_PERSIST static KEPT_TIME KiKeptTime;
 
 static void SaveKeptTime(ULONGLONG Time) {
@@ -280,31 +279,32 @@ static void SaveKeptTime(ULONGLONG Time) {
     KiKeptTime.Magic = KEPT_TIME_MAGIC;
 }
 
-void InitializeSystemTime() {
+static void PutTimeWords(ULONG *Out, LONGLONG V) {
+    Out[0] = (ULONG)V;
+    Out[1] = (ULONG)((ULONGLONG)V >> 32);
+}
+
+void InitializeSystemTime(void) {
     TIME_FIELDS f;
-    hardware::chipset::QueryRealTimeClock(&f);
-    auto &st = hardware::ide::H720Stats;
-    hardware::chipset::ReadRtcRaw(st.RtcRaw);
+    QueryRealTimeClock(&f);
+    H720_DISK_STATS *st = &H720Stats;
+    ReadRtcRaw(st->RtcRaw);
     LONGLONG chip = SystemTimeFromDate(f.Year, f.Month, f.Day, f.Hour, f.Minute, f.Second);
     LONGLONG kept = 0;
     if (KiQuickRebootFlag && KiKeptTime.Magic == KEPT_TIME_MAGIC)
-        kept = KeptSystemTime((LONGLONG)((ULONGLONG)KiKeptTime.TimeHigh << 32 | KiKeptTime.TimeLow), KiKeptTime.Pm, inl(ACPI_PM_TIMER));
+        kept = KeptSystemTime((LONGLONG)(((ULONGLONG)KiKeptTime.TimeHigh << 32) | KiKeptTime.TimeLow), KiKeptTime.Pm, inl(ACPI_PM_TIMER));
     LONGLONG build = SystemTimeFromBuild(XK_BUILD_DATE, XK_BUILD_TIME);
     SYSTEM_TIME_CHOICE c = ChooseSystemTime(kept, HandedSystemTime, chip, build);
     SetSystemTime(c.Time);
     SaveKeptTime((ULONGLONG)c.Time);
     TimeStarted = true;
-    st.TimeSource = c.Source;
-    st.TimeOk = c.Flags;
-    auto put = [](ULONG *Out, LONGLONG V) {
-        Out[0] = (ULONG)V;
-        Out[1] = (ULONG)((ULONGLONG)V >> 32);
-    };
-    put(st.TimeUsed, c.Time);
-    put(st.TimeRecord, HandedSystemTime);
-    put(st.TimeChip, chip);
-    put(st.TimeKept, kept);
-    put(st.TimeBuild, build);
+    st->TimeSource = c.Source;
+    st->TimeOk = c.Flags;
+    PutTimeWords(st->TimeUsed, c.Time);
+    PutTimeWords(st->TimeRecord, HandedSystemTime);
+    PutTimeWords(st->TimeChip, chip);
+    PutTimeWords(st->TimeKept, kept);
+    PutTimeWords(st->TimeBuild, build);
 }
 
 XBAPI NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER PreviousTime) {
@@ -316,9 +316,7 @@ XBAPI NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER P
     SetSystemTime(t.QuadPart);
     TIME_FIELDS f;
     RtlTimeToTimeFields(&t, &f);
-    hardware::chipset::SetRealTimeClock(&f);
-    hardware::chipset::WriteCmosSignature();
+    SetRealTimeClock(&f);
+    WriteCmosSignature();
     return STATUS_SUCCESS;
 }
-
-} // namespace xk::core

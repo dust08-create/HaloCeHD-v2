@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Structured exception handling: trap translation, handler dispatch, raise, unwind, stack walks (spec/stock/14).
 #include <core/core.h>
 #include <diagnostics/diagnostics.h>
@@ -6,17 +7,31 @@
 #include <arch/arch.h>
 #include <runtime/runtime.h>
 
-namespace xk::core {
+#define EXCEPTION_NONCONTINUABLE ((ULONG)1)
+#define EXCEPTION_UNWINDING ((ULONG)2)
+#define EXCEPTION_EXIT_UNWIND ((ULONG)4)
+#define EXCEPTION_NESTED_CALL ((ULONG)0x10)
 
-constexpr ULONG EXCEPTION_NONCONTINUABLE = 1, EXCEPTION_UNWINDING = 2, EXCEPTION_EXIT_UNWIND = 4, EXCEPTION_NESTED_CALL = 0x10;
-constexpr ULONG STATUS_BREAKPOINT_ = 0x80000003, STATUS_SINGLE_STEP_ = 0x80000004, STATUS_DATATYPE_MISALIGNMENT_ = 0x80000002,
-                STATUS_ACCESS_VIOLATION_ = 0xC0000005, STATUS_ILLEGAL_INSTRUCTION_ = 0xC000001D, STATUS_NONCONTINUABLE_EXCEPTION_ = 0xC0000025,
-                STATUS_INVALID_DISPOSITION_ = 0xC0000026, STATUS_UNWIND_ = 0xC0000027, STATUS_ARRAY_BOUNDS_EXCEEDED_ = 0xC000008C,
-                STATUS_FLOAT_DENORMAL_OPERAND_ = 0xC000008D, STATUS_FLOAT_DIVIDE_BY_ZERO_ = 0xC000008E, STATUS_FLOAT_INEXACT_RESULT_ = 0xC000008F,
-                STATUS_FLOAT_INVALID_OPERATION_ = 0xC0000090, STATUS_FLOAT_OVERFLOW_ = 0xC0000091, STATUS_FLOAT_STACK_CHECK_ = 0xC0000092,
-                STATUS_FLOAT_UNDERFLOW_ = 0xC0000093, STATUS_INTEGER_DIVIDE_BY_ZERO_ = 0xC0000094, STATUS_INTEGER_OVERFLOW_ = 0xC0000095,
-                STATUS_FLOAT_MULTIPLE_TRAPS_ = 0xC00002B5;
-constexpr ULONG KMODE_EXCEPTION_NOT_HANDLED = 0x1E;
+#define STATUS_BREAKPOINT_ ((ULONG)0x80000003)
+#define STATUS_SINGLE_STEP_ ((ULONG)0x80000004)
+#define STATUS_DATATYPE_MISALIGNMENT_ ((ULONG)0x80000002)
+#define STATUS_ACCESS_VIOLATION_ ((ULONG)0xC0000005)
+#define STATUS_ILLEGAL_INSTRUCTION_ ((ULONG)0xC000001D)
+#define STATUS_NONCONTINUABLE_EXCEPTION_ ((ULONG)0xC0000025)
+#define STATUS_INVALID_DISPOSITION_ ((ULONG)0xC0000026)
+#define STATUS_UNWIND_ ((ULONG)0xC0000027)
+#define STATUS_ARRAY_BOUNDS_EXCEEDED_ ((ULONG)0xC000008C)
+#define STATUS_FLOAT_DENORMAL_OPERAND_ ((ULONG)0xC000008D)
+#define STATUS_FLOAT_DIVIDE_BY_ZERO_ ((ULONG)0xC000008E)
+#define STATUS_FLOAT_INEXACT_RESULT_ ((ULONG)0xC000008F)
+#define STATUS_FLOAT_INVALID_OPERATION_ ((ULONG)0xC0000090)
+#define STATUS_FLOAT_OVERFLOW_ ((ULONG)0xC0000091)
+#define STATUS_FLOAT_STACK_CHECK_ ((ULONG)0xC0000092)
+#define STATUS_FLOAT_UNDERFLOW_ ((ULONG)0xC0000093)
+#define STATUS_INTEGER_DIVIDE_BY_ZERO_ ((ULONG)0xC0000094)
+#define STATUS_INTEGER_OVERFLOW_ ((ULONG)0xC0000095)
+#define STATUS_FLOAT_MULTIPLE_TRAPS_ ((ULONG)0xC00002B5)
+#define KMODE_EXCEPTION_NOT_HANDLED ((ULONG)0x1E)
 
 typedef struct _EXCEPTION_RECORD {
     ULONG ExceptionCode;
@@ -28,10 +43,11 @@ typedef struct _EXCEPTION_RECORD {
 } EXCEPTION_RECORD, *PEXCEPTION_RECORD;
 XK_SIZE(EXCEPTION_RECORD, 0x50);
 
-struct EXCEPTION_REGISTRATION {
-    EXCEPTION_REGISTRATION *Next;
+typedef struct _EXCEPTION_REGISTRATION {
+    struct _EXCEPTION_REGISTRATION *Next;
     ULONG(__cdecl *Handler)(PEXCEPTION_RECORD, PVOID, PCONTEXT, PVOID);
-};
+} EXCEPTION_REGISTRATION;
+
 #define EXCEPTION_CHAIN_END ((EXCEPTION_REGISTRATION *)0xFFFFFFFF)
 enum { ExceptionContinueExecution, ExceptionContinueSearch, ExceptionNestedException, ExceptionCollidedUnwind };
 
@@ -39,8 +55,12 @@ static volatile ULONG DispatchDepth; // traps being dispatched, nested (a cascad
 volatile ULONG ExceptionsDispatched; // diagnostics
 
 // The head of the current thread's handler chain (FS:0).
-static EXCEPTION_REGISTRATION *&ExceptionListHead() {
-    return *(EXCEPTION_REGISTRATION **)&KiPcr.NtTib.ExceptionList;
+static inline EXCEPTION_REGISTRATION *GetExceptionListHead(void) {
+    return (EXCEPTION_REGISTRATION *)KiPcr.NtTib.ExceptionList;
+}
+
+static inline void SetExceptionListHead(EXCEPTION_REGISTRATION *head) {
+    KiPcr.NtTib.ExceptionList = (PVOID)head;
 }
 
 // A handler runs with a guard frame of the dispatcher on top of the chain (spec/stock/14, "Dispatch"): {Next, guard handler, the frame whose handler runs}. An
@@ -48,19 +68,19 @@ static EXCEPTION_REGISTRATION *&ExceptionListHead() {
 // an unwind handler meets the unwind guard, which answers CollidedUnwind. Both hand back the guarded frame. The guard is also the frame a title's C++ runtime
 // saves before it calls RtlUnwind from a handler and links back on top afterwards (with Next = the unwind's target): without it, that runtime links the target
 // frame to itself.
-struct EXCEPTION_GUARD {
+typedef struct _EXCEPTION_GUARD {
     EXCEPTION_REGISTRATION Registration;
     EXCEPTION_REGISTRATION *Establisher;
-};
+} EXCEPTION_GUARD;
 
-static ULONG __cdecl ExceptionGuard(PEXCEPTION_RECORD Record, PVOID Frame, PCONTEXT, PVOID DispatcherContext) {
+static ULONG __cdecl ExceptionGuard(PEXCEPTION_RECORD Record, PVOID Frame, PCONTEXT Context, PVOID DispatcherContext) {
     if (Record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND))
         return ExceptionContinueSearch;
     *(EXCEPTION_REGISTRATION **)DispatcherContext = ((EXCEPTION_GUARD *)Frame)->Establisher;
     return ExceptionNestedException;
 }
 
-static ULONG __cdecl UnwindGuard(PEXCEPTION_RECORD Record, PVOID Frame, PCONTEXT, PVOID DispatcherContext) {
+static ULONG __cdecl UnwindGuard(PEXCEPTION_RECORD Record, PVOID Frame, PCONTEXT Context, PVOID DispatcherContext) {
     if (!(Record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)))
         return ExceptionContinueSearch;
     *(EXCEPTION_REGISTRATION **)DispatcherContext = ((EXCEPTION_GUARD *)Frame)->Establisher;
@@ -68,27 +88,27 @@ static ULONG __cdecl UnwindGuard(PEXCEPTION_RECORD Record, PVOID Frame, PCONTEXT
 }
 
 // Call Frame's handler under a guard frame; the guard is unlinked again from the top of the chain afterwards.
-[[gnu::noinline]] static ULONG KiExecuteHandler(PEXCEPTION_RECORD Record, EXCEPTION_REGISTRATION *Frame, PCONTEXT Context, PVOID DispatcherContext,
-                                                ULONG(__cdecl *Guard)(PEXCEPTION_RECORD, PVOID, PCONTEXT, PVOID)) {
+static __attribute__((noinline)) ULONG KiExecuteHandler(PEXCEPTION_RECORD Record, EXCEPTION_REGISTRATION *Frame, PCONTEXT Context, PVOID DispatcherContext,
+                                                        ULONG(__cdecl *Guard)(PEXCEPTION_RECORD, PVOID, PCONTEXT, PVOID)) {
     volatile EXCEPTION_GUARD guard;
-    guard.Registration.Next = ExceptionListHead();
+    guard.Registration.Next = GetExceptionListHead();
     guard.Registration.Handler = Guard;
     guard.Establisher = Frame;
-    ExceptionListHead() = (EXCEPTION_REGISTRATION *)&guard.Registration;
+    SetExceptionListHead((EXCEPTION_REGISTRATION *)&guard.Registration);
     ULONG disposition = Frame->Handler(Record, Frame, Context, DispatcherContext);
-    ExceptionListHead() = ExceptionListHead()->Next;
+    SetExceptionListHead(GetExceptionListHead()->Next);
     return disposition;
 }
 
 // Walk the registration chain; TRUE when a handler asked to continue execution.
 static BOOLEAN DispatchException(PEXCEPTION_RECORD Record, PCONTEXT Context) {
     ExceptionsDispatched = ExceptionsDispatched + 1;
-    EXCEPTION_REGISTRATION *nested = nullptr; // the highest frame whose handler was running when this one was raised
+    EXCEPTION_REGISTRATION *nested = NULL; // the highest frame whose handler was running when this one was raised
 #if H720_WATCHDOG
-    EXCEPTION_REGISTRATION *prev = nullptr;
+    EXCEPTION_REGISTRATION *prev = NULL;
     ULONG steps = 0;
 #endif
-    for (EXCEPTION_REGISTRATION *r = ExceptionListHead(); r && r != EXCEPTION_CHAIN_END; r = r->Next) {
+    for (EXCEPTION_REGISTRATION *r = GetExceptionListHead(); r && r != EXCEPTION_CHAIN_END; r = r->Next) {
 #if H720_WATCHDOG
         if (++steps > 32 || r == prev || ((ULONG)r & 3) || (ULONG)r < 0x10000)
             break; // corrupt, cyclic, or runaway SEH chain (#1476)
@@ -102,16 +122,16 @@ static BOOLEAN DispatchException(PEXCEPTION_RECORD Record, PCONTEXT Context) {
         if (((ULONG)r & 3) || (ULONG)r < 0x10000)
             break; // corrupt chain
 #endif
-        EXCEPTION_REGISTRATION *dispatcherContext = nullptr;
+        EXCEPTION_REGISTRATION *dispatcherContext = NULL;
         ULONG disposition = KiExecuteHandler(Record, r, Context, &dispatcherContext, ExceptionGuard);
         if (r == nested) { // past the frames of the handler this exception was raised in
             Record->ExceptionFlags &= ~EXCEPTION_NESTED_CALL;
-            nested = nullptr;
+            nested = NULL;
         }
         if (disposition == ExceptionContinueExecution) {
             if (Record->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
-                EXCEPTION_RECORD nested = {STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, Record, Record->ExceptionAddress, 0, {}};
-                KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED, nested.ExceptionCode, (ULONG)nested.ExceptionAddress, Record->ExceptionCode, 0);
+                EXCEPTION_RECORD nestedRecord = {STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, Record, Record->ExceptionAddress, 0, {0}};
+                KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED, nestedRecord.ExceptionCode, (ULONG)nestedRecord.ExceptionAddress, Record->ExceptionCode, 0);
             }
             return TRUE;
         }
@@ -128,7 +148,7 @@ static BOOLEAN DispatchException(PEXCEPTION_RECORD Record, PCONTEXT Context) {
     return FALSE;
 }
 
-[[noreturn]] static void KiUnhandled(PEXCEPTION_RECORD Record, ULONG vector, ULONG errorCode) {
+static XK_NORETURN void KiUnhandled(PEXCEPTION_RECORD Record, ULONG vector, ULONG errorCode) {
     LastExceptionVector = vector;
     LastExceptionCode = errorCode;
     LastExceptionEip = (ULONG)Record->ExceptionAddress;
@@ -169,17 +189,17 @@ NTSTATUS SetTrapHandler(BOOLEAN (*Handler)(OXOS_TRAP_FRAME *Frame, void *Context
     return STATUS_SUCCESS;
 }
 
-void ForgetTrapHandler() {
-    TrapHandler = nullptr;
+void ForgetTrapHandler(void) {
+    TrapHandler = NULL;
 }
 
-extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
+XBAPI void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
     // #1489: Capture %cr2 immediately on #PF entry (IF=0) before hooks, the interrupt re-enable, or nested faults can clobber it.
     ULONG faultCr2 = 0;
     if (Frame->Vector == 14)
         __asm__ volatile("mov %%cr2, %0" : "=r"(faultCr2));
-    auto handler = TrapHandler;
-    if ((Frame->Vector == 14 || Frame->Vector == 1) && handler && handler(reinterpret_cast<OXOS_TRAP_FRAME *>(Frame), TrapContext))
+    BOOLEAN (*handler)(OXOS_TRAP_FRAME *, void *) = TrapHandler;
+    if ((Frame->Vector == 14 || Frame->Vector == 1) && handler && handler((OXOS_TRAP_FRAME *)Frame, TrapContext))
         return; // trap handler took it
     // A page fault in the S-list pop's read of an entry another thread popped and freed meanwhile: the pop starts over (spec/stock/14, "Page faults").
     if (Frame->Vector == 14 && KiRestartSListPop(&Frame->Eip, (Frame->EFlags & 0x200) != 0))
@@ -192,7 +212,7 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
             KeBugCheckEx(0x0A, faultCr2, Frame->EFlags & 0x200 ? irql : 0xFF, (Frame->ErrorCode >> 1) & 1, Frame->Eip);
         }
     }
-    EXCEPTION_RECORD record = {};
+    EXCEPTION_RECORD record = {0};
     record.ExceptionAddress = (PVOID)Frame->Eip;
     ULONG vector = Frame->Vector;
     if (vector == 0x2D) {
@@ -202,7 +222,7 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
         ULONG service = Frame->Eax;
         if (service == 1 || service == 3 || service == 4 || service == 7 || service == 8 || service == 0xB) {
             if (service == 1 || service == 0xB) {
-                auto text = (const USHORT *)Frame->Ecx; // STRING: Length, MaximumLength, Buffer
+                const USHORT *text = (const USHORT *)Frame->Ecx; // STRING: Length, MaximumLength, Buffer
                 if (text && text[0])
                     PrintDebugString(*(const char *const *)(text + 2), text[0]);
                 Frame->Eax = 0;
@@ -233,13 +253,12 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
         record.NumberParameters = 2;
         record.ExceptionInformation[1] = 0xFFFFFFFF;
         break;
-    case 14: {
+    case 14:
         record.ExceptionCode = STATUS_ACCESS_VIOLATION_;
         record.NumberParameters = 2;
         record.ExceptionInformation[0] = (Frame->ErrorCode >> 1) & 1; // 1 = write
         record.ExceptionInformation[1] = faultCr2;
         break;
-    }
     case 16:
     case 19: record.ExceptionCode = FloatStatusCode((UCHAR)vector); break;
     case 17: record.ExceptionCode = STATUS_DATATYPE_MISALIGNMENT_; break;
@@ -295,7 +314,7 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
         XK_SERIAL("    eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx efl %08lx\n", Frame->Eax, Frame->Ebx, Frame->Ecx,
                   Frame->Edx, Frame->Esi, Frame->Edi, Frame->Ebp, context.Esp, Frame->EFlags);
 #if XK_DEBUG_SERIAL
-        UCHAR code[12] = {};
+        UCHAR code[12] = {0};
 #ifndef XK_HOST_TEST
         for (ULONG i = 0; i < 12u; i++) {
             ULONG va = Frame->Eip + i;
@@ -310,13 +329,14 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
         __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
         XK_SERIAL("    code %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x; cr0 %08lx cr4 %08lx\n", code[0], code[1], code[2], code[3], code[4],
                   code[5], code[6], code[7], code[8], code[9], code[10], code[11], cr0, cr4);
-        [[maybe_unused]] auto stack = (const ULONG *)context.Esp;
+        __attribute__((unused)) const ULONG *stack = (const ULONG *)context.Esp;
         XK_SERIAL("    stack %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n", stack[0], stack[1], stack[2], stack[3], stack[4], stack[5], stack[6],
                   stack[7]);
-        WD_SAVE_TRAP_FRAME(Frame); LastExceptionEsp = context.Esp;
+        WD_SAVE_TRAP_FRAME(Frame);
+        LastExceptionEsp = context.Esp;
         KiUnhandled(&record, vector, Frame->ErrorCode);
     }
-    cli(); // cli-bounded: returns to exceptions.S trap epilogue iretd
+    cli(); /* cli-bounded: returns to exceptions.S trap epilogue iretd */
     if (context.Esp != (ULONG)(&Frame->EFlags + 1))
         KiContinueContext(&context);
     Frame->Edi = context.Edi;
@@ -331,7 +351,7 @@ extern "C" void KiDispatchTrap(KTRAP_FRAME_XK *Frame) {
 }
 
 // Called by RtlRaiseException with the caller's context.
-extern "C" [[noreturn]] void KiRaiseException(PEXCEPTION_RECORD Record, PCONTEXT Context) {
+XBAPI XK_NORETURN void KiRaiseException(PEXCEPTION_RECORD Record, PCONTEXT Context) {
     Record->ExceptionAddress = (PVOID)Context->Eip;
     if (!DispatchException(Record, Context)) {
         LastExceptionEsp = Context->Esp;
@@ -342,19 +362,21 @@ extern "C" [[noreturn]] void KiRaiseException(PEXCEPTION_RECORD Record, PCONTEXT
 
 // Called by RtlUnwind: run the handlers between the top of the chain and TargetFrame with EXCEPTION_UNWINDING, unlink them, then resume at TargetIp (or the
 // RtlUnwind caller) with Eax = ReturnValue.
-extern "C" [[noreturn]] void KiUnwind(EXCEPTION_REGISTRATION *TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD Record, PVOID ReturnValue, PCONTEXT Context) {
+XBAPI XK_NORETURN void KiUnwind(EXCEPTION_REGISTRATION *TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD Record, PVOID ReturnValue, PCONTEXT Context) {
     EXCEPTION_RECORD local;
     if (!Record) {
-        local = {STATUS_UNWIND_, 0, nullptr, (PVOID)Context->Eip, 0, {}};
+        memset(&local, 0, sizeof(local));
+        local.ExceptionCode = STATUS_UNWIND_;
+        local.ExceptionAddress = (PVOID)Context->Eip;
         Record = &local;
     }
     Record->ExceptionFlags |= EXCEPTION_UNWINDING | (TargetFrame ? 0 : EXCEPTION_EXIT_UNWIND);
-    EXCEPTION_REGISTRATION *r = ExceptionListHead();
+    EXCEPTION_REGISTRATION *r = GetExceptionListHead();
 #if H720_WATCHDOG
-    EXCEPTION_REGISTRATION *prev = nullptr;
+    EXCEPTION_REGISTRATION *prev = NULL;
     ULONG steps = 0;
 #endif
-    while (r && r != EXCEPTION_CHAIN_END && r != TargetFrame) { // cli-bounded: KiUnwind runs outside trap-epilogue cli window
+    while (r && r != EXCEPTION_CHAIN_END && r != TargetFrame) { /* cli-bounded: KiUnwind runs outside trap-epilogue cli window */
 #if H720_WATCHDOG
         if (++steps > 32 || r == prev || ((ULONG)r & 3) || (ULONG)r < 0x10000)
             break;
@@ -368,7 +390,7 @@ extern "C" [[noreturn]] void KiUnwind(EXCEPTION_REGISTRATION *TargetFrame, PVOID
         if (((ULONG)r & 3) || (ULONG)r < 0x10000)
             break;
 #endif
-        EXCEPTION_REGISTRATION *dispatcherContext = nullptr;
+        EXCEPTION_REGISTRATION *dispatcherContext = NULL;
         ULONG disposition = KiExecuteHandler(Record, r, Context, &dispatcherContext, UnwindGuard);
         if (disposition == ExceptionCollidedUnwind) {
             r = dispatcherContext; // another unwind already ran the handlers up to there: carry on from its frame
@@ -376,7 +398,7 @@ extern "C" [[noreturn]] void KiUnwind(EXCEPTION_REGISTRATION *TargetFrame, PVOID
             KeBugCheckEx(KMODE_EXCEPTION_NOT_HANDLED, STATUS_INVALID_DISPOSITION_, (ULONG)r->Handler, disposition, Record->ExceptionCode);
         }
         r = r->Next;
-        ExceptionListHead() = r;
+        SetExceptionListHead(r);
     }
     if (TargetIp)
         Context->Eip = (ULONG)TargetIp;
@@ -392,7 +414,7 @@ extern "C" [[noreturn]] void KiUnwind(EXCEPTION_REGISTRATION *TargetFrame, PVOID
 XBAPI void NTAPI RtlRaiseException(PEXCEPTION_RECORD ExceptionRecord); // arch/exceptions.S
 
 XBAPI void NTAPI RtlRaiseStatus(NTSTATUS Status) {
-    EXCEPTION_RECORD r = {(ULONG)Status, EXCEPTION_NONCONTINUABLE, nullptr, nullptr, 0, {}};
+    EXCEPTION_RECORD r = {(ULONG)Status, EXCEPTION_NONCONTINUABLE, NULL, NULL, 0, {0}};
     RtlRaiseException(&r);
 }
 
@@ -440,10 +462,8 @@ XBAPI USHORT NTAPI RtlCaptureStackBackTrace(ULONG FramesToSkip, ULONG FramesToCa
 }
 
 XBAPI void NTAPI RtlGetCallersAddress(PVOID *CallersAddress, PVOID *CallersCaller) {
-    PVOID frames[3] = {};
+    PVOID frames[3] = {0};
     ULONG n = RtlWalkFrameChain(frames, 3, 0);
-    *CallersAddress = n > 1 ? frames[1] : nullptr;
-    *CallersCaller = n > 2 ? frames[2] : nullptr;
+    *CallersAddress = n > 1 ? frames[1] : NULL;
+    *CallersCaller = n > 2 ? frames[2] : NULL;
 }
-
-} // namespace xk::core
