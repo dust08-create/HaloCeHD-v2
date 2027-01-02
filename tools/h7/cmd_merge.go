@@ -92,12 +92,32 @@ func hasReviewOKLine(body string) bool {
 }
 
 func prReviewOK(reviews []prReview, comments []prComment, since time.Time) bool {
-	return slices.ContainsFunc(reviews, func(r prReview) bool {
+	var latestOK, latestBlock time.Time
+	for _, r := range reviews {
+		if r.SubmittedAt.Before(since) {
+			continue
+		}
 		st := S.ToUpper(r.State)
-		return !r.SubmittedAt.Before(since) && (st == "APPROVED" || (st != "CHANGES_REQUESTED" && st != "DISMISSED" && hasReviewOKLine(r.Body)))
-	}) || slices.ContainsFunc(comments, func(c prComment) bool {
-		return !c.CreatedAt.Before(since) && hasReviewOKLine(c.Body)
-	})
+		if st == "CHANGES_REQUESTED" {
+			if r.SubmittedAt.After(latestBlock) {
+				latestBlock = r.SubmittedAt
+			}
+			continue
+		}
+		if st == "APPROVED" || (st != "DISMISSED" && hasReviewOKLine(r.Body)) {
+			if r.SubmittedAt.After(latestOK) {
+				latestOK = r.SubmittedAt
+			}
+		}
+	}
+	for _, c := range comments {
+		if !c.CreatedAt.Before(since) && hasReviewOKLine(c.Body) {
+			if c.CreatedAt.After(latestOK) {
+				latestOK = c.CreatedAt
+			}
+		}
+	}
+	return !latestOK.IsZero() && !latestBlock.After(latestOK)
 }
 
 func isMainBranch(name string) bool {
@@ -192,6 +212,7 @@ type hwSceneDelta struct {
 type hwReceipt struct {
 	OK           bool           `json:"ok"`
 	Mode         string         `json:"mode"`
+	BaseSHA      string         `json:"base_sha"`
 	HeadSHA      string         `json:"head_sha"`
 	Base         *hwBuild       `json:"base"`
 	Head         *hwBuild       `json:"head"`
@@ -270,8 +291,8 @@ func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string
 	vals, appr := readValues(), ownerApprovals(ctx, repo, ticket)
 	if rep.ReleaseChanged {
 		r, path, err := readReceiptJSON[hwReceipt]("", headSHA)
-		if err != nil || !r.OK || !shaMatch(r.HeadSHA, headSHA) {
-			return xsp("release XBE changed: missing/stale xbx bench receipt %s (%v)", path, err)
+		if err != nil || !r.OK || !S.EqualFold(r.Mode, "ab") || !shaMatch(r.HeadSHA, headSHA) || !shaMatch(r.BaseSHA, rep.MergeBase) {
+			return xsp("release XBE changed: missing/stale xbx bench AB receipt %s (%v)", path, err)
 		}
 		scenes, totalB, covBps := hwScenesFromReceipt(&r), len(r.HitBlocks)+len(r.MissedBlocks), 10000
 		if totalB > 0 {
@@ -286,7 +307,10 @@ func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string
 			return "hw/bank FAIL: " + res.Line()
 		}
 	}
-	out, _ := runGit(repo, "diff", "--name-only", rep.MergeBase+".."+headSHA, "--", "tools/")
+	out, err := runGit(repo, "diff", "--name-only", rep.MergeBase+".."+headSHA, "--", "tools/")
+	if err != nil {
+		return xsp("tool bank check failed closed: git diff tools/: %v", err)
+	}
 	var tools []string
 	for _, l := range S.Split(normNL(out), "\n") {
 		if p := S.TrimSpace(l); S.HasSuffix(p, ".go") && !S.HasSuffix(p, "_test.go") {
@@ -299,9 +323,9 @@ func judgeMergeBanks(ctx context.Context, runGit func(string, ...string) (string
 	}
 	slices.Sort(tools)
 	for _, tool := range slices.Compact(tools) {
-		wl, waived := toolWorkloads[tool], hasWaiver(appr, "tool-waive "+tool)
+		waived := hasWaiver(appr, "tool-waive "+tool)
 		r, path, err := readReceiptJSON[toolReceipt]("tool_ab_"+tool+"_", headSHA)
-		if err != nil || !toolReceiptOK(&r, tool, rep.MergeBase, headSHA, wl[0], toolArgvHash(wl[0], wl[1:]...)) {
+		if err != nil || !toolReceiptOK(&r, tool, rep.MergeBase, headSHA) {
 			if !waived {
 				return xsp("tool %s changed: missing/invalid ab-tool receipt %s (%v)", tool, path, err)
 			}

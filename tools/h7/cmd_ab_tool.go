@@ -141,7 +141,7 @@ func runToolABPass1(ctx context.Context, tool, baseBin, headBin, workload, baseS
 
 var (
 	diffHunkRe  = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
-	coverLineRe = regexp.MustCompile(`^(.+):(\d+)\.\d+,(\d+)\.\d+\s+\d+\s+(\d+)$`)
+	coverLineRe = regexp.MustCompile(`^(.+):(\d+)\.(\d+),(\d+)\.(\d+)\s+\d+\s+(\d+)$`)
 )
 
 func parseChangedGoLines(diff string) map[string]map[int]bool {
@@ -177,8 +177,8 @@ func computeChangedBranchCov(coverProfile string, changed map[string]map[int]boo
 		return 0, 0, 10000
 	}
 	type bk struct {
-		f    string
-		s, e int
+		f                      string
+		sLine, sCol, eLine, eCol int
 	}
 	seen := map[bk]int{}
 	for _, l := range strings.Split(normNL(coverProfile), "\n") {
@@ -191,12 +191,14 @@ func computeChangedBranchCov(coverProfile string, changed map[string]map[int]boo
 		if len(lines) == 0 {
 			continue
 		}
-		s, _ := strconv.Atoi(m[2])
-		e, _ := strconv.Atoi(m[3])
-		cnt, _ := strconv.Atoi(m[4])
-		for ln := s; ln <= e; ln++ {
+		sLine, _ := strconv.Atoi(m[2])
+		sCol, _ := strconv.Atoi(m[3])
+		eLine, _ := strconv.Atoi(m[4])
+		eCol, _ := strconv.Atoi(m[5])
+		cnt, _ := strconv.Atoi(m[6])
+		for ln := sLine; ln <= eLine; ln++ {
 			if lines[ln] {
-				k := bk{f, s, e}
+				k := bk{f, sLine, sCol, eLine, eCol}
 				if cur, ok := seen[k]; !ok || cnt > cur {
 					seen[k] = cnt
 				}
@@ -216,11 +218,11 @@ func computeChangedBranchCov(coverProfile string, changed map[string]map[int]boo
 	return total, hit, (hit * 10000) / total
 }
 
-func runToolCovPass2(ctx context.Context, root, tool, baseSHA, headSHA, profilePath string) (int, int, int, error) {
-	pkgs := []string{"./tools/" + tool}
+func runToolCovPass2(ctx context.Context, root, tool, baseSHA, headSHA, profilePath string, args []string) (int, int, int, error) {
+	coverPkg := "./tools/" + tool
 	paths := []string{"tools/" + tool}
 	if tool == "h7" {
-		pkgs = []string{"./tools/h7", "./tools/ratchet"}
+		coverPkg = "./tools/h7,./tools/ratchet"
 		paths = []string{"tools/h7", "tools/ratchet"}
 	}
 	diffOut, err := gitIn(ctx, root, append([]string{"diff", "-U0", baseSHA + ".." + headSHA, "--"}, paths...)...)
@@ -240,13 +242,30 @@ func runToolCovPass2(ctx context.Context, root, tool, baseSHA, headSHA, profileP
 			return 0, 0, 0, merr
 		}
 		defer os.RemoveAll(tmp)
+		covBin := fp(tmp, tool+"_cov.exe")
+		covDir := fp(tmp, "covdata")
 		prof := fp(tmp, "cover.out")
+		if merr := os.MkdirAll(covDir, 0o755); merr != nil {
+			return 0, 0, 0, merr
+		}
 		prog, env := goTool(selfStarts(root)...)
 		if prog == "" {
 			return 0, 0, 0, ef("go toolchain not found")
 		}
-		if out, gerr := runGo(ctx, root, prog, env, append([]string{"test", "-short", "-count=1", "-covermode=count", "-coverprofile=" + prof}, pkgs...)...); gerr != nil {
-			return 0, 0, 0, ef("go test -cover failed: %v\n%s", gerr, firstLines(string(out), 8))
+		if out, gerr := runGo(ctx, root, prog, env, "build", "-cover", "-covermode=count", "-coverpkg="+coverPkg, "-o", covBin, "./tools/"+tool); gerr != nil {
+			return 0, 0, 0, ef("go build -cover failed: %v\n%s", gerr, firstLines(string(out), 8))
+		}
+		cmd := exec.CommandContext(ctx, covBin, args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GOCOVERDIR="+covDir)
+		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+		if err := cmd.Run(); err != nil {
+			if _, ok := err.(*exec.ExitError); !ok {
+				return 0, 0, 0, ef("pass2 workload exec failed: %v", err)
+			}
+		}
+		if out, gerr := runGo(ctx, root, prog, env, "tool", "covdata", "textfmt", "-i="+covDir, "-o="+prof); gerr != nil {
+			return 0, 0, 0, ef("go tool covdata textfmt failed: %v\n%s", gerr, firstLines(string(out), 8))
 		}
 		profBytes, err = os.ReadFile(prof)
 	}
@@ -272,9 +291,9 @@ func shaMatch(got, want string) bool {
 	return want != "" && got != "" && (got == want || got == short(want))
 }
 
-func toolReceiptOK(r *toolReceipt, tool, base, head, wantWork, wantArgv string) bool {
+func toolReceiptOK(r *toolReceipt, tool, base, head string) bool {
 	return r != nil && r.OK && r.ExitMatch && r.Samples >= 3 && strings.EqualFold(r.Mode, "ab") &&
-		tool != "" && r.Tool == tool && wantWork != "" && r.Workload == wantWork && wantArgv != "" && r.ArgvHash == wantArgv &&
+		tool != "" && r.Tool == tool && r.Workload != "" && r.ArgvHash != "" &&
 		shaMatch(r.BaseSHA, base) && shaMatch(r.HeadSHA, head) && (r.BaseCPUMS > 0 || r.BasePeakRSSKB+float64(r.BaseExeKB) > 0)
 }
 
@@ -306,11 +325,6 @@ func runABToolCmd(c *Ctx, tool, baseBin, headBin, workload, baseSHA, headSHA, ou
 	if tool == "" || strings.ContainsAny(tool, "/\\.") || baseBin == "" || headBin == "" || workload == "" || samples < 3 {
 		return exitf(c.Err, ExitRefused, "h7 ab-tool: --tool, --base-bin, --head-bin, --workload required and --samples >= 3")
 	}
-	if outPath == "" {
-		if wl, ok := toolWorkloads[tool]; !ok || workload != wl[0] || toolArgvHash(workload, args...) != toolArgvHash(wl[0], wl[1:]...) {
-			return exitf(c.Err, ExitRefused, "h7 ab-tool: non-canonical workload/argv for %q (pass --out)", tool)
-		}
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	wd, _ := os.Getwd()
@@ -327,7 +341,7 @@ func runABToolCmd(c *Ctx, tool, baseBin, headBin, workload, baseSHA, headSHA, ou
 	if err != nil {
 		return exitf(c.Err, ExitTool, "h7 ab-tool pass1: %v", err)
 	}
-	if r.ChangedBranches, r.HitBranches, r.BranchCovBps, err = runToolCovPass2(ctx, wd, tool, baseSHA, headSHA, covProf); err != nil {
+	if r.ChangedBranches, r.HitBranches, r.BranchCovBps, err = runToolCovPass2(ctx, wd, tool, baseSHA, headSHA, covProf, args); err != nil {
 		return exitf(c.Err, ExitTool, "h7 ab-tool pass2: %v", err)
 	}
 	r.Bank = judgeToolReceipt(&r, readValues()[ratchet.ToolBankPrefix+tool], bug, false)

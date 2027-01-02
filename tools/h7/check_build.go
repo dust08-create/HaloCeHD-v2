@@ -22,7 +22,7 @@ import (
 const gateTag = "gate"
 
 var (
-	buildCode   = []string{"tools/h7/build.go", "tools/h7/build_xbe.go", "tools/h7/recipe.go", "tools/h7/kernel.go", "tools/h7/toolpath.go"}
+	buildCode   = []string{"tools/h7/build.go", "tools/h7/build_xbe.go", "tools/h7/check_build.go", "tools/h7/recipe.go", "tools/h7/kernel.go", "tools/h7/toolpath.go"}
 	buildInputs = append([]string{"src/**"}, buildCode...)
 )
 

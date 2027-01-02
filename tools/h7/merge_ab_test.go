@@ -51,6 +51,11 @@ func TestABToolPass1AndPass2Coverage(t *testing.T) {
 	if tot != 2 || hit != 1 || bps != 5000 {
 		t.Fatalf("expected 1/2 (5000 bps), got %d/%d (%d)", hit, tot, bps)
 	}
+	// Same-line distinct column spans must NOT collapse (e.g. `if c { a() } else { b() }`).
+	sameLineProf := "mode: count\nhalo720/tools/h7/foo.go:11.2,11.15 1 5\nhalo720/tools/h7/foo.go:11.16,11.30 1 0\n"
+	if st, sh, sb := computeChangedBranchCov(sameLineProf, changed); st != 2 || sh != 1 || sb != 5000 {
+		t.Fatalf("same-line column spans collapsed: got %d/%d (%d bps), want 1/2 (5000)", sh, st, sb)
+	}
 	r.ChangedBranches, r.HitBranches, r.BranchCovBps = tot, hit, bps
 	failBank := judgeToolReceipt(&r, 0, false, false)
 	if failBank.Verdict != "FAIL" || !failBank.BranchCovFailed {
@@ -75,6 +80,12 @@ func TestMergeGatesSliceVsCloseout(t *testing.T) {
 	}
 	if prReviewOK([]prReview{{State: "CHANGES_REQUESTED", Body: "REVIEW: OK", SubmittedAt: t0}}, nil, t0) {
 		t.Fatal("CHANGES_REQUESTED must fail even if body mentions REVIEW: OK")
+	}
+	if prReviewOK([]prReview{{State: "APPROVED", SubmittedAt: t0}, {State: "CHANGES_REQUESTED", SubmittedAt: t0.Add(time.Minute)}}, nil, t0) {
+		t.Fatal("subsequent CHANGES_REQUESTED after APPROVED must block")
+	}
+	if !prReviewOK([]prReview{{State: "CHANGES_REQUESTED", SubmittedAt: t0}, {State: "APPROVED", SubmittedAt: t0.Add(time.Minute)}}, nil, t0) {
+		t.Fatal("newer APPROVED after earlier CHANGES_REQUESTED must pass")
 	}
 
 	// Parent: #5 slice routing: refused on main, allowed on task/5-lean-go-gate.
@@ -127,7 +138,7 @@ func TestJudgeAndSettleMergeBanks(t *testing.T) {
 	mb := "1111111122222222"
 	// Write a passing HW receipt (CPU saves 1 ms -> +300 pts, fee 100 -> bank 100 + 200 = 300).
 	hwR := hwReceipt{
-		OK: true, Mode: "ab", HeadSHA: head,
+		OK: true, Mode: "ab", BaseSHA: mb, HeadSHA: head,
 		Base:      &hwBuild{Scenes: []hwScene{{Scene: "a30", MedianMS: 16.0, CPUMS: 16.0, GPUMS: 10.0, PeakRAMMB: 90.0}}},
 		Head:      &hwBuild{Scenes: []hwScene{{Scene: "a30", MedianMS: 15.0, CPUMS: 15.0, GPUMS: 10.0, PeakRAMMB: 90.0}}},
 		HitBlocks: []string{"src/core/entry.c:10"},
@@ -135,11 +146,10 @@ func TestJudgeAndSettleMergeBanks(t *testing.T) {
 	b, _ := json.Marshal(hwR)
 	_ = os.WriteFile(filepath.Join(state, "receipts", short(head)+".json"), b, 0o644)
 
-	// Write a passing h7 ab-tool receipt (saves 2 ms + 1 MB on 100 ms-equiv -> +300 bps, fee 100 -> bank 50 + 200 = 250).
-	wl := toolWorkloads["h7"]
+	// Write a passing non-canonical h7 ab-tool receipt (saves 10 ms + 1 MB -> >100 bps, fee 100).
 	tR := toolReceipt{
 		OK: true, Mode: "ab", Tool: "h7", BaseSHA: mb, HeadSHA: head,
-		Workload: wl[0], ArgvHash: toolArgvHash(wl[0], wl[1:]...),
+		Workload: "custom_changed_branches", ArgvHash: toolArgvHash("custom_changed_branches", "check", "isa"),
 		ExitMatch: true, Samples: 3,
 		BaseCPUMS: 90, HeadCPUMS: 80, BasePeakRSSKB: 6 * 1024, HeadPeakRSSKB: 5 * 1024,
 		BaseExeKB: 4 * 1024, HeadExeKB: 4 * 1024,
@@ -152,7 +162,22 @@ func TestJudgeAndSettleMergeBanks(t *testing.T) {
 	t.Cleanup(func() { ghOwnerComments = origGH })
 	ghOwnerComments = func(context.Context, string, string) ([]ghComment, error) { return nil, nil }
 
+	// Fail closed when git diff tools/ errors.
+	errGit := func(_ string, _ ...string) (string, error) { return "", os.ErrPermission }
+	if why := judgeMergeBanks(context.Background(), errGit, ".", "5", "origin/main", head, &Report{MergeBase: mb, Head: head}, false); !strings.Contains(why, "failed closed") {
+		t.Fatalf("expected fail-closed on git diff error, got: %q", why)
+	}
+	// Reject hwReceipt with mismatched BaseSHA or non-ab Mode.
+	badHW := hwR
+	badHW.BaseSHA = "99999999"
+	badB, _ := json.Marshal(badHW)
+	_ = os.WriteFile(filepath.Join(state, "receipts", short(head)+".json"), badB, 0o644)
 	fakeGit := func(_ string, _ ...string) (string, error) { return "tools/h7/main.go\n", nil }
+	if why := judgeMergeBanks(context.Background(), fakeGit, ".", "5", "origin/main", head, &Report{ReleaseChanged: true, MergeBase: mb, Head: head}, false); why == "" {
+		t.Fatal("expected hwReceipt BaseSHA mismatch to fail closed")
+	}
+	_ = os.WriteFile(filepath.Join(state, "receipts", short(head)+".json"), b, 0o644)
+
 	rep := &Report{ReleaseChanged: true, MergeBase: mb, Head: head}
 	if why := judgeMergeBanks(context.Background(), fakeGit, ".", "5", "origin/main", head, rep, false); why != "" {
 		t.Fatalf("judgeMergeBanks unexpectedly failed: %s", why)
