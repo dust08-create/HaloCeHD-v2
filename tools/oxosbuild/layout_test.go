@@ -175,6 +175,29 @@ func TestLayoutFaults(t *testing.T) {
 	}
 }
 
+func TestLayoutKProfZeroByteGate(t *testing.T) {
+	exe := layoutKernel(withTitleCall)
+	for _, sym := range []string{"_H720KProf", "_H720KBench", "_oxos_kprof", "_oxos_kbench", "_XkKBenchRun@8"} {
+		leakedMap := layoutMapOK + " 0001:00000050       " + sym + " 0000000080010250     kprof.obj\n"
+		// -kprof 0 (default KProf=false) must fail closed on every kprof/kbench symbol.
+		if _, err := runLayout(t, exe, leakedMap, nil, ""); err == nil || !strings.Contains(err.Error(), sym) || !strings.Contains(err.Error(), "-kprof 0") {
+			t.Fatalf("-kprof 0 accepted leaked symbol %s: %v", sym, err)
+		}
+		// -kprof 1 (KProf=true) permits kprof/kbench symbols.
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "k.exe"), exe, 0o644)
+		os.WriteFile(filepath.Join(dir, "k.map"), []byte(leakedMap), 0o644)
+		c := layoutConfig{
+			Exe: filepath.Join(dir, "k.exe"), Map: filepath.Join(dir, "k.map"), Dir: dir,
+			BootObjs: []string{"splash.obj"}, BootEntries: []string{"boot_splash::StartSplash"},
+			DataCopy: 0x520, KProf: true,
+		}
+		if _, err := checkLayout(&c); err != nil {
+			t.Fatalf("-kprof 1 rejected symbol %s: %v", sym, err)
+		}
+	}
+}
+
 // coffObject is an i386 COFF object with no section and undefined external symbols: what llvm-nm lists as "U name".
 func coffObject(undefined ...string) []byte {
 	le := binary.LittleEndian

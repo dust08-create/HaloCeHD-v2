@@ -21,6 +21,7 @@ type kernelConfig struct {
 	Probe1   string // H720_PROBE1 (0 or 1)
 	Level2   string // H720_START_LEVEL2 (0 or 1)
 	Watchdog string // H720_WATCHDOG (0 or 1; default 0 for release, 1 for dev/playtest)
+	KProf    string // H720_KPROF (0 or 1; default 0 for release/playtest, 1 for dev)
 	Bespoke  string // H720_BESPOKE (0 or 1; empty defaults to Probe1)
 	Stamp    string // "Dec 13 2026 12:00:00": overrides XK_BUILD_DATE and XK_BUILD_TIME (core/system_time.h); empty: the fixed pair in the source, so the same tree and flags always give the same bytes
 	Jobs     int
@@ -89,11 +90,15 @@ func buildKernel(cfg kernelConfig) error {
 	def0(&b.Probe1)
 	def0(&b.Level2)
 	def0(&b.Watchdog)
+	def0(&b.KProf)
 	if b.Bespoke == "" {
 		b.Bespoke = b.Probe1
 	}
 	if b.Watchdog != "0" && b.Watchdog != "1" {
 		return fmt.Errorf("-watchdog wants 0 or 1, got %q", b.Watchdog)
+	}
+	if b.KProf != "0" && b.KProf != "1" {
+		return fmt.Errorf("-kprof wants 0 or 1, got %q", b.KProf)
 	}
 	if b.Bespoke != "0" && b.Bespoke != "1" {
 		return fmt.Errorf("-bespoke wants 0 or 1, got %q", b.Bespoke)
@@ -123,7 +128,7 @@ func buildKernel(cfg kernelConfig) error {
 		"-ffunction-sections", "-fdata-sections",
 		"-g", "-gdwarf-4", "-mllvm", "-dwarf-linkage-names=Abstract", "-mllvm", "-enable-shrink-wrap=false",
 		"-fdebug-prefix-map=" + filepath.ToSlash(src) + "=/oxos",
-		"-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Isrc", "-DOXOS_KERNEL", "-DH720_WATCHDOG=" + b.Watchdog, "-DH720_BESPOKE=" + b.Bespoke}
+		"-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Isrc", "-DOXOS_KERNEL", "-DH720_WATCHDOG=" + b.Watchdog, "-DH720_KPROF=" + b.KProf, "-DH720_BESPOKE=" + b.Bespoke}
 	cflagsC := slices.Concat(target, []string{"-std=c11",
 		"-DXK_BOOT_SELFTEST=0", "-DXK_RETAIL_MEDIA_POLICY=0", "-DXK_TRACE_IMPORTS=0", "-DXK_DEBUG_SERIAL=0", "-DXK_STATEDUMP=0", "-DXK_REBOOT_TEST=0",
 		"-DXK_GDB=0", "-DXK_GDB_WAIT=0", "-I" + B + "/generated", "-I" + ROOT + "/shared",
@@ -134,7 +139,7 @@ func buildKernel(cfg kernelConfig) error {
 		}
 		cflagsC = append(cflagsC, `-DXK_BUILD_DATE="`+b.Stamp[:11]+`"`, `-DXK_BUILD_TIME="`+b.Stamp[12:]+`"`)
 	}
-	asflags := append(slices.Clone(target), "-Isrc")
+	asflags := append(slices.Clone(target), "-Isrc", "-DH720_KPROF="+b.KProf)
 
 	// Pure C11 kernel sources + minimal assembly stubs (zero C++).
 	var csrcs []string
@@ -227,7 +232,7 @@ func buildKernel(cfg kernelConfig) error {
 		objs = append(objs, o)
 	}
 	// Exports, link, strip.
-	if err := genDefWithWatchdog(filepath.Join(b.kdir, "exports.txt"), filepath.Join(out, "oxoskrnl.def"), b.tool("llvm-nm.exe"), absAll(b.kdir, objs), b.Watchdog == "1"); err != nil {
+	if err := genDefWithFlags(filepath.Join(b.kdir, "exports.txt"), filepath.Join(out, "oxoskrnl.def"), b.tool("llvm-nm.exe"), absAll(b.kdir, objs), b.Watchdog == "1", b.KProf == "1"); err != nil {
 		return err
 	}
 	rsp := filepath.Join(out, "objs.rsp")
@@ -264,7 +269,7 @@ func buildKernel(cfg kernelConfig) error {
 		}
 	}
 	// The checks on the link: a fault fails the build (and removes the kernel, as the Makefile did).
-	lc := layoutConfig{Exe: filepath.Join(out, "oxoskrnl.exe"), Map: filepath.Join(out, "oxoskrnl.map"), Nm: NM, Dir: b.kdir, Objects: objs}
+	lc := layoutConfig{Exe: filepath.Join(out, "oxoskrnl.exe"), Map: filepath.Join(out, "oxoskrnl.map"), Nm: NM, Dir: b.kdir, Objects: objs, KProf: b.KProf == "1"}
 	if err := layoutFromTree(b.kdir, &lc); err != nil {
 		os.Remove(lc.Exe)
 		return err

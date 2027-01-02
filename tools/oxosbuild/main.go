@@ -38,6 +38,7 @@ func main() {
 		fs.StringVar(&c.Probe1, "probe1", "0", "H720_PROBE1")
 		fs.StringVar(&c.Level2, "level2", "0", "H720_START_LEVEL2")
 		fs.StringVar(&c.Watchdog, "watchdog", "0", "H720_WATCHDOG")
+		fs.StringVar(&c.KProf, "kprof", "0", "H720_KPROF")
 		fs.StringVar(&c.Bespoke, "bespoke", "", "H720_BESPOKE (default = probe1)")
 		fs.StringVar(&c.Stamp, "stamp", "", "build stamp")
 		fs.IntVar(&c.Jobs, "j", 8, "parallel compiles")
@@ -52,11 +53,14 @@ func main() {
 		out := fs.String("out", "", ".def file")
 		nm := fs.String("nm", "", "llvm-nm")
 		watchdog := fs.String("watchdog", "0", "include watchdog ordinals 448..451")
+		kprof := fs.String("kprof", "0", "include kprof/kbench ordinals 453..454")
 		fs.Parse(args)
 		if *watchdog != "0" && *watchdog != "1" {
 			err = fmt.Errorf("def -watchdog wants 0 or 1, got %q", *watchdog)
+		} else if *kprof != "0" && *kprof != "1" {
+			err = fmt.Errorf("def -kprof wants 0 or 1, got %q", *kprof)
 		} else {
-			err = genDefWithWatchdog(*table, *out, *nm, fs.Args(), *watchdog == "1")
+			err = genDefWithFlags(*table, *out, *nm, fs.Args(), *watchdog == "1", *kprof == "1")
 		}
 	case "modules":
 		var l modulesLink
@@ -78,18 +82,24 @@ func main() {
 	case "layout":
 		var c layoutConfig
 		tree := fs.String("tree", "", "OXOS kernel dir")
+		kprof := fs.String("kprof", "0", "H720_KPROF (0 forbids kprof/kbench symbols)")
 		fs.StringVar(&c.Exe, "exe", "", "oxoskrnl.exe")
 		fs.StringVar(&c.Map, "map", "", "oxoskrnl.map")
 		fs.StringVar(&c.Nm, "nm", "llvm-nm", "llvm-nm")
 		fs.StringVar(&c.Dir, "dir", "", "object root")
 		fs.Parse(args)
 		c.Objects = fs.Args()
-		if c.Exe == "" || c.Map == "" || *tree == "" {
+		if *kprof != "0" && *kprof != "1" {
+			err = fmt.Errorf("layout -kprof wants 0 or 1, got %q", *kprof)
+		} else if c.Exe == "" || c.Map == "" || *tree == "" {
 			err = fmt.Errorf("layout needs -tree, -exe and -map")
-		} else if err = layoutFromTree(*tree, &c); err == nil {
-			var s string
-			if s, err = checkLayout(&c); err == nil {
-				fmt.Println(s)
+		} else {
+			c.KProf = (*kprof == "1")
+			if err = layoutFromTree(*tree, &c); err == nil {
+				var s string
+				if s, err = checkLayout(&c); err == nil {
+					fmt.Println(s)
+				}
 			}
 		}
 	default:

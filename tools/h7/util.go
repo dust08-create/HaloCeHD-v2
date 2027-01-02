@@ -224,7 +224,7 @@ type ghComment struct {
 	CreatedAt time.Time
 }
 
-var reApproveLine = regexp.MustCompile(`(?mi)^[ \t]*(hw-waive(?:\s+\S+)?|tool-waive(?:\s+\S+)?|cover-waive|playtest-ok(?:\s+\S+)?)[ \t]*$`)
+var reApproveLine = regexp.MustCompile(`(?mi)^[ \t]*(hw-waive(?:\s+\S+)?|kernel-waive(?:\s+\S+)?|tool-waive(?:\s+\S+)?|cover-waive|playtest-ok(?:\s+\S+)?)[ \t]*$`)
 
 // ghOwnerComments is a seam tests replace; production fetches issue comments via gh.
 var ghOwnerComments = func(ctx context.Context, root, ticket string) ([]ghComment, error) {

@@ -463,6 +463,15 @@ func checkKernelPair(ctx context.Context, e *Env) ([]Finding, error) {
 			bad(fb.Name+": H7KRNL bytes mismatch pin "+short(fpPin.SHA), "register kernel via h7 kernel FILE")
 			continue
 		}
+		if fb.Name == "release" || fb.Name == "playtest" {
+			if kd := kernelStoreDir(); kd != "" {
+				if mp, merr := os.ReadFile(filepath.Join(kd, fpPin.SHA+".map")); merr == nil {
+					if kerr := checkKernelMapKProf(string(mp)); kerr != nil {
+						bad(fb.Name+": "+kerr.Error(), "rebuild with -kprof 0 and re-register kernel via h7 kernel")
+					}
+				}
+			}
+		}
 		e.Note("kernel-pair", "%s: H7KRNL 0x%x (%d B, flags 0, sha256 %s)", fb.Name, sec.VA, fpPin.Size, short(fpPin.SHA))
 	}
 	ls, err := e.Git(ctx, "ls-tree", "-r", "-l", "HEAD")
@@ -478,8 +487,11 @@ func checkKernelPair(ctx context.Context, e *Env) ([]Finding, error) {
 		if len(f) < 4 {
 			continue
 		}
-		if n, err := strconv.ParseInt(f[3], 10, 64); err == nil && (n == pin.Size || n == pin.DevSize) {
-			if blob, err := e.Git(ctx, "cat-file", "blob", f[2]); err == nil && (pin.matches(blob) || (pin.hasDevPin() && pin.forFlavour("dev").matches(blob))) {
+		if n, err := strconv.ParseInt(f[3], 10, 64); err == nil && (n == pin.Size || n == pin.PlaytestSize || n == pin.DevSize) {
+			if blob, err := e.Git(ctx, "cat-file", "blob", f[2]); err == nil &&
+				(pin.matches(blob) ||
+					(pin.hasPlaytestPin() && pin.forFlavour("playtest").matches(blob)) ||
+					(pin.hasDevPin() && pin.forFlavour("dev").matches(blob))) {
 				out = append(out, Finding{File: p, Rule: "kernel-pair", Msg: "pinned kernel binary tracked in git", Fix: "git rm " + p})
 			}
 		}
